@@ -2,6 +2,10 @@
   "name": "PicoArena",
   "rootNamespace": "PicoArena",
   "references": [
+    "PicoArena.Core",
+    "PicoArena.Audio",
+    "PicoArena.Visuals",
+    "PicoArena.Network",
     "Unity.XR.PICO"
   ],
   "includePlatforms": [],

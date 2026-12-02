@@ -30,9 +30,10 @@ jobs:
       - name: Verify server/ and PicoArena/Server/ parity
         run: |
           set -euo pipefail
-          for f in arena_server.py dashboard.html test_server.py; do
+          for f in arena_server.py dashboard.html test_server.py test_modular_arch.py; do
             diff -u "server/$f" "PicoArena/Server/$f"
           done
+          diff -ru --exclude=__pycache__ server/picoarena_server PicoArena/Server/picoarena_server
 
   unity-editmode-tests:
     name: Unity EditMode Tests (2022.3.62f1)

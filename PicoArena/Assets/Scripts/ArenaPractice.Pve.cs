@@ -4,20 +4,6 @@ using UnityEngine.XR;
 
 namespace PicoArena
 {
-    internal enum EnemyArchetype
-    {
-        Scout,
-        Bulwark,
-        Boss
-    }
-
-    internal enum PracticeDifficulty
-    {
-        Easy = 0,
-        Normal = 1,
-        Hard = 2
-    }
-
     public sealed partial class ArenaPractice
     {
         internal const int MaxPracticeDummies = 3;

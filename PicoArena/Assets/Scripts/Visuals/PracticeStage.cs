@@ -3,13 +3,6 @@ using UnityEngine;
 
 namespace PicoArena
 {
-    internal enum TargetKind
-    {
-        Standard,
-        Blast,
-        Gold
-    }
-
     internal sealed class PracticeStage
     {
         private readonly List<Material> palette = new List<Material>();
@@ -1236,7 +1229,7 @@ namespace PicoArena
                 if (dist < 4.5f)
                 {
                     nextWhooshAt = now + 0.24f;
-                    ArenaAudio.Active?.PlayOrbFlightWhoosh(pos, speed);
+                    ArenaAudioEvents.RaiseOrbFlightWhoosh(pos, speed);
                 }
             }
         }

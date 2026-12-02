@@ -4,20 +4,6 @@ using UnityEngine.XR;
 
 namespace PicoArena
 {
-    internal enum HadoBuild
-    {
-        Rapid, // Fast fire & high speed
-        Titan, // Huge energy balls & heavy damage
-        Aegis  // 5-HP shield & easy Parry Reflect
-    }
-
-    internal enum PowerUpKind
-    {
-        Overclock,
-        Restore,
-        UltSurge
-    }
-
     public sealed partial class ArenaPractice
     {
         private static readonly int JuiceColorId = Shader.PropertyToID("_Color");

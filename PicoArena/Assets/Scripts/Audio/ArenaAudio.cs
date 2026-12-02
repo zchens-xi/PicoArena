@@ -107,7 +107,7 @@ namespace PicoArena
 
         private readonly Dictionary<string, AudioClip> voiceCues = new Dictionary<string, AudioClip>(StringComparer.OrdinalIgnoreCase);
 
-        private ArenaProbe boundProbe;
+        private IArenaAnchorProvider boundAnchorProvider;
         private Vector3 cachedHeadPos = new Vector3(0f, 1.6f, 0f);
         private Vector3 cachedRightHandPos = new Vector3(0.22f, 1.25f, 0.35f);
         private Vector3 cachedLeftHandPos = new Vector3(-0.22f, 1.25f, 0.35f);
@@ -250,6 +250,7 @@ namespace PicoArena
 
             InitPicoSpatializer();
             SubscribeProbeEvents();
+            ArenaAudioEvents.OrbFlightWhoosh += HandleOrbFlightWhoosh;
         }
 
         private void BuildVoiceCueLibrary()
@@ -295,29 +296,42 @@ namespace PicoArena
 #endif
         }
 
-        private void SubscribeProbeEvents()
+        internal void BindAnchorProvider(IArenaAnchorProvider provider)
         {
-            boundProbe = host ? host.GetComponentInParent<ArenaProbe>() : null;
-            if (!boundProbe)
-                boundProbe = UnityEngine.Object.FindObjectOfType<ArenaProbe>();
-            if (!boundProbe)
+            UnsubscribeProbeEvents();
+            boundAnchorProvider = provider;
+            if (boundAnchorProvider == null)
                 return;
 
-            boundProbe.OnHoldChargeProgress += HandleHoldChargeProgress;
-            boundProbe.OnDomainDeployed += HandleDomainDeployed;
-            boundProbe.OnDomainAligned += HandleDomainAligned;
-            boundProbe.OnHoldCanceled += HandleHoldCanceled;
+            boundAnchorProvider.OnHoldChargeProgress += HandleHoldChargeProgress;
+            boundAnchorProvider.OnDomainDeployed += HandleDomainDeployed;
+            boundAnchorProvider.OnDomainAligned += HandleDomainAligned;
+            boundAnchorProvider.OnHoldCanceled += HandleHoldCanceled;
+        }
+
+        private void SubscribeProbeEvents()
+        {
+            IArenaAnchorProvider provider = host ? host.GetComponentInParent<IArenaAnchorProvider>() : null;
+            if (provider == null)
+                provider = ArenaDomainRegistry.AnchorProvider;
+            BindAnchorProvider(provider);
         }
 
         private void UnsubscribeProbeEvents()
         {
-            if (!boundProbe)
+            if (boundAnchorProvider == null)
                 return;
-            boundProbe.OnHoldChargeProgress -= HandleHoldChargeProgress;
-            boundProbe.OnDomainDeployed -= HandleDomainDeployed;
-            boundProbe.OnDomainAligned -= HandleDomainAligned;
-            boundProbe.OnHoldCanceled -= HandleHoldCanceled;
-            boundProbe = null;
+            boundAnchorProvider.OnHoldChargeProgress -= HandleHoldChargeProgress;
+            boundAnchorProvider.OnDomainDeployed -= HandleDomainDeployed;
+            boundAnchorProvider.OnDomainAligned -= HandleDomainAligned;
+            boundAnchorProvider.OnHoldCanceled -= HandleHoldCanceled;
+            boundAnchorProvider = null;
+        }
+
+        private void HandleOrbFlightWhoosh(Vector3 worldPos, float speed)
+        {
+            if (!disposed && ReferenceEquals(Active, this))
+                PlayOrbFlightWhoosh(worldPos, speed);
         }
 
         private void HandleHoldChargeProgress(float progress)
@@ -676,6 +690,7 @@ namespace PicoArena
             if (Active == this)
                 Active = null;
 
+            ArenaAudioEvents.OrbFlightWhoosh -= HandleOrbFlightWhoosh;
             UnsubscribeProbeEvents();
             StopBattlePulse();
 

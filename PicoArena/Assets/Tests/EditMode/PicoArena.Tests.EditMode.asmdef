@@ -4,6 +4,10 @@
   "references": [
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner",
+    "PicoArena.Core",
+    "PicoArena.Audio",
+    "PicoArena.Visuals",
+    "PicoArena.Network",
     "PicoArena"
   ],
   "includePlatforms": [

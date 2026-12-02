@@ -1,0 +1,16 @@
+{
+  "name": "PicoArena.Audio",
+  "rootNamespace": "PicoArena",
+  "references": [
+    "PicoArena.Core"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

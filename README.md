@@ -5,11 +5,14 @@
 ## 目录结构
 
 - `PicoArena/`（软链至 `repo/PICO开发/PicoArena`）：Git 跟踪的主源码目录（同步 Gitee `walker_zjl/working-directory` `dev` 分支）
-  - `Assets/Scripts/ArenaProbe.cs`：PICO 4 Ultra 视频透视（VST）与空间锚点校准
-  - `Assets/Scripts/ArenaSpace.cs`：共享空间锚点与对战场地坐标系
-  - `Assets/Scripts/ArenaPractice*.cs`：核心能量球发射、护盾（`shieldHp`）、花瓣血量、PvE 假人布阵/AI 对战、3v3 联机与桌面预览输入
+  - `Assets/Scripts/Core/`（`PicoArena.Core.asmdef`）：零 SDK 依赖的纯数学、Hold-A 展开状态机、领域枚举与解耦契约
+  - `Assets/Scripts/Audio/`（`PicoArena.Audio.asmdef`）：48 kHz 程序化 3D 空间音效层（通过 `Spatializer/` 桥接 Android PICO Spatializer）
+  - `Assets/Scripts/Visuals/`（`PicoArena.Visuals.asmdef`）：程序化 3D 机甲/护盾网格与场景呈现层
+  - `Assets/Scripts/Network/`（`PicoArena.Network.asmdef`）：UDP/HTTP V2+ 局域网同步与 FPV 图传采集层
+  - `Assets/Scripts/ArenaProbe.cs` & `ArenaPractice*.cs`：PICO 4 Ultra MR 锚点壳与待继续拆解的核心玩法装配层
   - `Assets/Editor/PicoArenaSetup.cs`：场景自动配置与 Android / Linux / Windows 命令行构建入口
-- `server/`：3v3 局域网/云端房间控制服务器与 Web 第一视角实时监控面板（`arena_server.py`、`dashboard.html`）
+- `server/`：3v3 局域网/云端房间控制服务器（`arena_server.py` + 模块化包 `picoarena_server/`）与 Web 第一视角实时监控面板（`dashboard.html`）
+- `docs/ARCHITECTURE_MIGRATION.md`：架构解耦迁移方案、已完成清单与 Phase 3–5 路线图
 - `PicoArenaProj/`：Android 构建工作区（保留独立预热 `Library/` 缓存与已安装的 `Packages/com.unity.xr.picoxr` SDK 3.4.0，输出 `Builds/PicoArena-MR.apk`）
 - `PicoArenaLinux/`：Linux 桌面端预览工作区（保留独立预热 `Library/` 缓存，输出 `Builds/Linux/PicoArena.x86_64`）
 - `repo/PICO开发/文档/`：HADO MR 官方资料索引与开发技术文档

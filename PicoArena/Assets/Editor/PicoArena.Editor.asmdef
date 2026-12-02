@@ -2,6 +2,10 @@
   "name": "PicoArena.Editor",
   "rootNamespace": "PicoArena.Editor",
   "references": [
+    "PicoArena.Core",
+    "PicoArena.Audio",
+    "PicoArena.Visuals",
+    "PicoArena.Network",
     "PicoArena",
     "Unity.XR.PICO",
     "Unity.XR.CoreUtils",

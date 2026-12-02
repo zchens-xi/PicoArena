@@ -13,14 +13,6 @@ using UnityEngine.Scripting;
 
 namespace PicoArena
 {
-    internal enum DirectorCameraMode
-    {
-        FreeCruise = 0,
-        PlayerFpv = 1,
-        OverShoulder = 2,
-        MultiWall = 3
-    }
-
     [Serializable, Preserve]
     internal sealed class SpectatorPlayerDto
     {

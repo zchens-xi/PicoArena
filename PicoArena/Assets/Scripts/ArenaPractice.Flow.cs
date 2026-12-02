@@ -6,26 +6,6 @@ using UnityEngine.XR;
 
 namespace PicoArena
 {
-    internal enum ArenaMode
-    {
-        TargetDrill,
-        PveCampaign,
-        LanDuel
-    }
-
-    internal enum FlowState
-    {
-        Title,
-        ModeSelect,
-        PracticeSetup,
-        OnlineRoomBrowse,
-        OnlineRoomWait,
-        Countdown,
-        Playing,
-        Summary,
-        DirectorMonitor
-    }
-
     public sealed partial class ArenaPractice
     {
         private const float CountdownDuration = 3.0f;

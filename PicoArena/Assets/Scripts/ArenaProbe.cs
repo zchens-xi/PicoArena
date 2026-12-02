@@ -7,91 +7,8 @@ using UnityEngine.XR;
 
 namespace PicoArena
 {
-    internal enum HoldDeployAction
-    {
-        None,
-        TriggerInitial,
-        TriggerRecalibrate,
-        Canceled
-    }
-
-    internal sealed class HoldDeployTracker
-    {
-        internal const float InitialHoldSeconds = 0.8f;
-        internal const float RecalibrateHoldSeconds = 1.2f;
-        internal const float DecayRatePerSecond = 2.6f;
-
-        internal float ChargeProgress { get; private set; }
-        internal bool IsCharging { get; private set; }
-        internal bool IsRecalibrating { get; private set; }
-        internal bool WaitingRelease { get; private set; }
-
-        internal void Reset()
-        {
-            ChargeProgress = 0f;
-            IsCharging = false;
-            IsRecalibrating = false;
-            WaitingRelease = false;
-        }
-
-        internal HoldDeployAction Advance(bool buttonHeld, bool anchored, bool combatActive, bool requestInFlight, float deltaTime)
-        {
-            float dt = Mathf.Max(0f, deltaTime);
-
-            if (WaitingRelease)
-            {
-                if (!buttonHeld)
-                    WaitingRelease = false;
-                IsCharging = false;
-                IsRecalibrating = false;
-                ChargeProgress = 0f;
-                return HoldDeployAction.None;
-            }
-
-            if (requestInFlight || (anchored && combatActive))
-            {
-                bool wasCharging = IsCharging;
-                IsCharging = false;
-                IsRecalibrating = false;
-                if (ChargeProgress > 0f)
-                    ChargeProgress = Mathf.Max(0f, ChargeProgress - DecayRatePerSecond * dt);
-                return wasCharging ? HoldDeployAction.Canceled : HoldDeployAction.None;
-            }
-
-            if (buttonHeld)
-            {
-                IsCharging = true;
-                IsRecalibrating = anchored;
-                float requiredSeconds = anchored ? RecalibrateHoldSeconds : InitialHoldSeconds;
-                ChargeProgress = Mathf.Clamp01(ChargeProgress + dt / requiredSeconds);
-                if (ChargeProgress >= 1f)
-                {
-                    WaitingRelease = true;
-                    IsCharging = false;
-                    ChargeProgress = 0f;
-                    return anchored ? HoldDeployAction.TriggerRecalibrate : HoldDeployAction.TriggerInitial;
-                }
-                return HoldDeployAction.None;
-            }
-
-            bool canceled = IsCharging;
-            IsCharging = false;
-            if (ChargeProgress > 0f)
-            {
-                ChargeProgress = Mathf.Max(0f, ChargeProgress - DecayRatePerSecond * dt);
-                if (ChargeProgress <= 0f)
-                    IsRecalibrating = false;
-            }
-            else
-            {
-                IsRecalibrating = false;
-            }
-            return canceled ? HoldDeployAction.Canceled : HoldDeployAction.None;
-        }
-    }
-
     [DefaultExecutionOrder(-50)]
-    public sealed class ArenaProbe : MonoBehaviour
+    public sealed class ArenaProbe : MonoBehaviour, IArenaAnchorProvider
     {
         private const float PreviewDistance = 2.2f;
         private const float AlignDuration = 0.40f;
@@ -106,13 +23,29 @@ namespace PicoArena
         public event Action OnDomainAligned;
         public event Action OnHoldCanceled;
 
-        internal Func<bool> CombatActiveProvider { get; set; }
+        public Func<bool> CombatActiveProvider { get; set; }
         internal bool IsCombatActive => CombatActiveProvider != null && CombatActiveProvider();
-        internal Transform ArenaRoot => arenaRoot;
-        internal bool AnchorLocated { get; private set; }
+        public Transform ArenaRoot => arenaRoot;
+        public bool AnchorLocated { get; private set; }
 
         private readonly HoldDeployTracker holdTracker = new HoldDeployTracker();
         private bool passthroughDesired = true;
+
+        private void OnEnable()
+        {
+            ArenaDomainRegistry.RegisterAnchorProvider(this);
+#if UNITY_ANDROID && !UNITY_EDITOR
+            OnEnableAndroid();
+#endif
+        }
+
+        private void OnDisable()
+        {
+            ArenaDomainRegistry.UnregisterAnchorProvider(this);
+#if UNITY_ANDROID && !UNITY_EDITOR
+            OnDisableAndroid();
+#endif
+        }
 
         internal void HideMarker()
         {
@@ -188,7 +121,7 @@ namespace PicoArena
         private bool deployVfxPlaying;
         private float deployVfxElapsed;
 
-        private void OnEnable()
+        private void OnEnableAndroid()
         {
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
@@ -959,7 +892,7 @@ namespace PicoArena
             Debug.Log($"[PicoArena] Passthrough: {status}");
         }
 
-        private void OnDisable()
+        private void OnDisableAndroid()
         {
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
             AnchorLocated = false;

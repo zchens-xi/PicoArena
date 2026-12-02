@@ -2,7 +2,7 @@
   "name": "PicoArena.Spatializer",
   "rootNamespace": "PicoArena.Spatializer",
   "references": [
-    "PicoArena",
+    "PicoArena.Audio",
     "Pico.Spatializer"
   ],
   "includePlatforms": [

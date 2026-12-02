@@ -1001,7 +1001,11 @@ def strip_cs_comments(src: str) -> str:
 def read_script(filename: str) -> str:
     path = PICO_ARENA_SCRIPTS_DIR / filename
     if not path.is_file():
-        raise AssertionError(f"Required C# script missing: {path}")
+        matches = sorted(PICO_ARENA_SCRIPTS_DIR.rglob(filename))
+        if matches:
+            path = matches[0]
+        else:
+            raise AssertionError(f"Required C# script missing: {path}")
     return path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -1009,8 +1013,8 @@ def read_all_scripts_concat() -> str:
     if not PICO_ARENA_SCRIPTS_DIR.is_dir():
         return ""
     parts = []
-    for p in sorted(PICO_ARENA_SCRIPTS_DIR.glob("*.cs")):
-        parts.append(f"// FILE: {p.name}\n" + p.read_text(encoding="utf-8", errors="replace"))
+    for p in sorted(PICO_ARENA_SCRIPTS_DIR.rglob("*.cs")):
+        parts.append(f"// FILE: {p.relative_to(PICO_ARENA_SCRIPTS_DIR)}\n" + p.read_text(encoding="utf-8", errors="replace"))
     return "\n".join(parts)
 
 
