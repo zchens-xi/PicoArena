@@ -36,3 +36,20 @@ cd ~/Projects/PICO_game
 # 5) 通过 USB / 无线 ADB 安装并启动到 PICO 4 Ultra 头显
 ./tools/deploy_pico.sh
 ```
+
+## GitHub Actions CI 与 Unity 许可配置
+
+本仓库 `.github/workflows/ci.yml` 按严格串行顺序执行 4 个 CI Job，避免并发占用单个 Unity Personal 席位：
+
+1. `python-tests`：`server/test_server.py` 与 `server/` / `PicoArena/Server/` 一致性校验
+2. `unity-editmode-tests`（`needs: [python-tests]`）：Unity `2022.3.62f1` EditMode 单元测试
+3. `linux-build-and-e2e`（`needs: [python-tests, unity-editmode-tests]`）：Linux Standalone 构建与 Xvfb 多实例联机验收
+4. `android-pico-build`（`needs: [python-tests, linux-build-and-e2e]`）：Android ARM64 PICO SDK 3.4.0 APK 构建与清单校验
+
+### Unity Personal 云端激活说明（GameCI 原生 `personal` 模式）
+
+Unity 已停止对 Personal 免费账号提供离线手动激活，请勿使用离线激活文件流程；在仓库 **Settings → Secrets and variables → Actions** 中配置：
+
+- `UNITY_EMAIL`：用于 CI 的 Unity ID 邮箱（需关闭两步验证 2FA，且为账号密码登录而非第三方社交登录）
+- `UNITY_PASSWORD`：对应的 Unity ID 密码（当该 Secret 非空且未设置 `UNITY_SERIAL` 时，工作流自动通过 `UNITY_LICENSING_METHOD=personal` 激活，并在每个 Job 结束时自动归还席位；同时会忽略 `UNITY_LICENSE` 以防覆盖 `personal` 模式）
+- 可选付费席位：`UNITY_SERIAL`（Pro/Plus 序列号）或 `UNITY_LICENSE`（仅适用于 Enterprise/Industry 席位，仅在 `UNITY_PASSWORD` 为空时生效）

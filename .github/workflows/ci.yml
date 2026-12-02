@@ -1,3 +1,22 @@
+# PicoArena GitHub Actions CI
+#
+# Unity Personal CI Licensing (GameCI v4 / CLI native `personal` mode):
+#   - Unity removed offline/manual activation for Personal accounts (that path
+#     now applies only to Enterprise and Industry seats).
+#   - Configure these Repository Secrets for Unity Personal CI:
+#       * UNITY_EMAIL    : Unity ID email (use a dedicated non-2FA CI account;
+#                          password-based Unity ID login, not social login)
+#       * UNITY_PASSWORD : Unity ID password
+#   - Optional secrets for paid seats:
+#       * UNITY_SERIAL   : Pro/Plus serial (automatically selects `serial` mode)
+#       * UNITY_LICENSE  : Enterprise/Industry license file (used only when
+#                          UNITY_PASSWORD is empty so it never overrides `personal`)
+#   - Seat protection: `concurrency` uses `cancel-in-progress: false` so an
+#     in-flight run finishes returning its Personal seat cleanly, and the 3 Unity
+#     jobs run strictly sequentially (`python-tests` -> `unity-editmode-tests`
+#     -> `linux-build-and-e2e` -> `android-pico-build`) so only 1 Unity container
+#     holds the Personal seat at a time.
+
 name: PicoArena CI
 
 on:
@@ -8,8 +27,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: picoarena-unity-personal-seat
+  cancel-in-progress: false
 
 jobs:
   python-tests:
@@ -37,6 +56,7 @@ jobs:
   unity-editmode-tests:
     name: Unity EditMode Tests (2022.3.62f1)
     runs-on: ubuntu-latest
+    needs: [python-tests]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,10 +92,11 @@ jobs:
         id: editmode
         uses: game-ci/unity-test-runner@v4
         env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_LICENSING_METHOD: ${{ secrets.UNITY_PASSWORD != '' && secrets.UNITY_SERIAL == '' && 'personal' || '' }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
           UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
           projectPath: PicoArena
@@ -147,12 +168,13 @@ jobs:
             Library-StandaloneLinux64-
 
       - name: Build Linux Standalone
-        uses: game-ci/unity-builder@v4
+        uses: game-ci/unity-builder@v6
         env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_LICENSING_METHOD: ${{ secrets.UNITY_PASSWORD != '' && secrets.UNITY_SERIAL == '' && 'personal' || '' }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
           UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
           projectPath: PicoArena
@@ -293,7 +315,7 @@ jobs:
   android-pico-build:
     name: Android ARM64 PICO SDK 3.4.0 Build
     runs-on: ubuntu-latest
-    needs: [python-tests, unity-editmode-tests]
+    needs: [python-tests, linux-build-and-e2e]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -326,12 +348,13 @@ jobs:
             Library-Android-
 
       - name: Build Android PICO MR APK
-        uses: game-ci/unity-builder@v4
+        uses: game-ci/unity-builder@v6
         env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_LICENSING_METHOD: ${{ secrets.UNITY_PASSWORD != '' && secrets.UNITY_SERIAL == '' && 'personal' || '' }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
           UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
           projectPath: PicoArena
