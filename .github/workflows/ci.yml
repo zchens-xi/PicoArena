@@ -208,9 +208,9 @@ jobs:
           timeout 60 xvfb-run -n 97 -s "-screen 0 1280x720x24" \
             ./PicoArena/Builds/Linux/PicoArena.x86_64 \
             -screen-width 1280 -screen-height 720 \
-            -arena-preview ci-artifacts/preview.png \
-            -arena-frames ci-artifacts/frames \
-            -logFile ci-artifacts/preview.log
+            -arena-preview "$PWD/ci-artifacts/preview.png" \
+            -arena-frames "$PWD/ci-artifacts/frames" \
+            -logFile "$PWD/ci-artifacts/preview.log"
 
           python3 - <<'PY'
           from pathlib import Path
@@ -276,8 +276,8 @@ jobs:
             ./PicoArena/Builds/Linux/PicoArena.x86_64 \
             -screen-width 1280 -screen-height 720 \
             -lan-peer 127.0.0.1 -server-port 47910 -http-port 18765 \
-            -room 4829 -monitor -monitor-screenshot ci-artifacts/monitor.png -quit-after 8 \
-            -logFile ci-artifacts/monitor.log &
+            -room 4829 -monitor -monitor-screenshot "$PWD/ci-artifacts/monitor.png" -quit-after 8 \
+            -logFile "$PWD/ci-artifacts/monitor.log" &
           MON_PID=$!
 
           xvfb-run -n 99 -s "-screen 0 1280x720x24" \
@@ -285,7 +285,7 @@ jobs:
             -screen-width 1280 -screen-height 720 \
             -lan-peer 127.0.0.1 -server-port 47910 -http-port 18765 \
             -room 4829 -name CIPlayer -team 0 \
-            -logFile ci-artifacts/player.log &
+            -logFile "$PWD/ci-artifacts/player.log" &
           PLY_PID=$!
 
           python3 - <<'PY'
