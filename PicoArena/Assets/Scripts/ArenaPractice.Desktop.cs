@@ -18,7 +18,7 @@ namespace PicoArena
 
         private void OnGUI()
         {
-            if (!isDesktop || stage == null || flowState == FlowState.DirectorMonitor)
+            if (!isDesktop || stage == null || flowState == FlowState.DirectorMonitor || Screen.width <= 0 || Screen.height <= 0)
                 return;
 
             if (heading == null)
@@ -32,7 +32,7 @@ namespace PicoArena
             Matrix4x4 originalMatrix = GUI.matrix;
             Color originalColor = GUI.color;
             const float LayoutWidth = 1440f;
-            float scale = Screen.width / LayoutWidth;
+            float scale = Mathf.Max(0.001f, Screen.width / LayoutWidth);
             float height = Screen.height / scale;
             GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1));
 

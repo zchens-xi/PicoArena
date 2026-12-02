@@ -147,7 +147,17 @@ class TestTier4Scenarios(unittest.TestCase):
                 UdpWireClient("127.0.0.1", srv.udp_port) as c1,
                 UdpWireClient("127.0.0.1", srv.udp_port) as c2,
                 UnityPlayerProcess(
-                    ["-lan-peer", "127.0.0.1", "-server-port", str(srv.udp_port), "-room", "8102", "-monitor"],
+                    [
+                        "-lan-peer",
+                        "127.0.0.1",
+                        "-server-port",
+                        str(srv.udp_port),
+                        "-http-port",
+                        str(srv.http_port),
+                        "-room",
+                        "8102",
+                        "-monitor",
+                    ],
                     display=disp,
                 ) as monitor_proc,
             ):
@@ -165,7 +175,19 @@ class TestTier4Scenarios(unittest.TestCase):
                 self.assertIn("multipart/x-mixed-replace", ct_m)
                 self.assertEqual(len(frames_a), 1)
 
-                time.sleep(2.5)
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    st_poll, _, devs_poll = http_json(f"{srv.base_url}/api/devices")
+                    if st_poll == 200 and isinstance(devs_poll, dict):
+                        poll_by_id = {d["id"]: d for d in devs_poll.get("devices", [])}
+                        if (
+                            poll_by_id.get("fpv8102a", {}).get("hasFpv") is True
+                            and poll_by_id.get("fpv8102b", {}).get("hasFpv") is True
+                            and any(d.get("role") == "director" for d in devs_poll.get("devices", []))
+                        ):
+                            break
+                    time.sleep(0.25)
+
                 monitor_proc.assert_no_fatal_errors()
 
                 # Verify Director never occupied a combatant slot and devices list reflects FPV + director

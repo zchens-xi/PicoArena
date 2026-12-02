@@ -164,9 +164,11 @@ namespace PicoArena.Editor
             ArenaProbe probe = scene.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<ArenaProbe>(true)).Single();
             Shader shader = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/PracticeSurface.shader");
             Shader glow = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/PracticeGlow.shader");
+            Shader hexShield = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/HadoHexShield.shader");
             Camera view = probe.GetComponentInChildren<Camera>(true);
-            if (!shader || !glow || !view)
-                throw new InvalidOperationException("Target practice requires both shaders and a probe camera.");
+            if (!shader || !glow || !hexShield || !view)
+                throw new InvalidOperationException("Target practice requires shaders and a probe camera.");
+            EnsureAlwaysIncludedShaders(hexShield, glow, shader);
 
             bool added = !probe.TryGetComponent(out ArenaPractice component);
             if (added)
@@ -185,6 +187,47 @@ namespace PicoArena.Editor
             bool modified = practice.ApplyModifiedPropertiesWithoutUndo();
             if ((added || modified) && !EditorSceneManager.SaveScene(scene))
                 throw new IOException($"Could not save {ScenePath}.");
+        }
+
+        private static void EnsureAlwaysIncludedShaders(params Shader[] shaders)
+        {
+            var graphicsSettings = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/GraphicsSettings.asset").FirstOrDefault();
+            if (graphicsSettings == null)
+                return;
+
+            var so = new SerializedObject(graphicsSettings);
+            SerializedProperty prop = so.FindProperty("m_AlwaysIncludedShaders");
+            if (prop == null || !prop.isArray)
+                return;
+
+            bool changed = false;
+            foreach (Shader shader in shaders)
+            {
+                if (!shader)
+                    continue;
+                bool exists = false;
+                for (int i = 0; i < prop.arraySize; i++)
+                {
+                    if (prop.GetArrayElementAtIndex(i).objectReferenceValue == shader)
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists)
+                {
+                    int idx = prop.arraySize;
+                    prop.InsertArrayElementAtIndex(idx);
+                    prop.GetArrayElementAtIndex(idx).objectReferenceValue = shader;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                so.ApplyModifiedPropertiesWithoutUndo();
+                AssetDatabase.SaveAssets();
+            }
         }
 
         private static Mesh GetPrimitiveMesh(PrimitiveType type)
@@ -217,6 +260,7 @@ namespace PicoArena.Editor
             if (report.summary.result != BuildResult.Succeeded)
                 throw new InvalidOperationException($"Android build ended with {report.summary.result}.");
             Debug.Log($"[PicoArena] Android build succeeded: {apk}");
+            Debug.Log("Build succeeded!");
         }
 
         [MenuItem("PICO Arena/Build Windows Preview")]
@@ -261,6 +305,7 @@ namespace PicoArena.Editor
             if (report.summary.result != BuildResult.Succeeded)
                 throw new InvalidOperationException($"Linux build ended with {report.summary.result}.");
             Debug.Log($"[PicoArena] Linux preview built: {executable}");
+            Debug.Log("Build succeeded!");
         }
     }
 }

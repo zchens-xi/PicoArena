@@ -1089,6 +1089,8 @@ namespace PicoArena
 
         private bool IsMouseOverPanel()
         {
+            if (Screen.width <= 0 || Screen.height <= 0)
+                return false;
             float scale = Screen.width / 1440f;
             Vector2 guiMouse = new Vector2(Input.mousePosition.x / scale, (Screen.height - Input.mousePosition.y) / scale);
             return lastPanelRect.Contains(guiMouse);
@@ -1104,14 +1106,31 @@ namespace PicoArena
             {
                 RequestFpvFrame(selectedPlayerId);
             }
-            else if (cameraMode == DirectorCameraMode.MultiWall && currentSnapshot != null && currentSnapshot.players != null)
+            else if (cameraMode == DirectorCameraMode.MultiWall)
             {
-                int count = Mathf.Min(6, currentSnapshot.players.Length);
-                for (int i = 0; i < count; i++)
+                int polled = 0;
+                var polledIds = new HashSet<string>(StringComparer.Ordinal);
+                if (currentSnapshot != null && currentSnapshot.players != null)
                 {
-                    SpectatorPlayerDto p = currentSnapshot.players[i];
-                    if (p != null && !string.IsNullOrEmpty(p.id) && p.hasFpv)
-                        RequestFpvFrame(p.id);
+                    int count = Mathf.Min(6, currentSnapshot.players.Length);
+                    for (int i = 0; i < count; i++)
+                    {
+                        SpectatorPlayerDto p = currentSnapshot.players[i];
+                        if (p != null && !string.IsNullOrEmpty(p.id) && p.hasFpv && polledIds.Add(p.id))
+                        {
+                            RequestFpvFrame(p.id);
+                            polled++;
+                        }
+                    }
+                }
+                for (int i = 0; i < devicesList.Count && polled < 6; i++)
+                {
+                    DeviceInfoDto d = devicesList[i];
+                    if (d != null && !string.IsNullOrEmpty(d.id) && d.hasFpv && polledIds.Add(d.id))
+                    {
+                        RequestFpvFrame(d.id);
+                        polled++;
+                    }
                 }
             }
         }
@@ -1172,7 +1191,7 @@ namespace PicoArena
 
         private void OnGUI()
         {
-            if (!active || stage == null)
+            if (!active || stage == null || Screen.width <= 0 || Screen.height <= 0)
                 return;
 
             EnsureGuiStyles();

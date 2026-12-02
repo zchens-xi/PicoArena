@@ -406,8 +406,15 @@ class TestF7DirectorRoomAndArMonitor(unittest.TestCase):
 
     def test_f7_director_cli_and_menu_entry(self) -> None:
         src = strip_cs_comments(read_all_scripts_concat())
+        flow = strip_cs_comments(read_script("ArenaPractice.Flow.cs"))
+        mp = strip_cs_comments(read_script("ArenaPractice.Multiplayer.cs"))
         self.assertRegex(src, r"-monitor|-director")
-        self.assertIn("FlowState.Monitor", src)
+        self.assertRegex(src, r"FlowState\.(?:Monitor|DirectorMonitor)")
+        init_body = extract_cs_method_body(mp, r"void\s+InitLanIfRequested\s*\(")
+        self.assertRegex(init_body, r'"-monitor"')
+        self.assertIn("EnterDirectorMonitor", init_body)
+        self.assertIn("EnterDirectorMonitor", extract_cs_method_body(flow, r"void\s+BuildModeSelectMenu\s*\("))
+        self.assertIn('"Monitor"', extract_cs_method_body(mp, r"void\s+UpdateLanMultiplayer\s*\("))
 
 
 class TestF8SciFiMechAndDummy3dMeshes(unittest.TestCase):
@@ -508,9 +515,16 @@ class TestF10GeodesicHexHoneycombShield(unittest.TestCase):
         self.assertIn("multi_compile_instancing", clean)
 
     def test_f10_shield_mesh_is_curved_geodesic_hex_dome(self) -> None:
-        src = strip_cs_comments(read_script("PracticeStage.cs") + "\n" + read_script("HadoMeshFactory.cs"))
-        self.assertIn("HadoHexShield", src)
+        stage = strip_cs_comments(read_script("PracticeStage.cs"))
+        factory = strip_cs_comments(read_script("HadoMeshFactory.cs"))
+        src = stage + "\n" + factory
+        self.assertRegex(src, r"Hado\s*Hex\s*Shield")
         self.assertRegex(src, r"(Geodesic|Dome|HexDome|CurvedHex)", re.IGNORECASE)
+        self.assertIn("CreateCurvedHexDomeShieldMesh", src)
+        self.assertIn("CreateCurvedHexDomeFrameMesh", src)
+        create_shield = extract_cs_method_body(stage, r"GameObject\s+CreateShieldVisual\s*\(")
+        self.assertIn("hexShieldMesh", create_shield)
+        self.assertIn("hexFrameMesh", create_shield)
 
     def test_f10_shield_color_and_crack_progression_with_hp(self) -> None:
         stage = strip_cs_comments(read_script("PracticeStage.cs"))
@@ -564,7 +578,14 @@ class TestF11SpatialUiAndArenaDetails(unittest.TestCase):
     def test_f11_practice_setup_right_hint_board_always_visible(self) -> None:
         flow = strip_cs_comments(read_script("ArenaPractice.Flow.cs"))
         self.assertRegex(flow, r"PracticeSetup")
-        self.assertRegex(flow, r"(hint|Hint|提示|操作)", re.IGNORECASE)
+        enter_body = extract_cs_method_body(flow, r"void\s+EnterPracticePlacement\s*\(")
+        self.assertIn("BuildPracticeSetupPanel", enter_body)
+        self.assertIn("PositionPracticeSetupPanel", enter_body)
+        self.assertIn("practiceSetupRoot.gameObject.SetActive(true)", enter_body)
+        self.assertRegex(flow, r"(hint|提示|提醒|操作|操控)", re.IGNORECASE)
+        refresh_body = extract_cs_method_body(flow, r"void\s+RefreshPracticeSetupPanel\s*\(")
+        self.assertIn("左手 X", refresh_body)
+        self.assertIn("右手 B", refresh_body)
 
 
 class TestF12Audio48kHzSpatialSystem(unittest.TestCase):
@@ -586,22 +607,37 @@ class TestF12Audio48kHzSpatialSystem(unittest.TestCase):
             r"(Mathf\.Cos|Mathf\.Sin|Mathf\.Pow|b0|a1|omega|alpha)",
             "ArenaAudio.cs must compute DSP filter coefficients for 3.2-5.5 kHz attenuation",
         )
-        # Strip exponential decay expressions like Mathf.Exp(-t * 5.5f) so 5.5f decay never false-matches 5.5 kHz
-        audio_no_exp = re.sub(r"Mathf\.Exp\s*\([^)]*\)", "", audio)
-        self.assertRegex(
-            audio_no_exp,
-            r"(?<![\d.])(3200(?:\.0+)?[fd]?|3\.20*[fd]?|4200(?:\.0+)?[fd]?|4350(?:\.0+)?[fd]?)(?![\d.])",
-            "ArenaAudio.cs must reference the 3.2 kHz / 4.2-4.35 kHz ear-canal attenuation frequency",
+        finalize_sig_m = re.search(r"FinalizeClip\s*\([^)]*\)", audio)
+        self.assertIsNotNone(finalize_sig_m, "ArenaAudio.cs missing FinalizeClip")
+        finalize_body = extract_cs_method_body(audio, r"AudioClip\s+FinalizeClip\s*\(")
+        m_dip = re.search(
+            r"ApplyEarCanalDip\s*\(\s*[^,]+,\s*(\d+(?:\.\d+)?)\s*f?\s*,\s*[^,]+,\s*([^)]+)\)",
+            finalize_body,
         )
-        self.assertRegex(
-            audio_no_exp,
-            r"(?<![\d.])(5500(?:\.0+)?[fd]?|5\.50*[fd]?|4200(?:\.0+)?[fd]?|4350(?:\.0+)?[fd]?)(?![\d.])",
-            "ArenaAudio.cs must reference the 5.5 kHz / 4.2-4.35 kHz ear-canal attenuation frequency",
+        self.assertIsNotNone(m_dip, "FinalizeClip must invoke ApplyEarCanalDip with target frequency and gain")
+        freq_hz = float(m_dip.group(1))
+        self.assertTrue(
+            3200.0 <= freq_hz <= 5500.0,
+            f"Ear-canal dip frequency {freq_hz} Hz must lie in 3200-5500 Hz range",
         )
+        gain_arg = m_dip.group(2).strip()
+        if re.fullmatch(r"-\d+(?:\.\d+)?[fd]?", gain_arg):
+            self.assertLess(float(gain_arg.rstrip("fd")), 0.0)
+        else:
+            m_def = re.search(rf"\b{re.escape(gain_arg)}\s*=\s*(-\d+(?:\.\d+)?)[fd]?", finalize_sig_m.group(0))
+            self.assertIsNotNone(m_def, f"Ear-canal dip gain argument {gain_arg!r} must default to negative dB")
+            self.assertLess(float(m_def.group(1)), 0.0)
 
     def test_f12_audio_soft_attack_envelope_no_click(self) -> None:
         audio = strip_cs_comments(read_script("ArenaAudio.cs"))
-        self.assertRegex(audio, r"(SoftAttack|AttackEnvelope|attackSamples|FadeIn)", re.IGNORECASE)
+        sig_m = re.search(r"AudioClip\s+FinalizeClip\s*\(([^)]*)\)", audio)
+        self.assertIsNotNone(sig_m, "ArenaAudio.cs missing FinalizeClip")
+        atk_m = re.search(r"attackMs\s*=\s*(\d+(?:\.\d+)?)[fd]?", sig_m.group(1))
+        self.assertIsNotNone(atk_m, "FinalizeClip must define positive default attackMs")
+        self.assertGreater(float(atk_m.group(1)), 0.0)
+        body = extract_cs_method_body(audio, r"AudioClip\s+FinalizeClip\s*\(")
+        self.assertIn("Mathf.Cos", body, "FinalizeClip must apply raised-cosine soft attack/release ramp")
+        self.assertRegex(body, r"data\[0\]\s*=\s*0f\s*;", "FinalizeClip must enforce zero-crossing start sample")
 
     def test_f12_audio_3d_spatial_pool_and_clamped_doppler(self) -> None:
         audio = strip_cs_comments(read_script("ArenaAudio.cs"))
@@ -798,12 +834,20 @@ class TestF15DesktopControlsAndDeadlocks(unittest.TestCase):
         matches = list(re.finditer(r"Quaternion\.LookRotation\s*\(", src))
         self.assertTrue(matches)
         for m in matches:
-            window = src[max(0, m.start() - 220) : m.start()]
+            window = src[max(0, m.start() - 360) : m.start()]
             self.assertRegex(
                 window,
                 r"(sqrMagnitude|magnitude|==\s*Vector3\.zero|!=\s*Vector3\.zero|SafeLookRotation)",
                 f"Unguarded Quaternion.LookRotation near offset {m.start()}",
             )
+        space = strip_cs_comments(read_script("ArenaSpace.cs"))
+        safe_body = extract_cs_method_body(
+            space,
+            r"Quaternion\s+SafeLookRotation\s*\(\s*Vector3\s+forward\s*,\s*Vector3\s+upwards\s*,\s*Quaternion\s+fallback",
+        )
+        self.assertIn("sqrMagnitude", safe_body)
+        self.assertIn("IsInfinity", safe_body)
+        self.assertIn("Vector3.Dot", safe_body)
 
 
 class TestF16CombatAndRulesBugFixes(unittest.TestCase):
@@ -911,12 +955,36 @@ class TestF17ServerAndNetReliability(unittest.TestCase):
 
     def test_f17_endpoint_pinning_ignores_foreign_beacon(self) -> None:
         lan_sync = strip_cs_comments(read_script("ArenaLanSync.cs"))
-        self.assertRegex(lan_sync, r"(endpointPinned|pinnedServer|hasExplicitServer)", "ArenaLanSync must pin explicit -server")
+        self.assertRegex(
+            lan_sync,
+            r"(serverPinned|IsServerPinned|endpointPinned|pinnedServer|hasExplicitServer)",
+            "ArenaLanSync must pin explicit -server",
+        )
+        disc_body = extract_cs_method_body(lan_sync, r"void\s+DrainDiscovery\s*\(")
+        self.assertRegex(
+            disc_body,
+            r"if\s*\(\s*serverPinned\s*\)\s*\{[^}]*!sameEndpoint[^}]*continue\s*;",
+            "DrainDiscovery must ignore foreign beacons when pinned",
+        )
+        game_body = extract_cs_method_body(lan_sync, r"void\s+DrainGame\s*\(")
+        self.assertRegex(
+            game_body,
+            r"serverPinned\s*\|\|\s*InRoom[^;]*continue\s*;",
+            "DrainGame must drop packets from non-pinned endpoints",
+        )
 
     def test_f17_sliding_window_dedup_fifo_512(self) -> None:
         lan_sync = strip_cs_comments(read_script("ArenaLanSync.cs"))
-        self.assertNotIn("seenFireKeys.Clear()", lan_sync, "Must use 512 FIFO sliding window, not .Clear()")
-        self.assertNotIn("seenHitKeys.Clear()", lan_sync, "Must use 512 FIFO sliding window, not .Clear()")
+        self.assertRegex(lan_sync, r"SeenKeyWindow\s*=\s*512\b")
+        fire_body = extract_cs_method_body(lan_sync, r"void\s+HandleFirePacket\s*\(")
+        hit_body = extract_cs_method_body(lan_sync, r"void\s+HandleHitPacket\s*\(")
+        mark_body = extract_cs_method_body(lan_sync, r"bool\s+TryMarkSeen\s*\(")
+        self.assertNotIn(".Clear()", fire_body, "HandleFirePacket must use 512 FIFO sliding window, not .Clear()")
+        self.assertNotIn(".Clear()", hit_body, "HandleHitPacket must use 512 FIFO sliding window, not .Clear()")
+        self.assertIn("TryMarkSeen", fire_body)
+        self.assertIn("TryMarkSeen", hit_body)
+        self.assertIn("SeenKeyWindow", mark_body)
+        self.assertIn("Dequeue()", mark_body)
 
     def test_f17_addr_room_rebind_on_udp_port_change(self) -> None:
         with ManagedArenaServer(default_room="4829") as srv:
@@ -937,9 +1005,20 @@ class TestF17ServerAndNetReliability(unittest.TestCase):
 
     def test_f17_sleep_18s_eviction_and_client_recovery(self) -> None:
         lan_sync = strip_cs_comments(read_script("ArenaLanSync.cs"))
-        self.assertRegex(lan_sync, r"(Evicted|evicted|lastRoomStateTime|roomStateTimeout)", re.IGNORECASE)
+        self.assertIn("InRoomSilenceRejoinSec", lan_sync)
+        poll_body = extract_cs_method_body(lan_sync, r"void\s+Poll\s*\(")
+        self.assertIn("InRoomSilenceRejoinSec", poll_body)
+        self.assertIn("pendingRoomCode", poll_body)
+        room_state_body = extract_cs_method_body(lan_sync, r"void\s+HandleRoomState\s*\(")
+        self.assertIn("!foundSelf", room_state_body)
+        self.assertIn("wasInThisRoom", room_state_body)
+        self.assertIn("pendingRoomCode", room_state_body)
+        resume_body = extract_cs_method_body(lan_sync, r"void\s+NotifyApplicationResumed\s*\(")
+        self.assertIn("SendJoinPacket", resume_body)
+        main = strip_cs_comments(read_script("ArenaPractice.cs"))
+        self.assertIn("NotifyApplicationResumed", main)
         mp = strip_cs_comments(read_script("ArenaPractice.Multiplayer.cs"))
-        self.assertRegex(mp, r"(Recover|Reconnect|Evicted|IsConnected)", re.IGNORECASE)
+        self.assertIn("ApplyServerRoomState", mp)
 
 
 class TestF18UnityTestFrameworkAndEditMode(unittest.TestCase):

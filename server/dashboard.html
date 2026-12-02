@@ -1145,6 +1145,7 @@
   let roomState = null;
   let eventSource = null;
   let pollTimer = null;
+  let sseRetryTimer = null;
   let camMode = "first"; // "first" | "tactical" | "wall"
   let watchPlayerId = null;
   let rulesDirty = false;
@@ -1379,6 +1380,10 @@
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (sseRetryTimer) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
   }
 
   function setConnStatus(ok, label) {
@@ -1387,36 +1392,23 @@
     $("connText").textContent = label;
   }
 
-  function switchActiveRoom(code) {
-    activeCode = code;
-    $("activeRoomCode").textContent = code || "----";
-    lastRulesSyncCode = null;
-    rulesDirty = false;
-    smoothPoses.clear();
-    if (!code || !hasDeviceFpv(watchPlayerId)) {
-      watchPlayerId = null;
-    }
-    closeMjpegImg($("fpvMainImg"));
-    $("fpvLayer").classList.remove("active");
-    mainFpvState.id = null;
-    mainFpvState.live = false;
+  function connectStream(code) {
+    if (!code || activeCode !== code) return;
     disconnectStream();
-    syncControlsEnabled(Boolean(code));
-    if (!code) {
-      roomState = null;
-      syncWallTiles();
-      updateHUD();
-      renderSidebar();
-      return;
-    }
-
     // Open 30fps SSE stream with automatic polling fallback
     if (typeof EventSource !== "undefined") {
       try {
         const es = new EventSource(`/api/stream?code=${encodeURIComponent(code)}`);
         eventSource = es;
         let sseErrors = 0;
-        es.onopen = () => { sseErrors = 0; setConnStatus(true, "SSE 30FPS"); };
+        es.onopen = () => {
+          sseErrors = 0;
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          setConnStatus(true, "SSE 30FPS");
+        };
         es.onmessage = (ev) => {
           try {
             const snap = JSON.parse(ev.data);
@@ -1448,16 +1440,70 @@
     startPollingFallback(code);
   }
 
+  function switchActiveRoom(code) {
+    activeCode = code;
+    $("activeRoomCode").textContent = code || "----";
+    lastRulesSyncCode = null;
+    rulesDirty = false;
+    smoothPoses.clear();
+    if (!code || !hasDeviceFpv(watchPlayerId)) {
+      watchPlayerId = null;
+    }
+    closeMjpegImg($("fpvMainImg"));
+    $("fpvLayer").classList.remove("active");
+    mainFpvState.id = null;
+    mainFpvState.live = false;
+    disconnectStream();
+    syncControlsEnabled(Boolean(code));
+    if (!code) {
+      roomState = null;
+      syncWallTiles();
+      updateHUD();
+      renderSidebar();
+      return;
+    }
+    connectStream(code);
+  }
+
   function startPollingFallback(code) {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (sseRetryTimer) {
+      clearTimeout(sseRetryTimer);
+      sseRetryTimer = null;
+    }
     setConnStatus(true, "POLL 25FPS");
+    let pollInFlight = false;
     pollTimer = setInterval(async () => {
+      if (pollInFlight || activeCode !== code) return;
+      pollInFlight = true;
       try {
         const snap = await api("GET", `/api/state?code=${encodeURIComponent(code)}`);
-        onStateUpdate(snap);
+        if (activeCode === code) {
+          onStateUpdate(snap);
+          setConnStatus(true, "POLL 25FPS");
+        }
       } catch (_) {
         setConnStatus(false, "OFFLINE");
+      } finally {
+        pollInFlight = false;
       }
     }, 40);
+
+    if (typeof EventSource !== "undefined") {
+      sseRetryTimer = setTimeout(() => {
+        sseRetryTimer = null;
+        if (activeCode === code && !eventSource) {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          connectStream(code);
+        }
+      }, 5000);
+    }
   }
 
   function onStateUpdate(snap) {

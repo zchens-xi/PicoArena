@@ -887,6 +887,7 @@ namespace PicoArena
 
                 // Check intercepting enemy red orbs in mid-air
                 bool intercepted = false;
+                float interceptDist = travel;
                 for (int e = enemyShots.Count - 1; e >= 0; e--)
                 {
                     EnemyShot es = enemyShots[e];
@@ -902,47 +903,52 @@ namespace PicoArena
                         audioFx?.PlayHit(ActiveChain + 2);
                         SendHaptic(XRNode.RightHand, 0.6f, 0.08f);
                         intercepted = true;
+                        interceptDist = d;
                         break;
                     }
                 }
 
                 PracticeTarget hit = null;
-                float nearest = travel;
-                bool hitRemote = TryHitRemotePlayer(ray, travel, pulse, out float remoteDist);
-                if (clearGen != effectsClearGeneration || index >= pulses.Count)
-                    break;
-
+                float nearest = intercepted && !pulse.Charged ? interceptDist : travel;
+                bool hitRemote = false;
                 bool hitDrone = false;
-                if (hitRemote)
+                if (!intercepted || pulse.Charged)
                 {
-                    nearest = remoteDist;
-                }
-                else
-                {
-                    hitDrone = TryHitPveDrone(ray, travel, pulse, out float droneDist);
+                    hitRemote = TryHitRemotePlayer(ray, travel, pulse, out float remoteDist);
                     if (clearGen != effectsClearGeneration || index >= pulses.Count)
                         break;
-                    if (hitDrone)
-                        nearest = droneDist;
+
+                    if (hitRemote)
+                    {
+                        nearest = remoteDist;
+                    }
                     else
                     {
-                        foreach (PracticeTarget target in stage.Targets)
+                        hitDrone = TryHitPveDrone(ray, travel, pulse, out float droneDist);
+                        if (clearGen != effectsClearGeneration || index >= pulses.Count)
+                            break;
+                        if (hitDrone)
+                            nearest = droneDist;
+                        else
                         {
-                            if (target.IsVisible && !pulse.HasHit(target) && ArenaSpace.Intersect(ray, target.Body.localPosition,
-                                    target.Radius + pulse.Radius, nearest, out float distance))
+                            foreach (PracticeTarget target in stage.Targets)
                             {
-                                nearest = distance;
-                                hit = target;
+                                if (target.IsVisible && !pulse.HasHit(target) && ArenaSpace.Intersect(ray, target.Body.localPosition,
+                                        target.Radius + pulse.Radius, nearest, out float distance))
+                                {
+                                    nearest = distance;
+                                    hit = target;
+                                }
                             }
-                        }
 
-                        if (hit != null)
-                        {
-                            pulse.MarkHit(hit);
-                            Vector3 impactPos = ray.GetPoint(nearest);
-                            RegisterTargetHit(hit, impactPos, pulse.Charged);
-                            if (clearGen != effectsClearGeneration || index >= pulses.Count)
-                                break;
+                            if (hit != null)
+                            {
+                                pulse.MarkHit(hit);
+                                Vector3 impactPos = ray.GetPoint(nearest);
+                                RegisterTargetHit(hit, impactPos, pulse.Charged);
+                                if (clearGen != effectsClearGeneration || index >= pulses.Count)
+                                    break;
+                            }
                         }
                     }
                 }

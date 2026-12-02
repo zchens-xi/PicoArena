@@ -8,18 +8,37 @@ namespace PicoArena
             new Ray(worldToArena.MultiplyPoint3x4(worldRay.origin),
                 worldToArena.MultiplyVector(worldRay.direction).normalized);
 
+        private static bool IsFinite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        private static bool IsFinite(Vector3 value) =>
+            IsFinite(value.x) && IsFinite(value.y) && IsFinite(value.z);
+
         internal static bool Intersect(Ray ray, Vector3 center, float radius, float limit, out float distance)
         {
+            distance = 0f;
+            if (radius < 0f || limit < 0f
+                || !IsFinite(radius) || !IsFinite(limit)
+                || !IsFinite(ray.origin) || !IsFinite(ray.direction) || !IsFinite(center))
+            {
+                return false;
+            }
+
             Vector3 offset = ray.origin - center;
             float outside = offset.sqrMagnitude - radius * radius;
             float along = Vector3.Dot(offset, ray.direction);
             float discriminant = along * along - outside;
-            distance = 0f;
+            if (!IsFinite(outside) || !IsFinite(along) || !IsFinite(discriminant))
+                return false;
             if (outside <= 0f)
                 return true;
             if (along >= 0f || discriminant < 0f)
                 return false;
             distance = -along - Mathf.Sqrt(discriminant);
+            if (!IsFinite(distance))
+            {
+                distance = 0f;
+                return false;
+            }
             return distance <= limit;
         }
 
@@ -69,13 +88,21 @@ namespace PicoArena
         internal static void ProjectFloorPose(Vector3 headPosition, Vector3 headForward, float distance,
             out Vector3 floorPosition, out Quaternion floorRotation)
         {
-            Vector3 fwd = new Vector3(headForward.x, 0f, headForward.z);
-            if (fwd.sqrMagnitude < 1e-4f)
+            float hx = IsFinite(headPosition.x) ? headPosition.x : 0f;
+            float hz = IsFinite(headPosition.z) ? headPosition.z : 0f;
+            float fx = IsFinite(headForward.x) ? headForward.x : 0f;
+            float fz = IsFinite(headForward.z) ? headForward.z : 0f;
+            float dist = IsFinite(distance) ? distance : 0f;
+
+            Vector3 fwd = new Vector3(fx, 0f, fz);
+            if (fwd.sqrMagnitude < 1e-4f || !IsFinite(fwd.sqrMagnitude))
                 fwd = Vector3.forward;
             else
                 fwd.Normalize();
 
-            floorPosition = new Vector3(headPosition.x, 0f, headPosition.z) + fwd * distance;
+            floorPosition = new Vector3(hx, 0f, hz) + fwd * dist;
+            if (!IsFinite(floorPosition))
+                floorPosition = Vector3.zero;
             floorRotation = SafeLookRotation(fwd, Vector3.up);
         }
     }

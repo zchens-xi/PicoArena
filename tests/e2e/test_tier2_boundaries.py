@@ -356,8 +356,17 @@ class TestTier2Boundaries(unittest.TestCase):
 
         # Verify M4 ArenaLanSync 512-entry FIFO sliding window dedup
         lan_sync = strip_cs_comments(read_script("ArenaLanSync.cs"))
-        self.assertNotIn("seenFireKeys.Clear()", lan_sync)
-        self.assertNotIn("seenHitKeys.Clear()", lan_sync)
+        self.assertRegex(lan_sync, r"SeenKeyWindow\s*=\s*512\b")
+        fire_body = extract_cs_method_body(lan_sync, r"void\s+HandleFirePacket\s*\(")
+        hit_body = extract_cs_method_body(lan_sync, r"void\s+HandleHitPacket\s*\(")
+        try_mark_body = extract_cs_method_body(lan_sync, r"bool\s+TryMarkSeen\s*\(")
+        for name, body in (("HandleFirePacket", fire_body), ("HandleHitPacket", hit_body)):
+            self.assertNotIn(".Clear()", body, f"{name} must not clear dedup state")
+            self.assertIn("TryMarkSeen(", body, f"{name} must use TryMarkSeen sliding window")
+        self.assertNotIn(".Clear()", try_mark_body, "TryMarkSeen must evict FIFO, not .Clear()")
+        self.assertRegex(try_mark_body, r"order\.Count\s*>\s*SeenKeyWindow")
+        self.assertIn("order.Dequeue()", try_mark_body)
+        self.assertRegex(try_mark_body, r"set\.Remove\s*\(")
 
 
 if __name__ == "__main__":

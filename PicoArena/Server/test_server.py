@@ -13,6 +13,7 @@ import re
 import socket
 import struct
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1487,6 +1488,7 @@ class TestArenaServerV2(unittest.TestCase):
         vic.join("8902", team=1)
         rs_init = vic.recv_json(srv.MSG_ROOM_STATE)
         p1_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "p1000001")
+        vic_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "vic00011")
         bot_id = next(p["id"] for p in rs_init["players"] if p["id"].startswith("bot"))
 
         st, _, _ = self.http_req("POST", "/api/rooms/8902/start", {"countdown": 0})
@@ -1504,9 +1506,9 @@ class TestArenaServerV2(unittest.TestCase):
 
         stranger = self.make_client("stranger", "Stranger", "PC")
         # 1) Legacy 18B targeting a bot (from both known and unknown ports) must NOT rebind bot.addr
-        p1.send_hit(bot_id, seq=500, damage=1, attacker_slot=p1_slot)
+        vic.send_hit(bot_id, seq=500, damage=1, attacker_slot=vic_slot)
         recv_hit_seq(p1, 500)
-        stranger.send_hit(bot_id, seq=501, damage=1, attacker_slot=p1_slot)
+        stranger.send_hit(bot_id, seq=501, damage=1, attacker_slot=vic_slot)
         time.sleep(0.05)
         with self.server.lock:
             bot_p = self.server.rooms["8902"].players[bot_id]
@@ -1555,6 +1557,8 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(kick_msg.get("code"), "8903")
         self.assertEqual(kick_msg.get("id"), "kck00001")
         self.assertEqual(kick_msg.get("reason"), "kicked")
+        rs_after_kick = kicked.recv_json(srv.MSG_ROOM_STATE)
+        self.assertNotIn("kck00001", [p["id"] for p in rs_after_kick["players"]])
         kicked.drain()
 
         # Non-manual auto-rejoin during 10s cooldown is rejected and receives MSG_KICKED again
@@ -1572,6 +1576,565 @@ class TestArenaServerV2(unittest.TestCase):
         rs_rejoined = kicked.recv_json(srv.MSG_ROOM_STATE)
         rejoined_ids = [p["id"] for p in rs_rejoined["players"]]
         self.assertIn("kck00001", rejoined_ids)
+
+    @staticmethod
+    def _recv_http_response(sock: socket.socket) -> str:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        hdr_end = buf.find(b"\r\n\r\n")
+        if hdr_end < 0:
+            return buf.decode("latin1")
+        hdr_bytes = buf[:hdr_end]
+        body_bytes = buf[hdr_end + 4 :]
+        content_length = 0
+        for line in hdr_bytes.decode("latin1").splitlines()[1:]:
+            if line.lower().startswith("content-length:"):
+                content_length = int(line.split(":", 1)[1].strip())
+                break
+        while len(body_bytes) < content_length:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            body_bytes += chunk
+        return (hdr_bytes + b"\r\n\r\n" + body_bytes).decode("latin1")
+
+    # 29. Tier 5 S1: Join room normalizes punctuation and preserves membership
+    def test_s1_join_room_normalizes_punctuation_and_preserves_room_membership(self) -> None:
+        c1 = self.make_client("s1p1", "P1")
+        c1.join("ROOM-12345")
+        c1.recv_json(srv.MSG_ROOM_STATE)
+
+        c2 = self.make_client("s1p2", "P2")
+        c2.join("ROOM-12345")
+        st2 = c2.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(st2.get("code"), "ROOM1234")
+        self.assertIn("s1p2", [p["id"] for p in st2.get("players", [])])
+
+        c3 = self.make_client("s1p3", "P3")
+        c3.join("4829")
+        c3.recv_json(srv.MSG_ROOM_STATE)
+        c3.join("ROOM-12345")
+        st3 = c3.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(st3.get("code"), "ROOM1234")
+        self.assertIn("s1p3", [p["id"] for p in st3.get("players", [])])
+
+    # 30. Tier 5 S2: FPV TTL enforced on .jpg and .mjpg does not leak ghost slots
+    def test_s2_fpv_ttl_enforced_on_jpg_and_mjpg_does_not_leak_ghost_slots(self) -> None:
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 16 + b"\xff\xd9"
+        status, _, _ = self.http_req_raw(
+            "POST",
+            "/api/fpv/ttlfpv01",
+            raw_body=jpeg,
+            headers={"Content-Type": "image/jpeg"},
+        )
+        self.assertEqual(status, 200)
+
+        slot = self.server._get_fpv_slot("ttlfpv01")
+        self.assertIsNotNone(slot)
+        assert slot is not None
+        with slot.cond:
+            slot.updated_at = time.monotonic() - (srv.FPV_TTL_SEC + 10.0)
+
+        st_jpg, _, _ = self.http_req("GET", "/api/fpv/ttlfpv01.jpg")
+        self.assertEqual(st_jpg, 404, "Expired FPV JPEG older than FPV_TTL_SEC must return 404")
+
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+            sock.sendall(b"GET /api/fpv/ghost999.mjpg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            sock.settimeout(0.25)
+            try:
+                sock.recv(1024)
+            except socket.timeout:
+                pass
+
+        time.sleep(0.1)
+        with self.server._fpv_lock:
+            self.assertNotIn("ghost999", self.server._fpv_slots)
+
+    # 31. Tier 5 S3: UDP HIT rejects same-team friendly fire
+    def test_s3_udp_hit_rejects_same_team_friendly_fire(self) -> None:
+        c1 = self.make_client("ffblue1", "Blue1")
+        c2 = self.make_client("ffblue2", "Blue2")
+        c1.join("4829", team=srv.TEAM_BLUE)
+        c1.recv_json(srv.MSG_ROOM_STATE)
+        c2.join("4829", team=srv.TEAM_BLUE)
+        st = c2.recv_json(srv.MSG_ROOM_STATE)
+
+        players_by_id = {p["id"]: p for p in st["players"]}
+        self.assertEqual(players_by_id["ffblue1"]["team"], srv.TEAM_BLUE)
+        self.assertEqual(players_by_id["ffblue2"]["team"], srv.TEAM_BLUE)
+
+        st_start, _, _ = self.http_req("POST", "/api/rooms/4829/start", {"countdown": 0})
+        self.assertEqual(st_start, 200)
+        b1_slot = players_by_id["ffblue1"]["slot"]
+
+        c2.send_hit("ffblue2", seq=1, damage=4, attacker_slot=b1_slot)
+        time.sleep(0.12)
+
+        _, _, raw = self.http_req("GET", "/api/state?code=4829")
+        snap = json.loads(raw.decode("utf-8"))
+        after = {p["id"]: p for p in snap["players"]}
+        self.assertTrue(after["ffblue2"]["alive"], "Same-team friendly fire must not KO a teammate")
+        self.assertEqual(after["ffblue2"]["petals"], snap["rules"]["maxPetals"])
+        self.assertEqual(after["ffblue1"]["ko"], 0)
+        self.assertEqual(snap["blueScore"], 0)
+
+    # 32. Tier 5 S4: UDP pose seq resets when client rejoins from new socket
+    def test_s4_udp_pose_seq_resets_when_client_rejoins_from_new_socket(self) -> None:
+        c1 = self.make_client("rejoin01", "Rejoin1")
+        c1.join("4829", team=srv.TEAM_BLUE)
+        c1.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_pose(500, (1.0, 1.6, 0.0), (0.0, 0.0, 0.0, 1.0))
+        time.sleep(0.08)
+
+        c1_re = self.make_client("rejoin01", "Rejoin1")
+        c1_re.join("4829", team=srv.TEAM_BLUE)
+        c1_re.recv_json(srv.MSG_ROOM_STATE)
+        c1_re.send_pose(1, (2.22, 1.6, 0.0), (0.0, 0.0, 0.0, 1.0))
+        time.sleep(0.08)
+
+        _, _, raw = self.http_req("GET", "/api/state?code=4829")
+        snap = json.loads(raw.decode("utf-8"))
+        p = next(item for item in snap["players"] if item["id"] == "rejoin01")
+        self.assertAlmostEqual(p["headPos"][0], 2.22, places=2)
+
+    # 33. Tier 5 S5: Chunked POST decodes cleanly or rejects without poisoning keep-alive
+    def test_s5_chunked_post_does_not_silently_succeed_or_poison_keepalive(self) -> None:
+        body = b'{"code":"CHK001"}'
+        chunked_req = (
+            b"POST /api/rooms HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"\r\n"
+            + f"{len(body):x}\r\n".encode("ascii")
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+            sock.sendall(chunked_req)
+            resp1 = self._recv_http_response(sock)
+            status_line = resp1.splitlines()[0]
+            if " 201 " in status_line:
+                self.assertIn("CHK001", resp1)
+                sock.sendall(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                resp2 = self._recv_http_response(sock)
+                self.assertRegex(resp2.splitlines()[0], r"^HTTP/1\.[01]\s+200\b", resp2)
+            else:
+                self.assertRegex(status_line, r"^HTTP/1\.[01]\s+(400|411|501)\b")
+
+    # 34. Tier 5 S2 Regression: Open .mjpg stream resumes immediately after TTL prune & re-upload
+    def test_s2_mjpeg_resumes_after_ttl_prune_and_reupload(self) -> None:
+        cid = "reup01"
+        frame1 = b"\xff\xd8\xff\xe0\x00\x10FRAME1_INITIAL\xff\xd9"
+        frame2 = b"\xff\xd8\xff\xe0\x00\x10FRAME2_RESUMED\xff\xd9"
+
+        def read_mjpg_frame(resp: http.client.HTTPResponse) -> bytes:
+            boundary = resp.readline()
+            while boundary and boundary.strip() != b"--frame":
+                boundary = resp.readline()
+            self.assertEqual(boundary.strip(), b"--frame")
+            content_len = 0
+            while True:
+                hdr_line = resp.readline()
+                if not hdr_line or hdr_line in (b"\r\n", b"\n"):
+                    break
+                if hdr_line.lower().startswith(b"content-length:"):
+                    content_len = int(hdr_line.split(b":", 1)[1].strip())
+            self.assertGreater(content_len, 0)
+            return resp.read(content_len)
+
+        st1, _, _ = self.http_req_raw("POST", f"/api/fpv/{cid}", frame1, {"Content-Type": "image/jpeg"})
+        self.assertEqual(st1, 200)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3.0)
+        try:
+            conn.request("GET", f"/api/fpv/{cid}.mjpg")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(read_mjpg_frame(resp), frame1)
+
+            slot = self.server._get_fpv_slot(cid)
+            self.assertIsNotNone(slot)
+            assert slot is not None
+            with slot.cond:
+                slot.updated_at = time.monotonic() - (srv.FPV_TTL_SEC + 10.0)
+            self.server.prune_devices(time.monotonic())
+            with self.server._fpv_lock:
+                self.assertNotIn(cid, self.server._fpv_slots)
+
+            st2, _, _ = self.http_req_raw("POST", f"/api/fpv/{cid}", frame2, {"Content-Type": "image/jpeg"})
+            self.assertEqual(st2, 200)
+            self.assertEqual(read_mjpg_frame(resp), frame2)
+        finally:
+            conn.close()
+
+    # 35. Tier 5 S4 Regression: Rejoin resets fire & hit seq dedup alongside pose seq
+    def test_s4_rejoin_resets_fire_and_hit_seq_dedup(self) -> None:
+        st, _, _ = self.http_req("POST", "/api/rooms", {
+            "code": "8904",
+            "rules": {"maxPetals": 4, "shieldHp": 3, "duration": 80, "orbSpeed": 16, "winKo": 5},
+        })
+        self.assertEqual(st, 201)
+
+        c1 = self.make_client("rejoinf1", "RejoinFire1")
+        c2 = self.make_client("listen02", "Listener2")
+        c1.join("8904", team=srv.TEAM_BLUE)
+        c1.recv_json(srv.MSG_ROOM_STATE)
+        c2.join("8904", team=srv.TEAM_RED)
+        rs_init = c2.recv_json(srv.MSG_ROOM_STATE)
+        c1_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "rejoinf1")
+
+        st_start, _, _ = self.http_req("POST", "/api/rooms/8904/start", {"countdown": 0})
+        self.assertEqual(st_start, 200)
+        c1.drain()
+        c2.drain()
+
+        c1.send_fire(seq=1, origin=(0.0, 1.4, -0.5), direction=(0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        fire_pkt1 = c2.recv_type(srv.MSG_FIRE)
+        self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt1)[3], 1)
+
+        c1.send_hit("listen02", seq=1, damage=1, attacker_slot=c1_slot, reporter_id="rejoinf1")
+        hit_pkt1 = c2.recv_type(srv.MSG_HIT)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt1)[3], 1)
+        rs1 = c2.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(next(p["petals"] for p in rs1["players"] if p["id"] == "listen02"), 3)
+
+        # Rejoin from a new UDP socket with the same client_id (client nextSeqId resets to 1)
+        c1_re = self.make_client("rejoinf1", "RejoinFire1")
+        c1_re.join("8904", team=srv.TEAM_BLUE)
+        c1_re.recv_json(srv.MSG_ROOM_STATE)
+        c2.drain()
+
+        c1_re.send_fire(seq=1, origin=(0.0, 1.4, -0.5), direction=(0.0, 0.0, 1.0), charged=1, team=srv.TEAM_BLUE)
+        fire_pkt2 = c2.recv_type(srv.MSG_FIRE)
+        self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt2)[3], 1)
+        self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt2)[10], 1)
+
+        c1_re.send_hit("listen02", seq=1, damage=1, attacker_slot=c1_slot, reporter_id="rejoinf1")
+        hit_pkt2 = c2.recv_type(srv.MSG_HIT)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt2)[3], 1)
+        rs2 = c2.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(next(p["petals"] for p in rs2["players"] if p["id"] == "listen02"), 2)
+
+    # 36. Tier 5 S5 Regression: Stacked Transfer-Encoding returns 501 + Connection: close, oversized trailers return 413
+    def test_s5_stacked_transfer_encoding_returns_501(self) -> None:
+        for te_header in ("gzip, chunked", "chunked, gzip", "chunked, chunked"):
+            req = (
+                b"POST /api/rooms HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Transfer-Encoding: {te_header}\r\n".encode("ascii")
+                + b"\r\n0\r\n\r\n"
+            )
+            with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+                sock.sendall(req)
+                resp = self._recv_http_response(sock)
+                status_line = resp.splitlines()[0]
+                self.assertRegex(status_line, r"^HTTP/1\.[01]\s+501\b", f"Expected 501 for {te_header}, got {resp}")
+                self.assertIn("connection: close", resp.lower())
+
+        # Oversized chunked trailer (>64 lines) must be rejected cleanly with 413 + Connection: close
+        excess_trailers = b"".join(f"X-Trailer-{i}: val\r\n".encode("ascii") for i in range(70))
+        body = b'{"code":"TRL001"}'
+        trailer_req = (
+            b"POST /api/rooms HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+            + f"{len(body):x}\r\n".encode("ascii")
+            + body
+            + b"\r\n0\r\n"
+            + excess_trailers
+            + b"\r\n"
+        )
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+            sock.sendall(trailer_req)
+            resp = self._recv_http_response(sock)
+            status_line = resp.splitlines()[0]
+            self.assertRegex(status_line, r"^HTTP/1\.[01]\s+(400|413)\b", resp)
+            self.assertIn("connection: close", resp.lower())
+
+    # 37. Tier 5 Iter3 Challenge 1: Concurrent prune_devices() cannot drop FPV frame or wake .mjpg early
+    def test_fpv_concurrent_prune_does_not_drop_frame_or_notify_early(self) -> None:
+        cid = "racefpv1"
+        frame1 = b"\xff\xd8\xff\xe0\x00\x10RACE_FPV_FRAME_1\xff\xd9"
+        frame2 = b"\xff\xd8\xff\xe0\x00\x10RACE_FPV_FRAME_2\xff\xd9"
+
+        def read_mjpg_frame(resp: http.client.HTTPResponse) -> bytes:
+            boundary = resp.readline()
+            while boundary and boundary.strip() != b"--frame":
+                boundary = resp.readline()
+            self.assertEqual(boundary.strip(), b"--frame")
+            content_len = 0
+            while True:
+                hdr_line = resp.readline()
+                if not hdr_line or hdr_line in (b"\r\n", b"\n"):
+                    break
+                if hdr_line.lower().startswith(b"content-length:"):
+                    content_len = int(hdr_line.split(b":", 1)[1].strip())
+            self.assertGreater(content_len, 0)
+            return resp.read(content_len)
+
+        # Verify _fpv_created_cond only fires AFTER slot.frame and slot.updated_at are populated
+        cond_cid = "racecond1"
+        cond_frame = b"\xff\xd8\xff\xe0\x00\x10COND_ORDER_CHECK\xff\xd9"
+        cond_ready = threading.Event()
+        cond_observed: Dict[str, Any] = {}
+
+        def wait_created() -> None:
+            with self.server._fpv_lock:
+                cond_ready.set()
+                self.server._fpv_created_cond.wait_for(
+                    lambda: cond_cid in self.server._fpv_slots, timeout=2.0
+                )
+                s = self.server._fpv_slots.get(cond_cid)
+                if s is not None:
+                    with s.cond:
+                        cond_observed["frame"] = s.frame
+                        cond_observed["seq"] = s.seq
+                        cond_observed["updated_at"] = s.updated_at
+
+        wt = threading.Thread(target=wait_created, daemon=True)
+        wt.start()
+        self.assertTrue(cond_ready.wait(timeout=1.0))
+        st_c, _, _ = self.http_req_raw("POST", f"/api/fpv/{cond_cid}", cond_frame, {"Content-Type": "image/jpeg"})
+        self.assertEqual(st_c, 200)
+        wt.join(timeout=2.0)
+        self.assertEqual(cond_observed.get("frame"), cond_frame)
+        self.assertEqual(cond_observed.get("seq"), 1)
+        self.assertGreater(cond_observed.get("updated_at", 0.0), 0.0)
+
+        # Open .mjpg stream before any frame exists while prune_devices() hammers concurrently
+        stop_prune = threading.Event()
+        none_frame_seen: List[str] = []
+
+        def prune_hammer() -> None:
+            while not stop_prune.is_set():
+                with self.server._fpv_lock:
+                    for k, s in self.server._fpv_slots.items():
+                        with s.cond:
+                            if s.frame is None:
+                                none_frame_seen.append(k)
+                self.server.prune_devices(time.monotonic())
+
+        pt = threading.Thread(target=prune_hammer, daemon=True)
+        conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3.0)
+        try:
+            conn.request("GET", f"/api/fpv/{cid}.mjpg")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+
+            pt.start()
+            st1, _, _ = self.http_req_raw("POST", f"/api/fpv/{cid}", frame1, {"Content-Type": "image/jpeg"})
+            self.assertEqual(st1, 200)
+
+            st_jpg1, _, jpg1 = self.http_req_raw("GET", f"/api/fpv/{cid}.jpg")
+            self.assertEqual(st_jpg1, 200)
+            self.assertEqual(jpg1, frame1)
+            self.assertEqual(read_mjpg_frame(resp), frame1)
+
+            # Burst of fresh uploads racing with continuous prune_devices()
+            for idx in range(15):
+                bcid = f"raceb_{idx}"
+                bframe = b"\xff\xd8\xff\xe0\x00\x10BURST_" + f"{idx}".encode("ascii") + b"\xff\xd9"
+                bst, _, _ = self.http_req_raw("POST", f"/api/fpv/{bcid}", bframe, {"Content-Type": "image/jpeg"})
+                self.assertEqual(bst, 200)
+                gst, _, gbytes = self.http_req_raw("GET", f"/api/fpv/{bcid}.jpg")
+                self.assertEqual(gst, 200, f"Burst frame {bcid} was dropped by concurrent prune_devices")
+                self.assertEqual(gbytes, bframe)
+
+            # TTL-boundary re-upload racing with prune_devices()
+            slot = self.server._get_fpv_slot(cid)
+            self.assertIsNotNone(slot)
+            assert slot is not None
+            with slot.cond:
+                slot.updated_at = time.monotonic() - (srv.FPV_TTL_SEC + 10.0)
+            st2, _, _ = self.http_req_raw("POST", f"/api/fpv/{cid}", frame2, {"Content-Type": "image/jpeg"})
+            self.assertEqual(st2, 200)
+            st_jpg2, _, jpg2 = self.http_req_raw("GET", f"/api/fpv/{cid}.jpg")
+            self.assertEqual(st_jpg2, 200)
+            self.assertEqual(jpg2, frame2)
+            self.assertEqual(read_mjpg_frame(resp), frame2)
+        finally:
+            stop_prune.set()
+            pt.join(timeout=1.5)
+            conn.close()
+
+        self.assertEqual(none_frame_seen, [], f"Found FpvSlot with frame=None in _fpv_slots: {none_frame_seen}")
+
+    # 38. Tier 5 Iter3 Challenge 2a: Split Transfer-Encoding header lines rejected with 501 + Connection: close
+    def test_split_transfer_encoding_headers_return_501(self) -> None:
+        header_pairs = [
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        ]
+        body = b'{"code":"SPLT1"}'
+        chunked_payload = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+
+        for hdr_pair in header_pairs:
+            for method, path in (("POST", "/api/rooms"), ("PATCH", "/api/rooms/4829/rules")):
+                req = (
+                    f"{method} {path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"{hdr_pair}\r\n"
+                ).encode("ascii") + chunked_payload
+                with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+                    sock.sendall(req)
+                    resp = self._recv_http_response(sock)
+                    status_line = resp.splitlines()[0]
+                    self.assertRegex(status_line, r"^HTTP/1\.[01]\s+501\b", f"Expected 501 for {hdr_pair!r}, got {resp}")
+                    self.assertIn("connection: close", resp.lower())
+
+    # 39. Tier 5 Iter3 Challenge 2b: POST /api/fpv/<cid> supports chunked JPEG and rejects stacked/split TE with 501
+    def test_fpv_chunked_upload_and_stacked_te(self) -> None:
+        cid = "chkfpv01"
+        jpeg = b"\xff\xd8\xff\xe0\x00\x10CHUNKED_FPV_JPEG_PART1_PART2\xff\xd9"
+        part1, part2 = jpeg[:14], jpeg[14:]
+        chunked_body = (
+            f"{len(part1):x}\r\n".encode("ascii") + part1 + b"\r\n"
+            + f"{len(part2):x}\r\n".encode("ascii") + part2 + b"\r\n"
+            + b"0\r\n\r\n"
+        )
+        req1 = (
+            f"POST /api/fpv/{cid} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Type: image/jpeg\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+        ).encode("ascii") + chunked_body
+
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+            sock.sendall(req1)
+            resp1 = self._recv_http_response(sock)
+            self.assertRegex(resp1.splitlines()[0], r"^HTTP/1\.[01]\s+200\b", resp1)
+            # Keep-alive remains intact after chunked POST /api/fpv/<cid>
+            sock.sendall(f"GET /api/fpv/{cid}.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii"))
+            resp2 = self._recv_http_response(sock)
+            self.assertRegex(resp2.splitlines()[0], r"^HTTP/1\.[01]\s+200\b", resp2)
+            self.assertIn("CHUNKED_FPV_JPEG_PART1_PART2", resp2)
+
+        # Oversized chunked POST /api/fpv/<cid> (> MAX_FPV_BYTES) -> 413 + Connection: close
+        oversize = b"\xff\xd8" + (b"\x00" * (srv.MAX_FPV_BYTES + 1))
+        req_over = (
+            f"POST /api/fpv/{cid} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Type: image/jpeg\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n"
+            f"{len(oversize):x}\r\n"
+        ).encode("ascii") + oversize + b"\r\n0\r\n\r\n"
+        with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+            sock.sendall(req_over)
+            resp_over = self._recv_http_response(sock)
+            self.assertRegex(resp_over.splitlines()[0], r"^HTTP/1\.[01]\s+413\b", resp_over)
+            self.assertIn("connection: close", resp_over.lower())
+
+        # Stacked & split TE on POST /api/fpv/<cid> -> 501 + Connection: close
+        for te_lines in (
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+        ):
+            req_bad = (
+                f"POST /api/fpv/{cid} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1\r\n"
+                f"Content-Type: image/jpeg\r\n"
+                f"{te_lines}\r\n0\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+                sock.sendall(req_bad)
+                resp_bad = self._recv_http_response(sock)
+                self.assertRegex(resp_bad.splitlines()[0], r"^HTTP/1\.[01]\s+501\b", resp_bad)
+                self.assertIn("connection: close", resp_bad.lower())
+
+    # 40. Tier 5 Iter3 Challenge 2c: Stalled Content-Length body returns 408 + Connection: close
+    def test_stalled_content_length_returns_408_and_closes(self) -> None:
+        orig_timeout = srv.HTTP_BODY_TIMEOUT_SEC
+        srv.HTTP_BODY_TIMEOUT_SEC = 0.2
+        try:
+            cases = [
+                ("POST /api/rooms", "application/json", b'{"co'),
+                ("POST /api/fpv/stall01", "image/jpeg", b"\xff\xd8\xff\xe0"),
+            ]
+            for target, ctype, partial in cases:
+                req = (
+                    f"{target} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    f"Content-Length: 100\r\n\r\n"
+                ).encode("ascii") + partial
+                with socket.create_connection(("127.0.0.1", self.http_port), timeout=2.0) as sock:
+                    t0 = time.monotonic()
+                    sock.sendall(req)
+                    resp = self._recv_http_response(sock)
+                    elapsed = time.monotonic() - t0
+                    self.assertRegex(resp.splitlines()[0], r"^HTTP/1\.[01]\s+408\b", resp)
+                    self.assertIn("connection: close", resp.lower())
+                    self.assertLess(elapsed, 1.5)
+        finally:
+            srv.HTTP_BODY_TIMEOUT_SEC = orig_timeout
+
+    # 41. Tier 5 Iter3 Challenge 3: REST room code normalization consistency
+    def test_rest_room_code_normalization_consistency(self) -> None:
+        st, _, raw = self.http_req("POST", "/api/rooms", {"code": "ROOM-12345"})
+        self.assertEqual(st, 201)
+        created = json.loads(raw.decode("utf-8"))
+        self.assertEqual(created["code"], "ROOM1234")
+
+        st_s, _, raw_s = self.http_req("GET", "/api/state?code=ROOM-12345")
+        self.assertEqual(st_s, 200)
+        self.assertEqual(json.loads(raw_s.decode("utf-8"))["code"], "ROOM1234")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3.0)
+        try:
+            conn.request("GET", "/api/stream?code=ROOM-12345")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            line = resp.readline().decode("utf-8")
+            while not line.startswith("data: "):
+                line = resp.readline().decode("utf-8")
+            self.assertEqual(json.loads(line[6:].strip())["code"], "ROOM1234")
+        finally:
+            conn.close()
+
+        st_p, _, raw_p = self.http_req("PATCH", "/api/rooms/ROOM-12345/rules", {"maxPetals": 6})
+        self.assertEqual(st_p, 200)
+        self.assertEqual(json.loads(raw_p.decode("utf-8"))["rules"]["maxPetals"], 6)
+
+        st_d, _, raw_d = self.http_req("POST", "/api/rooms/ROOM-12345/demo", {"count": 1})
+        self.assertEqual(st_d, 200)
+        demo_snap = json.loads(raw_d.decode("utf-8"))
+        self.assertEqual(demo_snap["spawned"], 1)
+        bot_id = demo_snap["players"][0]["id"]
+        bot_team = demo_snap["players"][0]["team"]
+
+        st_st, _, raw_st = self.http_req("POST", "/api/rooms/ROOM-12345/start", {"countdown": 0})
+        self.assertEqual(st_st, 200)
+        self.assertEqual(json.loads(raw_st.decode("utf-8"))["state"], "PLAYING")
+
+        st_sw, _, raw_sw = self.http_req("POST", f"/api/rooms/ROOM-12345/players/{bot_id}/switch", {"team": 1 - bot_team})
+        self.assertEqual(st_sw, 200)
+        self.assertEqual(json.loads(raw_sw.decode("utf-8"))["players"][0]["team"], 1 - bot_team)
+
+        st_rs, _, raw_rs = self.http_req("POST", "/api/rooms/ROOM-12345/reset", {})
+        self.assertEqual(st_rs, 200)
+        self.assertEqual(json.loads(raw_rs.decode("utf-8"))["state"], "WAITING")
+
+        st_dd, _, raw_dd = self.http_req("DELETE", "/api/rooms/ROOM-12345/demo")
+        self.assertEqual(st_dd, 200)
+        self.assertEqual(json.loads(raw_dd.decode("utf-8"))["removed"], 1)
+
+        st_del, _, raw_del = self.http_req("DELETE", "/api/rooms/ROOM-12345")
+        self.assertEqual(st_del, 200)
+        self.assertEqual(json.loads(raw_del.decode("utf-8"))["deleted"], "ROOM1234")
+
+        st_gone, _, _ = self.http_req("GET", "/api/state?code=ROOM-12345")
+        self.assertEqual(st_gone, 404)
+        st_punct, _, _ = self.http_req("GET", "/api/state?code=---")
+        self.assertEqual(st_punct, 404)
 
 
 if __name__ == "__main__":

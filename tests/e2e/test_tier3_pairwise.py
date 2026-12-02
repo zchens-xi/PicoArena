@@ -10,6 +10,7 @@ import unittest
 from tests.e2e.helpers import (
     DASHBOARD_HTML,
     ManagedArenaServer,
+    PICO_ARENA_SHADERS_DIR,
     UdpWireClient,
     UnityPlayerProcess,
     XvfbDisplay,
@@ -194,7 +195,10 @@ class TestTier3Pairwise(unittest.TestCase):
     def test_t3_p06_hex_shield_crack_shatter_with_48khz_audio(self) -> None:
         stage = strip_cs_comments(read_script("PracticeStage.cs"))
         audio = strip_cs_comments(read_script("ArenaAudio.cs"))
-        self.assertIn("HadoHexShield", stage)
+        self.assertTrue((PICO_ARENA_SHADERS_DIR / "HadoHexShield.shader").is_file())
+        self.assertRegex(stage, r'Shader\.Find\("PicoArena/Hado\s*Hex\s*Shield"\)')
+        set_score_body = extract_cs_method_body(stage, r"void\s+SetScore\s*\(")
+        self.assertIn("SpawnShieldShatterBurst", set_score_body)
         self.assertRegex(stage, r"(_Crack|_Damage|_HitTime|_ShieldRatio)", re.IGNORECASE)
         self.assertRegex(audio, r"SampleRate\s*=\s*48000\b")
         self.assertIn("PlayShieldBlock", audio)
@@ -202,7 +206,14 @@ class TestTier3Pairwise(unittest.TestCase):
 
     def test_t3_p07_port_fallback_beacon_discovery_vs_server_pinning(self) -> None:
         lan_sync = strip_cs_comments(read_script("ArenaLanSync.cs"))
-        self.assertRegex(lan_sync, r"(endpointPinned|pinnedServer|hasExplicitServer)")
+        self.assertRegex(
+            lan_sync,
+            r"(serverPinned|IsServerPinned|endpointPinned|pinnedServer|hasExplicitServer)",
+        )
+        disc_body = extract_cs_method_body(lan_sync, r"void\s+DrainDiscovery\s*\(")
+        game_body = extract_cs_method_body(lan_sync, r"void\s+DrainGame\s*\(")
+        self.assertRegex(disc_body, r"if\s*\(\s*serverPinned\s*\)\s*\{[^}]*!sameEndpoint[^}]*continue\s*;")
+        self.assertRegex(game_body, r"serverPinned\s*\|\|\s*InRoom[^;]*continue\s*;")
         h_busy = find_free_tcp_port("127.0.0.1")
         u_busy = find_free_udp_port("127.0.0.1")
         disc = find_free_udp_port("127.0.0.1")

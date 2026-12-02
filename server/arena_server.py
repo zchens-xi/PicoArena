@@ -110,6 +110,7 @@ DEVICE_TIMEOUT_SEC = 10.0
 MAX_FPV_BYTES = 256 * 1024
 FPV_TTL_SEC = 60.0
 FPV_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+HTTP_BODY_TIMEOUT_SEC = 10.0
 HEARTBEAT_INTERVAL_SEC = 0.5   # 2 Hz ROOM_STATE heartbeat
 BEACON_INTERVAL_SEC = 1.0      # 1 Hz Discovery beacon
 TICK_RATE_HZ = 30.0
@@ -204,6 +205,10 @@ def normalize_client_id(raw: Any) -> str:
     if len(cleaned) > 8:
         cleaned = cleaned[:8]
     return cleaned
+
+
+def normalize_room_code(code: Any) -> str:
+    return "".join(ch for ch in str(code or "").strip() if ch.isalnum())[:8]
 
 
 def encode_client_id_8(client_id: str) -> bytes:
@@ -529,6 +534,7 @@ class FpvSlot:
     frame: Optional[bytes] = None
     seq: int = 0
     updated_at: float = 0.0
+    retired: bool = False
 
 
 @dataclass
@@ -681,6 +687,8 @@ class ArenaRoom:
             if addr is not None:
                 existing.addr = addr
             existing.last_seen = now
+            existing.last_pose_seq = -1
+            existing.last_pose_at = 0.0
             if not isinstance(requested_team, bool) and requested_team in (TEAM_BLUE, TEAM_RED) and requested_team != existing.team:
                 new_slot = self.find_free_slot(requested_team)
                 if new_slot is not None:
@@ -757,6 +765,25 @@ class ArenaRoom:
             if p.slot == slot:
                 return p
         return None
+
+    def clear_client_seq_history(self, client_id: str) -> None:
+        cid = normalize_client_id(client_id)
+        if not cid:
+            return
+        player = self.players.get(cid)
+        if player is not None:
+            player.last_pose_seq = -1
+            player.last_pose_at = 0.0
+        if self._seen_fire:
+            kept_fire = [item for item in self._seen_fire if item[0] != cid]
+            self._seen_fire.clear()
+            self._seen_fire.extend(kept_fire)
+            self._seen_fire_set = set(kept_fire)
+        if self._seen_hit:
+            kept_hit = [item for item in self._seen_hit if item[0] != cid and item[1] != cid]
+            self._seen_hit.clear()
+            self._seen_hit.extend(kept_hit)
+            self._seen_hit_set = set(kept_hit)
 
     def mark_fire_seen(self, sender_id: str, seq: int) -> bool:
         key = (sender_id, seq)
@@ -1060,6 +1087,7 @@ class ArenaServer:
         self.devices: Dict[str, DeviceInfo] = {}  # normalized clientId -> DeviceInfo
 
         self._fpv_lock = threading.Lock()
+        self._fpv_created_cond = threading.Condition(self._fpv_lock)
         self._fpv_slots: Dict[str, FpvSlot] = {}
 
         self.started_at = time.monotonic()
@@ -1080,52 +1108,80 @@ class ArenaServer:
 
     # ---- FPV & LAN Device Helpers ----
 
-    def _get_or_create_fpv_slot(self, cid: str) -> FpvSlot:
+    def _store_fpv_frame(self, cid: str, raw: bytes) -> int:
+        now = time.monotonic()
         with self._fpv_lock:
             slot = self._fpv_slots.get(cid)
-            if slot is None:
-                slot = FpvSlot(cond=threading.Condition())
+            if slot is None or slot.retired:
+                slot = FpvSlot(
+                    cond=threading.Condition(),
+                    frame=raw,
+                    seq=1,
+                    updated_at=now,
+                    retired=False,
+                )
                 self._fpv_slots[cid] = slot
-            return slot
+                seq = slot.seq
+            else:
+                with slot.cond:
+                    slot.frame = raw
+                    slot.seq += 1
+                    slot.updated_at = now
+                    seq = slot.seq
+                    slot.cond.notify_all()
+            self._fpv_created_cond.notify_all()
+            return seq
 
-    def _matching_fpv_slots(self, cid: str) -> List[FpvSlot]:
+    def _matching_fpv_slots_unlocked(self, cid: str) -> List[FpvSlot]:
         norm_cid = normalize_client_id(cid)
         slots: List[FpvSlot] = []
         seen: Set[int] = set()
-        with self._fpv_lock:
-            for key in (cid, norm_cid):
-                if key:
-                    s = self._fpv_slots.get(key)
-                    if s is not None and id(s) not in seen:
-                        slots.append(s)
-                        seen.add(id(s))
-            for slot_cid, s in self._fpv_slots.items():
-                if id(s) not in seen and normalize_client_id(slot_cid) == cid:
+        for key in (cid, norm_cid):
+            if key:
+                s = self._fpv_slots.get(key)
+                if s is not None and id(s) not in seen:
                     slots.append(s)
                     seen.add(id(s))
+        for slot_cid, s in self._fpv_slots.items():
+            if id(s) not in seen and normalize_client_id(slot_cid) == cid:
+                slots.append(s)
+                seen.add(id(s))
         return slots
 
-    def _get_fpv_slot(self, cid: str) -> Optional[FpvSlot]:
+    def _matching_fpv_slots(self, cid: str) -> List[FpvSlot]:
+        with self._fpv_lock:
+            return self._matching_fpv_slots_unlocked(cid)
+
+    def _get_fpv_slot_unlocked(self, cid: str, now: float) -> Optional[FpvSlot]:
         best_slot: Optional[FpvSlot] = None
         best_updated_at = -1.0
-        for slot in self._matching_fpv_slots(cid):
+        for slot in self._matching_fpv_slots_unlocked(cid):
             with slot.cond:
-                if slot.frame is not None and slot.updated_at >= best_updated_at:
+                if (
+                    not slot.retired
+                    and slot.frame is not None
+                    and (now - slot.updated_at) <= FPV_TTL_SEC
+                    and slot.updated_at >= best_updated_at
+                ):
                     best_slot = slot
                     best_updated_at = slot.updated_at
-        if best_slot is not None:
-            return best_slot
+        return best_slot
+
+    def _get_fpv_slot(self, cid: str) -> Optional[FpvSlot]:
+        now = time.monotonic()
         with self._fpv_lock:
-            return self._fpv_slots.get(cid)
+            return self._get_fpv_slot_unlocked(cid, now)
 
     def _get_fpv_meta(self, cid: str, now: float) -> Tuple[bool, float]:
         best_updated_at: Optional[float] = None
-        for slot in self._matching_fpv_slots(cid):
-            with slot.cond:
-                if slot.frame is None or (now - slot.updated_at) > FPV_TTL_SEC:
-                    continue
-                if best_updated_at is None or slot.updated_at > best_updated_at:
-                    best_updated_at = slot.updated_at
+        with self._fpv_lock:
+            slots = self._matching_fpv_slots_unlocked(cid)
+            for slot in slots:
+                with slot.cond:
+                    if slot.retired or slot.frame is None or (now - slot.updated_at) > FPV_TTL_SEC:
+                        continue
+                    if best_updated_at is None or slot.updated_at > best_updated_at:
+                        best_updated_at = slot.updated_at
         if best_updated_at is None:
             return False, 0.0
         updated_ms = round(max(0.0, (now - best_updated_at) * 1000.0), 1)
@@ -1144,6 +1200,16 @@ class ArenaServer:
             ]
             for cid in stale:
                 self.devices.pop(cid, None)
+        with self._fpv_lock:
+            expired_fpv: List[str] = []
+            for fcid, slot in self._fpv_slots.items():
+                with slot.cond:
+                    if slot.frame is None or (now - slot.updated_at) > FPV_TTL_SEC:
+                        slot.retired = True
+                        slot.cond.notify_all()
+                        expired_fpv.append(fcid)
+            for fcid in expired_fpv:
+                self._fpv_slots.pop(fcid, None)
 
     def get_devices_snapshot(self, now: float) -> List[Dict[str, Any]]:
         with self.lock:
@@ -1203,7 +1269,7 @@ class ArenaServer:
     ) -> ArenaRoom:
         with self.lock:
             if code is not None and str(code).strip():
-                clean = "".join(ch for ch in str(code).strip() if ch.isalnum())[:8]
+                clean = normalize_room_code(code)
                 if not clean:
                     clean = self._generate_room_code()
                 if clean in self.rooms:
@@ -1220,22 +1286,28 @@ class ArenaServer:
             return room
 
     def delete_room(self, code: str) -> bool:
+        clean = normalize_room_code(code)
+        if not clean:
+            return False
         with self.lock:
-            room = self.rooms.pop(code, None)
+            room = self.rooms.pop(clean, None)
             if room is None:
                 return False
             for cid, p in list(room.players.items()):
                 self.client_room.pop(cid, None)
-                self._clear_player_addr(code, p)
+                self._clear_player_addr(clean, p)
                 self._sync_device_room_code(cid, "")
-            self.log(f"Deleted room {code}")
+            self.log(f"Deleted room {clean}")
             return True
 
     def get_room(self, code: Optional[str] = None) -> Optional[ArenaRoom]:
         with self.lock:
-            if code and code in self.rooms:
-                return self.rooms[code]
-            if not code and self.rooms:
+            if code is not None and str(code).strip():
+                clean = normalize_room_code(code)
+                if not clean:
+                    return None
+                return self.rooms.get(clean)
+            if self.rooms:
                 return next(iter(self.rooms.values()))
             return None
 
@@ -1386,22 +1458,12 @@ class ArenaServer:
             cid = f"p{random.randint(1000000, 9999999)}"
         name = str(body.get("name") or f"Player-{cid[:4]}")
         device = str(body.get("device") or "PICO")
-        req_code = str(body.get("code") or "").strip()
+        req_code = normalize_room_code(body.get("code"))
         raw_team = body.get("team", None)
         req_team = raw_team if (not isinstance(raw_team, bool) and raw_team in (TEAM_BLUE, TEAM_RED)) else None
 
         with self.lock:
-            # Remove from previous room if switching rooms
             prev_code = self.client_room.get(cid)
-            if prev_code and prev_code != req_code:
-                prev_room = self.rooms.get(prev_code)
-                if prev_room is not None:
-                    prev_p = prev_room.remove_player(cid)
-                    self._clear_player_addr(prev_code, prev_p)
-                    self.broadcast_room_state(prev_room)
-                self.client_room.pop(cid, None)
-                self._sync_device_room_code(cid, "")
-
             room: Optional[ArenaRoom] = None
             if req_code:
                 room = self.rooms.get(req_code)
@@ -1425,8 +1487,23 @@ class ArenaServer:
             elif kicked_exp > 0.0:
                 room.kicked_until.pop(cid, None)
 
+            if cid not in room.players and len(room.players) >= MAX_PLAYERS_PER_ROOM:
+                self.broadcast_room_state(room, extra_addr=addr)
+                return
+
+            # Remove from previous room only after target room is validated/available
+            if prev_code and prev_code != room.code:
+                prev_room = self.rooms.get(prev_code)
+                if prev_room is not None:
+                    prev_p = prev_room.remove_player(cid)
+                    self._clear_player_addr(prev_code, prev_p)
+                    self.broadcast_room_state(prev_room)
+                self.client_room.pop(cid, None)
+                self._sync_device_room_code(cid, "")
+
             player = room.add_or_update_player(cid, name, device, req_team, None, now, is_bot=False)
             if player is not None:
+                room.clear_client_seq_history(cid)
                 self._rebind_player_addr(room, player, addr)
                 self.client_room[cid] = room.code
                 self._sync_device_room_code(cid, room.code)
@@ -1666,8 +1743,12 @@ class ArenaServer:
             if 0 <= in_attacker_slot < MAX_PLAYERS_PER_ROOM:
                 cand = room.find_player_by_slot(in_attacker_slot)
                 if cand is not None and cand.client_id != victim.client_id:
+                    if cand.team == victim.team:
+                        return
                     attacker = cand
             if attacker is None and sender is not None and sender.client_id != victim.client_id:
+                if sender.team == victim.team:
+                    return
                 attacker = sender
 
             attacker_key = attacker.client_id if attacker else f"slot{in_attacker_slot}"
@@ -2024,8 +2105,128 @@ class ArenaServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _read_chunked_body(self, max_bytes: int = 65536) -> bytes:
+                chunks: List[bytes] = []
+                total = 0
+                while True:
+                    line = self.rfile.readline(4096)
+                    if not line:
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Incomplete chunked body", close_conn=True)
+                    if not line.endswith(b"\n"):
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Chunk header too long", close_conn=True)
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Invalid chunk size", close_conn=True)
+                    try:
+                        chunk_size = int(size_str, 16)
+                    except ValueError as exc:
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Invalid chunk size", close_conn=True) from exc
+                    if chunk_size < 0:
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Negative chunk size", close_conn=True)
+                    if chunk_size == 0:
+                        max_trailer_lines = 64
+                        max_trailer_bytes = 16384
+                        trailer_lines = 0
+                        trailer_bytes = 0
+                        while True:
+                            trailer = self.rfile.readline(4096)
+                            if not trailer:
+                                raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Incomplete chunked trailer", close_conn=True)
+                            if not trailer.endswith(b"\n"):
+                                raise _HttpBodyError(
+                                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                    "Chunked trailer line too long",
+                                    close_conn=True,
+                                )
+                            trailer_lines += 1
+                            trailer_bytes += len(trailer)
+                            if trailer_lines > max_trailer_lines or trailer_bytes > max_trailer_bytes:
+                                raise _HttpBodyError(
+                                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                    "Chunked trailer too large",
+                                    close_conn=True,
+                                )
+                            if trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    total += chunk_size
+                    if total > max_bytes:
+                        raise _HttpBodyError(
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            "Request Entity Too Large",
+                            close_conn=True,
+                        )
+                    data = self.rfile.read(chunk_size)
+                    if len(data) != chunk_size:
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Incomplete chunked data", close_conn=True)
+                    chunks.append(data)
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Malformed chunk terminator", close_conn=True)
+                return b"".join(chunks)
+
+            def _parse_transfer_encoding(self) -> Tuple[bool, List[str], str]:
+                values = self.headers.get_all("Transfer-Encoding") or []
+                if not values:
+                    return False, [], ""
+                tokens: List[str] = []
+                for val in values:
+                    for part in str(val).split(","):
+                        tok = part.strip().lower()
+                        if tok:
+                            tokens.append(tok)
+                return True, tokens, ", ".join(str(v).strip() for v in values)
+
+            def _read_chunked_with_timeout(self, max_bytes: int) -> bytes:
+                prev_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(HTTP_BODY_TIMEOUT_SEC)
+                    return self._read_chunked_body(max_bytes)
+                except (TimeoutError, socket.timeout) as exc:
+                    raise _HttpBodyError(HTTPStatus.REQUEST_TIMEOUT, "Request body timeout", close_conn=True) from exc
+                finally:
+                    try:
+                        self.connection.settimeout(prev_timeout)
+                    except OSError:
+                        pass
+
+            def _read_fixed_body(self, length: int, incomplete_msg: str) -> bytes:
+                prev_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(HTTP_BODY_TIMEOUT_SEC)
+                    raw = self.rfile.read(length)
+                except (TimeoutError, socket.timeout) as exc:
+                    raise _HttpBodyError(HTTPStatus.REQUEST_TIMEOUT, "Request body timeout", close_conn=True) from exc
+                finally:
+                    try:
+                        self.connection.settimeout(prev_timeout)
+                    except OSError:
+                        pass
+                if len(raw) != length:
+                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, incomplete_msg, close_conn=True)
+                return raw
+
             def _read_json_body(self) -> Dict[str, Any]:
-                raw_len = self.headers.get("Content-Length")
+                has_te, tokens, te_desc = self._parse_transfer_encoding()
+                if has_te:
+                    if tokens == ["chunked"]:
+                        raw = self._read_chunked_with_timeout(65536)
+                        if not raw:
+                            return {}
+                        parsed = json.loads(raw.decode("utf-8"))
+                        if not isinstance(parsed, dict):
+                            raise ValueError("JSON body must be an object")
+                        return parsed
+                    raise _HttpBodyError(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        f"Unsupported Transfer-Encoding: {te_desc}",
+                        close_conn=True,
+                    )
+
+                cl_values = self.headers.get_all("Content-Length") or []
+                if len(cl_values) > 1:
+                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Multiple Content-Length headers", close_conn=True)
+                raw_len = cl_values[0] if cl_values else None
                 if raw_len is None or not str(raw_len).strip():
                     length = 0
                 else:
@@ -2043,9 +2244,7 @@ class ArenaServer:
                         "Request Entity Too Large",
                         close_conn=True,
                     )
-                raw = self.rfile.read(length)
-                if len(raw) != length:
-                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Incomplete JSON body", close_conn=True)
+                raw = self._read_fixed_body(length, "Incomplete JSON body")
                 if not raw:
                     return {}
                 parsed = json.loads(raw.decode("utf-8"))
@@ -2140,11 +2339,13 @@ class ArenaServer:
                     if not FPV_CLIENT_ID_RE.match(cid):
                         self._send_json({"error": "Invalid client_id"}, HTTPStatus.BAD_REQUEST)
                         return
+                    now = time.monotonic()
                     slot = server_ref._get_fpv_slot(cid)
                     frame: Optional[bytes] = None
                     if slot is not None:
                         with slot.cond:
-                            frame = slot.frame
+                            if slot.frame is not None and (now - slot.updated_at) <= FPV_TTL_SEC:
+                                frame = slot.frame
                     if frame is None:
                         self._send_json({"error": "No FPV frame"}, HTTPStatus.NOT_FOUND)
                         return
@@ -2178,20 +2379,39 @@ class ArenaServer:
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
 
-                slot = server_ref._get_fpv_slot(cid) or server_ref._get_or_create_fpv_slot(cid)
                 last_seq = -1
+                active_slot: Optional[FpvSlot] = None
                 try:
                     while not server_ref._stop_event.is_set():
+                        with server_ref._fpv_lock:
+                            slot = server_ref._get_fpv_slot_unlocked(cid, time.monotonic())
+                            if slot is None:
+                                active_slot = None
+                                last_seq = -1
+                                server_ref._fpv_created_cond.wait(timeout=0.5)
+                                continue
+                        if slot is not active_slot:
+                            active_slot = slot
+                            last_seq = -1
                         frame: Optional[bytes] = None
                         cur_seq = last_seq
                         with slot.cond:
                             slot.cond.wait_for(
-                                lambda: (slot.frame is not None and slot.seq != last_seq) or server_ref._stop_event.is_set(),
+                                lambda: (
+                                    slot.frame is not None
+                                    and slot.seq != last_seq
+                                    and (time.monotonic() - slot.updated_at) <= FPV_TTL_SEC
+                                )
+                                or slot.retired
+                                or server_ref._stop_event.is_set(),
                                 timeout=2.0,
                             )
                             if server_ref._stop_event.is_set():
                                 break
-                            if slot.frame is not None and slot.seq != last_seq:
+                            if slot.retired:
+                                continue
+                            now = time.monotonic()
+                            if slot.frame is not None and slot.seq != last_seq and (now - slot.updated_at) <= FPV_TTL_SEC:
                                 frame = slot.frame
                                 cur_seq = slot.seq
                         if frame is not None:
@@ -2256,37 +2476,60 @@ class ArenaServer:
                         self.close_connection = True
                         self._send_json({"error": "Unsupported Content-Type; expected image/jpeg"}, HTTPStatus.BAD_REQUEST)
                         return
-                    raw_len = self.headers.get("Content-Length")
                     try:
-                        if raw_len is None or not str(raw_len).strip():
-                            raise ValueError("Missing Content-Length")
-                        length = int(str(raw_len).strip())
-                    except ValueError:
-                        self.close_connection = True
-                        self._send_json({"error": "Missing or invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+                        has_te, tokens, te_desc = self._parse_transfer_encoding()
+                        if has_te:
+                            if tokens != ["chunked"]:
+                                raise _HttpBodyError(
+                                    HTTPStatus.NOT_IMPLEMENTED,
+                                    f"Unsupported Transfer-Encoding: {te_desc}",
+                                    close_conn=True,
+                                )
+                            raw = self._read_chunked_with_timeout(MAX_FPV_BYTES)
+                        else:
+                            cl_values = self.headers.get_all("Content-Length") or []
+                            if len(cl_values) > 1:
+                                raise _HttpBodyError(
+                                    HTTPStatus.BAD_REQUEST,
+                                    "Multiple Content-Length headers",
+                                    close_conn=True,
+                                )
+                            raw_len = cl_values[0] if cl_values else None
+                            try:
+                                if raw_len is None or not str(raw_len).strip():
+                                    raise ValueError("Missing Content-Length")
+                                length = int(str(raw_len).strip())
+                            except ValueError as exc:
+                                raise _HttpBodyError(
+                                    HTTPStatus.BAD_REQUEST,
+                                    "Missing or invalid Content-Length",
+                                    close_conn=True,
+                                ) from exc
+                            if length <= 0:
+                                raise _HttpBodyError(
+                                    HTTPStatus.BAD_REQUEST,
+                                    "Missing or invalid Content-Length",
+                                    close_conn=True,
+                                )
+                            if length > MAX_FPV_BYTES:
+                                raise _HttpBodyError(
+                                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                    "FPV frame exceeds 256KB limit",
+                                    close_conn=True,
+                                )
+                            raw = self._read_fixed_body(length, "Incomplete FPV payload")
+                    except _HttpBodyError as exc:
+                        if exc.close_conn:
+                            self.close_connection = True
+                        self._send_json({"error": exc.message}, exc.status)
                         return
-                    if length <= 0:
-                        self.close_connection = True
-                        self._send_json({"error": "Missing or invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
-                        return
-                    if length > MAX_FPV_BYTES:
-                        self.close_connection = True
-                        self._send_json({"error": "FPV frame exceeds 256KB limit"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                        return
-                    raw = self.rfile.read(length)
-                    if len(raw) != length or len(raw) < 4:
+                    if len(raw) < 4:
                         self._send_json({"error": "Incomplete FPV payload"}, HTTPStatus.BAD_REQUEST)
                         return
                     if raw[:2] != b"\xff\xd8":
                         self._send_json({"error": "Invalid JPEG data (missing SOI marker)"}, HTTPStatus.BAD_REQUEST)
                         return
-                    slot = server_ref._get_or_create_fpv_slot(cid)
-                    with slot.cond:
-                        slot.frame = raw
-                        slot.seq += 1
-                        slot.updated_at = time.monotonic()
-                        seq = slot.seq
-                        slot.cond.notify_all()
+                    seq = server_ref._store_fpv_frame(cid, raw)
                     self._send_json({"ok": True, "id": cid, "seq": seq, "bytes": len(raw)})
                     return
 
@@ -2329,10 +2572,11 @@ class ArenaServer:
 
                 # POST /api/rooms/<code>/<action>
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
-                    code, action = parts[2], parts[3]
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    action = parts[3]
                     now = time.monotonic()
                     with server_ref.lock:
-                        room = server_ref.rooms.get(code)
+                        room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                             return
@@ -2438,13 +2682,14 @@ class ArenaServer:
 
                 # POST /api/rooms/<code>/players/<pid>/switch
                 if len(parts) == 6 and parts[:2] == ["api", "rooms"] and parts[3] == "players" and parts[5] == "switch":
-                    code, pid = parts[2], urllib.parse.unquote(parts[4])
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    pid = urllib.parse.unquote(parts[4])
                     target_team = body.get("team", None)
                     if target_team is not None and (isinstance(target_team, bool) or target_team not in (TEAM_BLUE, TEAM_RED)):
                         self._send_json({"error": "Invalid team"}, HTTPStatus.BAD_REQUEST)
                         return
                     with server_ref.lock:
-                        room = server_ref.rooms.get(code)
+                        room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                             return
@@ -2473,9 +2718,9 @@ class ArenaServer:
                     return
 
                 if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "rules":
-                    code = parts[2]
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
                     with server_ref.lock:
-                        room = server_ref.rooms.get(code)
+                        room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                             return
@@ -2494,18 +2739,19 @@ class ArenaServer:
 
                 # DELETE /api/rooms/<code>
                 if len(parts) == 3 and parts[:2] == ["api", "rooms"]:
-                    code = parts[2]
-                    if not server_ref.delete_room(code):
+                    raw_code = urllib.parse.unquote(parts[2])
+                    clean_code = normalize_room_code(raw_code)
+                    if not server_ref.delete_room(raw_code):
                         self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                         return
-                    self._send_json({"deleted": code})
+                    self._send_json({"deleted": clean_code})
                     return
 
                 # DELETE /api/rooms/<code>/demo
                 if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "demo":
-                    code = parts[2]
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
                     with server_ref.lock:
-                        room = server_ref.rooms.get(code)
+                        room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                             return
@@ -2518,9 +2764,10 @@ class ArenaServer:
 
                 # DELETE /api/rooms/<code>/players/<pid>
                 if len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3] == "players":
-                    code, pid = parts[2], urllib.parse.unquote(parts[4])
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    pid = urllib.parse.unquote(parts[4])
                     with server_ref.lock:
-                        room = server_ref.rooms.get(code)
+                        room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                             return
@@ -2535,7 +2782,7 @@ class ArenaServer:
                         server_ref.client_room.pop(removed.client_id, None)
                         server_ref._clear_player_addr(room.code, removed)
                         server_ref._sync_device_room_code(removed.client_id, "")
-                        server_ref.broadcast_room_state(room)
+                        server_ref.broadcast_room_state(room, extra_addr=None if removed.is_bot else removed.addr)
                         self._send_json(room.to_spectator_state(kick_now, fpv_meta_fn=server_ref._get_fpv_meta))
                     return
 
@@ -2651,6 +2898,7 @@ class ArenaServer:
     def stop(self) -> None:
         self._stop_event.set()
         with self._fpv_lock:
+            self._fpv_created_cond.notify_all()
             slots = list(self._fpv_slots.values())
         for slot in slots:
             with slot.cond:

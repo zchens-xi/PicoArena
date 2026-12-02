@@ -1263,12 +1263,21 @@ namespace PicoArena
 
         internal static void EncodeFixedId(string id, byte[] dst, int offset)
         {
+            string safe = id ?? string.Empty;
             for (int i = 0; i < 8; i++)
-                dst[offset + i] = i < id.Length ? (byte)id[i] : (byte)' ';
+                dst[offset + i] = i < safe.Length ? (byte)safe[i] : (byte)' ';
         }
 
-        internal static string DecodeFixedId(byte[] src, int offset) =>
-            Encoding.ASCII.GetString(src, offset, 8).Trim();
+        internal static string DecodeFixedId(byte[] src, int offset)
+        {
+            if (src == null || offset < 0 || offset + 8 > src.Length)
+                return string.Empty;
+            string raw = Encoding.ASCII.GetString(src, offset, 8);
+            int nul = raw.IndexOf('\0');
+            if (nul >= 0)
+                raw = raw.Substring(0, nul);
+            return raw.Trim();
+        }
 
         internal static string EscapeJson(string value)
         {

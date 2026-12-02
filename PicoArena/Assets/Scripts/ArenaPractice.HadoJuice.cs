@@ -131,7 +131,7 @@ namespace PicoArena
 
         private void TriggerUltimate(Ray centerRay)
         {
-            if (ultMeter < 100f || flowState != FlowState.Playing)
+            if (ultMeter < 100f || flowState != FlowState.Playing || IsOnlineDead)
                 return;
             ultMeter = 0f;
             ultUsedCount++;

@@ -43,7 +43,8 @@ namespace PicoArena
                 if (!buttonHeld)
                     WaitingRelease = false;
                 IsCharging = false;
-                IsRecalibrating = false;
+                if (!requestInFlight && !WaitingRelease)
+                    IsRecalibrating = false;
                 ChargeProgress = 0f;
                 return HoldDeployAction.None;
             }
@@ -52,7 +53,8 @@ namespace PicoArena
             {
                 bool wasCharging = IsCharging;
                 IsCharging = false;
-                IsRecalibrating = false;
+                if (!requestInFlight)
+                    IsRecalibrating = false;
                 if (ChargeProgress > 0f)
                     ChargeProgress = Mathf.Max(0f, ChargeProgress - DecayRatePerSecond * dt);
                 return wasCharging ? HoldDeployAction.Canceled : HoldDeployAction.None;
