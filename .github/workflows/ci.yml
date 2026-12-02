@@ -1,0 +1,368 @@
+name: PicoArena CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python Server & Protocol Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python server unit & protocol tests
+        run: python3 -m unittest discover -s server -p "test_*.py" -v
+
+      - name: Verify server/ and PicoArena/Server/ parity
+        run: |
+          set -euo pipefail
+          for f in arena_server.py dashboard.html test_server.py; do
+            diff -u "server/$f" "PicoArena/Server/$f"
+          done
+
+  unity-editmode-tests:
+    name: Unity EditMode Tests (2022.3.62f1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PICO Unity Integration SDK 3.4.0
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Packages/com.unity.xr.picoxr
+          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+
+      - name: Download & verify PICO SDK 3.4.0
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
+          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
+          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
+          rm -f "$RUNNER_TEMP/pico-sdk.zip"
+          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
+          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+
+      - name: Cache Unity Library (EditMode)
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Library
+          key: Library-EditMode-${{ hashFiles('PicoArena/Assets/**', 'PicoArena/Packages/manifest.json', 'PicoArena/ProjectSettings/**') }}
+          restore-keys: |
+            Library-EditMode-
+
+      - name: Run Unity EditMode Tests
+        id: editmode
+        uses: game-ci/unity-test-runner@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+        with:
+          unityVersion: 2022.3.62f1
+          projectPath: PicoArena
+          testMode: EditMode
+          artifactsPath: artifacts-editmode
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify EditMode NUnit XML results
+        if: always()
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" artifacts-editmode PicoArena/Library || true
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          xmls = sorted(glob.glob("artifacts-editmode/*.xml"))
+          assert xmls, "No EditMode XML results produced"
+          root = ET.parse(xmls[0]).getroot()
+          total = int(root.attrib.get("total", "0"))
+          passed = int(root.attrib.get("passed", "0"))
+          failed = int(root.attrib.get("failed", "0"))
+          skipped = int(root.attrib.get("skipped", "0"))
+          print(f"EditMode summary ({xmls[0]}): total={total} passed={passed} failed={failed} skipped={skipped}")
+          assert total > 0, "Expected > 0 EditMode tests"
+          assert failed == 0, f"EditMode failures: {failed}"
+          assert skipped == 0, f"EditMode skipped: {skipped}"
+          assert passed == total, f"Expected passed == total ({passed} != {total})"
+          PY
+
+      - name: Upload EditMode test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-editmode-results
+          path: artifacts-editmode
+
+  linux-build-and-e2e:
+    name: Linux Build & Xvfb Multi-Instance E2E
+    runs-on: ubuntu-latest
+    needs: [python-tests, unity-editmode-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PICO Unity Integration SDK 3.4.0
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Packages/com.unity.xr.picoxr
+          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+
+      - name: Download & verify PICO SDK 3.4.0
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
+          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
+          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
+          rm -f "$RUNNER_TEMP/pico-sdk.zip"
+          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
+          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+
+      - name: Cache Unity Library (StandaloneLinux64)
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Library
+          key: Library-StandaloneLinux64-${{ hashFiles('PicoArena/Assets/**', 'PicoArena/Packages/manifest.json', 'PicoArena/ProjectSettings/**') }}
+          restore-keys: |
+            Library-StandaloneLinux64-
+
+      - name: Build Linux Standalone
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+        with:
+          unityVersion: 2022.3.62f1
+          projectPath: PicoArena
+          targetPlatform: StandaloneLinux64
+          buildMethod: PicoArena.Editor.PicoArenaSetup.BuildLinux
+          buildsPath: PicoArena/Builds
+
+      - name: Install Xvfb & GL/Vulkan runtime libraries
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" PicoArena/Builds PicoArena/Library || true
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1 libglu1-mesa libxcursor1 libxrandr2 libxi6 libxinerama1 libvulkan1 mesa-vulkan-drivers python3-pil
+          test -f PicoArena/Builds/Linux/PicoArena.x86_64
+          test -f PicoArena/Builds/Linux/UnityPlayer.so
+          chmod +x PicoArena/Builds/Linux/PicoArena.x86_64
+          ldd PicoArena/Builds/Linux/PicoArena.x86_64 PicoArena/Builds/Linux/UnityPlayer.so | (! grep "not found")
+
+      - name: Run Xvfb preview self-test & multi-instance LAN E2E
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/frames
+
+          # 1. Single-player arena preview self-test
+          timeout 60 xvfb-run -a -s "-screen 0 1280x720x24" \
+            ./PicoArena/Builds/Linux/PicoArena.x86_64 \
+            -screen-width 1280 -screen-height 720 \
+            -arena-preview ci-artifacts/preview.png \
+            -arena-frames ci-artifacts/frames \
+            -logFile ci-artifacts/preview.log
+
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageStat
+
+          png = Path("ci-artifacts/preview.png")
+          assert png.is_file(), "preview.png missing"
+          with Image.open(png) as img:
+              rgb = img.convert("RGB")
+              assert rgb.size == (1280, 720), f"Unexpected size {rgb.size}"
+              assert sum(ImageStat.Stat(rgb).stddev) > 5.0, "preview.png looks blank"
+          frames = sorted(Path("ci-artifacts/frames").glob("frame-*.jpg"))
+          assert len(frames) == 38, f"Expected 38 frames, got {len(frames)}"
+          log = Path("ci-artifacts/preview.log").read_text(encoding="utf-8", errors="replace")
+          assert "[PicoArena] Verified" in log, f"Missing verification marker in preview.log:\n{log[-1000:]}"
+          print("Preview E2E passed: 1280x720 PNG + 38 frames + Verified marker")
+          PY
+
+          # 2. Multi-instance E2E: server + Director Monitor + Player client
+          python3 server/arena_server.py \
+            --http-port 18765 \
+            --udp-port 47910 \
+            --discovery-port 47911 \
+            --default-room 4829 > ci-artifacts/server.log 2>&1 &
+          SRV_PID=$!
+
+          MON_PID=""
+          PLY_PID=""
+          cleanup() {
+            for p in "$PLY_PID" "$MON_PID" "$SRV_PID"; do
+              if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                kill "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup EXIT
+
+          sleep 1.0
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            ./PicoArena/Builds/Linux/PicoArena.x86_64 \
+            -screen-width 1280 -screen-height 720 \
+            -lan-peer 127.0.0.1 -server-port 47910 -http-port 18765 \
+            -room 4829 -monitor -monitor-screenshot ci-artifacts/monitor.png -quit-after 8 \
+            -logFile ci-artifacts/monitor.log &
+          MON_PID=$!
+
+          xvfb-run -a -s "-screen 0 1280x720x24" \
+            ./PicoArena/Builds/Linux/PicoArena.x86_64 \
+            -screen-width 1280 -screen-height 720 \
+            -lan-peer 127.0.0.1 -server-port 47910 -http-port 18765 \
+            -room 4829 -name CIPlayer -team 0 \
+            -logFile ci-artifacts/player.log &
+          PLY_PID=$!
+
+          python3 - <<'PY'
+          import json, time, urllib.request
+
+          deadline = time.time() + 25.0
+          saw_director = False
+          saw_player_dev = False
+          saw_player_room = False
+
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:18765/api/devices", timeout=2) as r:
+                      devs = json.loads(r.read().decode("utf-8")).get("devices", [])
+                  roles = {d.get("role") for d in devs}
+                  names = {d.get("name") for d in devs}
+                  if "director" in roles:
+                      saw_director = True
+                  if "player" in roles and "CIPlayer" in names:
+                      saw_player_dev = True
+              except Exception:
+                  pass
+
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:18765/api/state?code=4829", timeout=2) as r:
+                      st = json.loads(r.read().decode("utf-8"))
+                  pnames = [p.get("name") for p in st.get("players", [])]
+                  if "CIPlayer" in pnames and len(pnames) == 1:
+                      saw_player_room = True
+              except Exception:
+                  pass
+
+              if saw_director and saw_player_dev and saw_player_room:
+                  break
+              time.sleep(0.5)
+
+          assert saw_director, "Did not observe role=director in /api/devices"
+          assert saw_player_dev, "Did not observe role=player CIPlayer in /api/devices"
+          assert saw_player_room, "Did not observe CIPlayer alone in /api/state?code=4829 (director must stay out of players)"
+          print("Multi-instance E2E passed: /api/devices + /api/state verified")
+          PY
+
+          wait "$MON_PID" || true
+          test -s ci-artifacts/monitor.png
+
+      - name: Upload Linux E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-e2e-artifacts
+          path: |
+            ci-artifacts/
+            PicoArena/Builds/Linux/
+
+  android-pico-build:
+    name: Android ARM64 PICO SDK 3.4.0 Build
+    runs-on: ubuntu-latest
+    needs: [python-tests, unity-editmode-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PICO Unity Integration SDK 3.4.0
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Packages/com.unity.xr.picoxr
+          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+
+      - name: Download & verify PICO SDK 3.4.0
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
+          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
+          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
+          rm -f "$RUNNER_TEMP/pico-sdk.zip"
+          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
+          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+
+      - name: Cache Unity Library (Android)
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Library
+          key: Library-Android-${{ hashFiles('PicoArena/Assets/**', 'PicoArena/Packages/manifest.json', 'PicoArena/ProjectSettings/**') }}
+          restore-keys: |
+            Library-Android-
+
+      - name: Build Android PICO MR APK
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+        with:
+          unityVersion: 2022.3.62f1
+          projectPath: PicoArena
+          targetPlatform: Android
+          buildMethod: PicoArena.Editor.PicoArenaSetup.BuildAndroid
+          buildsPath: PicoArena/Builds
+
+      - name: Verify Android ARM64 PICO APK & MR settings
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" PicoArena/Builds PicoArena/Library || true
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          pxr = Path("PicoArena/Assets/Resources/PXR_ProjectSetting.asset").read_text(encoding="utf-8", errors="replace")
+          assert "mrSafeguard: 0" in pxr, "PXR_ProjectSetting.asset must have mrSafeguard: 0"
+
+          apk = Path("PicoArena/Builds/PicoArena-MR.apk")
+          assert apk.is_file(), f"Missing {apk}"
+          size = apk.stat().st_size
+          assert size > 1024 * 1024, f"APK unexpectedly small: {size} bytes"
+          with zipfile.ZipFile(apk, "r") as zf:
+              names = set(zf.namelist())
+              assert "lib/arm64-v8a/libil2cpp.so" in names, "Missing ARM64 libil2cpp.so"
+              assert "AndroidManifest.xml" in names, "Missing AndroidManifest.xml"
+              manifest = zf.read("AndroidManifest.xml")
+              has_perm = (
+                  b"SPATIAL_DATA" in manifest
+                  or b"S\x00P\x00A\x00T\x00I\x00A\x00L\x00_\x00D\x00A\x00T\x00A" in manifest
+              )
+              assert has_perm, "AndroidManifest.xml missing SPATIAL_DATA permission"
+          print(f"Verified PicoArena-MR.apk ({size} bytes) with ARM64 IL2CPP and SPATIAL_DATA")
+          PY
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: picoarena-android-apk
+          path: PicoArena/Builds/PicoArena-MR.apk

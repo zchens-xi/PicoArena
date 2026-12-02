@@ -1,0 +1,23 @@
+{
+  "name": "PicoArena.Editor",
+  "rootNamespace": "PicoArena.Editor",
+  "references": [
+    "PicoArena",
+    "Unity.XR.PICO",
+    "Unity.XR.CoreUtils",
+    "Unity.XR.Management",
+    "Unity.XR.Management.Editor",
+    "UnityEngine.SpatialTracking"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

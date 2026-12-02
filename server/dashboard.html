@@ -1,0 +1,3021 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HADO MR Arena V2 · 赛事总控与第一视角3D监控台</title>
+<style>
+  :root {
+    --bg: #050a14;
+    --panel: rgba(11, 20, 36, 0.92);
+    --panel-2: rgba(15, 27, 48, 0.88);
+    --border: rgba(56, 189, 248, 0.22);
+    --border-hi: rgba(56, 189, 248, 0.55);
+    --text: #e6f4ff;
+    --muted: #7f9bb8;
+    --blue: #00e5ff;
+    --blue-soft: rgba(0, 229, 255, 0.14);
+    --red: #ff3b6b;
+    --red-soft: rgba(255, 59, 107, 0.14);
+    --gold: #ffd84d;
+    --green: #22e58a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: radial-gradient(circle at 20% 0%, #0d1d38 0%, var(--bg) 60%);
+    color: var(--text);
+    font-family: var(--sans);
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* Layout */
+  .app {
+    display: grid;
+    grid-template-rows: 54px 1fr;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  /* Top Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    background: rgba(7, 14, 27, 0.96);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    font-size: 15px;
+    white-space: nowrap;
+  }
+  .brand-hex {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, var(--blue), #2563eb 55%, var(--red));
+    display: grid;
+    place-items: center;
+    font-size: 13px;
+    color: #04101d;
+    font-weight: 900;
+    box-shadow: 0 0 14px rgba(0, 229, 255, 0.45);
+  }
+  .brand small {
+    color: var(--blue);
+    font-weight: 600;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    opacity: 0.9;
+  }
+
+  .top-center {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .room-code-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: linear-gradient(90deg, rgba(0, 229, 255, 0.14), rgba(37, 99, 235, 0.16));
+    border: 1px solid var(--border-hi);
+    border-radius: 999px;
+    padding: 4px 14px;
+    cursor: pointer;
+    transition: transform 0.12s, box-shadow 0.15s;
+  }
+  .room-code-pill:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 0 14px rgba(0, 229, 255, 0.3);
+  }
+  .room-code-pill .lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+  .room-code-pill .val {
+    font-family: var(--mono);
+    font-size: 19px;
+    font-weight: 900;
+    letter-spacing: 0.18em;
+    color: var(--gold);
+    text-shadow: 0 0 10px rgba(255, 216, 77, 0.55);
+  }
+
+  .room-select {
+    background: #0c172b;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+    outline: none;
+    cursor: pointer;
+  }
+  .room-select:focus { border-color: var(--blue); }
+
+  .top-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(34, 229, 138, 0.12);
+    border: 1px solid rgba(34, 229, 138, 0.35);
+    color: var(--green);
+    font-weight: 700;
+  }
+  .status-badge.offline {
+    background: rgba(255, 59, 107, 0.15);
+    border-color: rgba(255, 59, 107, 0.4);
+    color: var(--red);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+
+  /* Main Split */
+  .main {
+    display: grid;
+    grid-template-columns: 405px 1fr;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Left Control Panel */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    min-height: 0;
+  }
+  .sidebar::-webkit-scrollbar { width: 6px; }
+  .sidebar::-webkit-scrollbar-thumb { background: rgba(56, 189, 248, 0.25); border-radius: 3px; }
+
+  .card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 11px 12px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: #b7d7f4;
+    margin-bottom: 9px;
+    text-transform: uppercase;
+  }
+  .card-title .tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(0, 229, 255, 0.12);
+    color: var(--blue);
+  }
+
+  /* Primary Match Controls */
+  .match-actions {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .btn {
+    border: 1px solid var(--border);
+    background: rgba(20, 35, 62, 0.9);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.13s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--border-hi); transform: translateY(-1px); }
+  .btn:active { transform: translateY(0); }
+  .btn-start {
+    background: linear-gradient(135deg, #00d2ff 0%, #0ea5e9 48%, #10b981 100%);
+    color: #03121e;
+    border: none;
+    font-size: 13px;
+    padding: 11px 12px;
+    box-shadow: 0 0 18px rgba(0, 210, 255, 0.35);
+  }
+  .btn-start:hover { filter: brightness(1.08); box-shadow: 0 0 24px rgba(0, 229, 255, 0.55); }
+  .btn-reset {
+    background: rgba(255, 59, 107, 0.14);
+    border-color: rgba(255, 59, 107, 0.45);
+    color: #ff8aa6;
+    font-size: 13px;
+    padding: 11px 10px;
+  }
+  .btn-reset:hover { background: rgba(255, 59, 107, 0.25); color: #fff; }
+  .btn-primary {
+    background: rgba(0, 229, 255, 0.16);
+    border-color: rgba(0, 229, 255, 0.5);
+    color: var(--blue);
+  }
+  .btn-primary:hover { background: rgba(0, 229, 255, 0.26); color: #fff; }
+  .btn-gold {
+    background: rgba(255, 216, 77, 0.14);
+    border-color: rgba(255, 216, 77, 0.45);
+    color: var(--gold);
+  }
+  .btn-gold:hover { background: rgba(255, 216, 77, 0.24); color: #fff; }
+  .btn-xs {
+    padding: 4px 7px;
+    font-size: 11px;
+    border-radius: 6px;
+  }
+
+  .demo-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    gap: 6px;
+  }
+
+  /* Room Creator & Rules */
+  .create-row {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .input-code {
+    width: 108px;
+    background: #081224;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 9px;
+    color: var(--gold);
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    outline: none;
+  }
+  .input-code::placeholder { color: #4b6584; letter-spacing: 0; font-weight: 400; font-size: 11px; }
+  .input-code:focus { border-color: var(--blue); }
+
+  .rule-grid {
+    display: grid;
+    gap: 7px;
+  }
+  .rule-row {
+    display: grid;
+    grid-template-columns: 108px 1fr 48px;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .rule-row label { color: #b7d2eb; font-size: 11.5px; }
+  .rule-row input[type="range"] {
+    width: 100%;
+    accent-color: var(--blue);
+    cursor: pointer;
+    height: 4px;
+  }
+  .rule-val {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--blue);
+    text-align: right;
+  }
+
+  /* 3v3 Roster */
+  .team-block {
+    margin-bottom: 9px;
+  }
+  .team-block:last-child { margin-bottom: 0; }
+  .team-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    margin-bottom: 5px;
+  }
+  .team-hdr.blue {
+    background: var(--blue-soft);
+    border-left: 3px solid var(--blue);
+    color: var(--blue);
+  }
+  .team-hdr.red {
+    background: var(--red-soft);
+    border-left: 3px solid var(--red);
+    color: var(--red);
+  }
+
+  .slot-list { display: flex; flex-direction: column; gap: 5px; }
+  .slot-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: rgba(8, 16, 31, 0.85);
+    border: 1px solid rgba(127, 155, 184, 0.16);
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .slot-card.active-pov {
+    border-color: var(--gold);
+    background: rgba(255, 216, 77, 0.08);
+    box-shadow: inset 0 0 12px rgba(255, 216, 77, 0.12);
+  }
+  .slot-card.empty {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    border-style: dashed;
+    opacity: 0.52;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 6px 9px;
+  }
+  .slot-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .player-ident {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .player-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 145px;
+  }
+  .dev-badge {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 800;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(0, 229, 255, 0.15);
+    color: var(--blue);
+    border: 1px solid rgba(0, 229, 255, 0.3);
+  }
+  .dev-badge.pc {
+    background: rgba(168, 85, 247, 0.18);
+    color: #d8b4fe;
+    border-color: rgba(168, 85, 247, 0.35);
+  }
+  .dev-badge.bot {
+    background: rgba(255, 216, 77, 0.15);
+    color: var(--gold);
+    border-color: rgba(255, 216, 77, 0.35);
+  }
+  .ko-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--gold);
+  }
+  .slot-top-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .net-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(34, 229, 138, 0.38);
+    background: rgba(34, 229, 138, 0.12);
+    color: var(--green);
+  }
+  .net-pill.lag {
+    border-color: rgba(255, 216, 77, 0.45);
+    background: rgba(255, 216, 77, 0.13);
+    color: var(--gold);
+  }
+  .net-pill.stale {
+    border-color: rgba(255, 59, 107, 0.45);
+    background: rgba(255, 59, 107, 0.14);
+    color: var(--red);
+  }
+  .net-pill.sim {
+    border-color: rgba(0, 229, 255, 0.35);
+    background: rgba(0, 229, 255, 0.11);
+    color: var(--blue);
+  }
+  .invuln-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 800;
+    color: var(--gold);
+    margin-left: 4px;
+  }
+
+  .slot-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .petals-row {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .petal-pip {
+    width: 10px;
+    height: 10px;
+    transform: rotate(45deg);
+    border-radius: 2px;
+    background: #ff4488;
+    box-shadow: 0 0 6px rgba(255, 68, 136, 0.75);
+  }
+  .petal-pip.blue-p {
+    background: var(--blue);
+    box-shadow: 0 0 6px rgba(0, 229, 255, 0.75);
+  }
+  .petal-pip.lost {
+    background: rgba(127, 155, 184, 0.2);
+    box-shadow: none;
+  }
+  .respawn-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--gold);
+    margin-left: 4px;
+  }
+  .slot-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .btn-pov.watching {
+    background: var(--gold);
+    color: #0b1120;
+    border-color: var(--gold);
+  }
+
+  /* Right 3D Viewport */
+  .viewport-wrap {
+    position: relative;
+    background: #030712;
+    overflow: hidden;
+    min-width: 0;
+    min-height: 0;
+  }
+  #spectatorCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #spectatorCanvas:active { cursor: grabbing; }
+
+  /* Floating Broadcast HUD Overlays */
+  .hud-scoreboard {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    min-width: 390px;
+    background: rgba(6, 13, 27, 0.84);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+    pointer-events: none;
+  }
+  .sb-side {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    gap: 12px;
+  }
+  .sb-side.blue {
+    background: linear-gradient(90deg, rgba(0, 229, 255, 0.22), transparent);
+    border-bottom: 2px solid var(--blue);
+  }
+  .sb-side.red {
+    background: linear-gradient(270deg, rgba(255, 59, 107, 0.22), transparent);
+    border-bottom: 2px solid var(--red);
+    flex-direction: row-reverse;
+  }
+  .sb-team { font-size: 11px; font-weight: 800; letter-spacing: 0.14em; }
+  .sb-side.blue .sb-team { color: var(--blue); }
+  .sb-side.red .sb-team { color: var(--red); }
+  .sb-score {
+    font-family: var(--mono);
+    font-size: 28px;
+    font-weight: 900;
+    line-height: 1;
+    color: #fff;
+  }
+  .sb-center {
+    text-align: center;
+    padding: 6px 18px;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .sb-timer {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 900;
+    color: var(--gold);
+    line-height: 1.05;
+  }
+  .sb-state {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  .hud-pov-badge {
+    position: absolute;
+    top: 14px;
+    left: 14px;
+    background: rgba(6, 13, 27, 0.82);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.5;
+    pointer-events: none;
+    max-width: 285px;
+  }
+  .hud-pov-badge .pov-title {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--gold);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .hud-pov-badge .rec-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--red);
+    box-shadow: 0 0 8px var(--red);
+    animation: pulse 1.2s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  .hud-feed {
+    position: absolute;
+    left: 14px;
+    bottom: 62px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    pointer-events: none;
+    max-width: 340px;
+  }
+  .feed-item {
+    background: rgba(6, 13, 27, 0.72);
+    border-left: 3px solid var(--blue);
+    padding: 4px 9px;
+    border-radius: 0 6px 6px 0;
+    font-size: 11px;
+    color: #d7ebff;
+    backdrop-filter: blur(4px);
+  }
+  .feed-item.ko { border-left-color: var(--gold); color: var(--gold); font-weight: 700; }
+  .feed-item.match { border-left-color: var(--green); color: var(--green); font-weight: 700; }
+
+  .hud-banner {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    text-align: center;
+  }
+  .banner-big {
+    font-family: var(--mono);
+    font-size: 84px;
+    font-weight: 900;
+    color: var(--gold);
+    text-shadow: 0 0 36px rgba(255, 216, 77, 0.85), 0 4px 20px rgba(0, 0, 0, 0.9);
+    letter-spacing: 0.08em;
+  }
+  .banner-sub {
+    margin-top: 8px;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    color: #fff;
+    background: rgba(6, 13, 27, 0.8);
+    border: 1px solid var(--border-hi);
+    padding: 6px 20px;
+    border-radius: 999px;
+  }
+
+  .hud-controls {
+    position: absolute;
+    left: 14px;
+    right: 14px;
+    bottom: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    pointer-events: auto;
+  }
+  .cam-toggle-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(6, 13, 27, 0.86);
+    border: 1px solid var(--border);
+    padding: 5px;
+    border-radius: 10px;
+  }
+  .cam-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.12s;
+  }
+  .cam-btn.active {
+    background: linear-gradient(135deg, rgba(0, 229, 255, 0.25), rgba(37, 99, 235, 0.35));
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(0, 229, 255, 0.55);
+  }
+  .pov-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .pov-chip {
+    background: rgba(6, 13, 27, 0.84);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 5px 9px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-family: var(--mono);
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .pov-chip.blue { border-color: rgba(0, 229, 255, 0.45); }
+  .pov-chip.red { border-color: rgba(255, 59, 107, 0.45); }
+  .pov-chip.selected {
+    background: var(--gold);
+    color: #050a14;
+    border-color: var(--gold);
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    left: 202px;
+    transform: translateX(-50%);
+    background: rgba(15, 27, 48, 0.96);
+    border: 1px solid var(--blue);
+    color: #fff;
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    z-index: 99;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+
+  .director-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 216, 77, 0.14);
+    border: 1px solid rgba(255, 216, 77, 0.42);
+    color: var(--gold);
+    font-weight: 800;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+  }
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+
+  /* LAN Devices Panel (R2.1) */
+  .dev-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 215px;
+    overflow-y: auto;
+  }
+  .dev-list::-webkit-scrollbar { width: 5px; }
+  .dev-list::-webkit-scrollbar-thumb { background: rgba(56, 189, 248, 0.25); border-radius: 3px; }
+  .dev-card {
+    background: rgba(8, 16, 31, 0.85);
+    border: 1px solid rgba(127, 155, 184, 0.18);
+    border-radius: 8px;
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .dev-card.has-fpv {
+    border-left: 3px solid var(--green);
+  }
+  .dev-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .dev-ident {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .dev-name {
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 150px;
+  }
+  .dev-id {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .dev-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 10px;
+  }
+  .chip {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.12);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  .chip.ok {
+    background: rgba(34, 229, 138, 0.12);
+    color: var(--green);
+    border-color: rgba(34, 229, 138, 0.36);
+  }
+  .chip.warn {
+    background: rgba(255, 216, 77, 0.13);
+    color: var(--gold);
+    border-color: rgba(255, 216, 77, 0.42);
+  }
+  .chip.bad {
+    background: rgba(255, 59, 107, 0.14);
+    color: var(--red);
+    border-color: rgba(255, 59, 107, 0.42);
+  }
+  .chip.room {
+    background: rgba(0, 229, 255, 0.12);
+    color: var(--blue);
+    border-color: rgba(0, 229, 255, 0.38);
+    cursor: pointer;
+  }
+  .chip.fpv-btn {
+    cursor: pointer;
+    font-weight: 700;
+  }
+  .dev-empty {
+    font-size: 11px;
+    color: var(--muted);
+    text-align: center;
+    padding: 10px 6px;
+    border: 1px dashed rgba(127, 155, 184, 0.2);
+    border-radius: 8px;
+  }
+
+  /* Real FPV Layer & Multi-View Wall (R2.2) */
+  #spectatorCanvas { position: relative; z-index: 1; }
+  .fpv-layer {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: #020611;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .fpv-layer.active { display: flex; }
+  .fpv-layer img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: none;
+  }
+  .fpv-layer img.live { display: block; }
+
+  .fpv-wall {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: none;
+    padding: 68px 14px 62px 14px;
+    background: radial-gradient(circle at 50% 25%, #09172d 0%, #030712 80%);
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    grid-auto-rows: minmax(160px, 1fr);
+    gap: 10px;
+    overflow-y: auto;
+  }
+  .fpv-wall.active { display: grid; }
+  .fpv-tile {
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #040b18;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    min-height: 165px;
+    transition: border-color 0.15s, transform 0.12s;
+  }
+  .fpv-tile:hover { border-color: var(--gold); transform: translateY(-1px); }
+  .fpv-tile.blue { border-color: rgba(0, 229, 255, 0.5); }
+  .fpv-tile.red { border-color: rgba(255, 59, 107, 0.5); }
+  .fpv-tile canvas, .fpv-tile img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .fpv-tile img { object-fit: cover; display: none; }
+  .fpv-tile img.live { display: block; }
+  .fpv-tile-hud {
+    position: absolute;
+    left: 0; right: 0; top: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px;
+    background: linear-gradient(180deg, rgba(3, 7, 18, 0.85), rgba(3, 7, 18, 0));
+    font-size: 11px;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .fpv-tile-foot {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px;
+    background: linear-gradient(0deg, rgba(3, 7, 18, 0.88), rgba(3, 7, 18, 0));
+    font-family: var(--mono);
+    font-size: 10px;
+    color: #d7ebff;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .hud-scoreboard, .hud-pov-badge, .hud-banner, .hud-feed, .hud-controls { z-index: 10; }
+
+  @media (max-width: 980px) {
+    .main { grid-template-columns: 330px 1fr; }
+    .hud-scoreboard { min-width: 300px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- TOP BAR -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-hex">H</div>
+      <div>HADO MR ARENA <small>CONTROL SERVER V2 · 3v3</small></div>
+    </div>
+
+    <div class="top-center">
+      <div class="room-code-pill" id="roomCodePill" title="点击复制房间号">
+        <span class="lbl">ROOM</span>
+        <span class="val" id="activeRoomCode">----</span>
+      </div>
+      <select class="room-select" id="roomSelect" title="切换房间"></select>
+      <button class="btn btn-xs" id="btnDeleteRoom" title="删除当前房间">删房</button>
+    </div>
+
+    <div class="top-meta">
+      <span class="chip ok" id="devicesOnlineBadge" title="局域网在线节点数">0 DEV</span>
+      <span class="director-pill" title="导播台仅管理房间与监控，不占用玩家席位">DIRECTOR</span>
+      <span id="serverNetInfo">UDP :47910 · BEACON :47911</span>
+      <span class="status-badge" id="connBadge"><span class="dot"></span><span id="connText">SSE 30FPS</span></span>
+    </div>
+  </header>
+
+  <!-- MAIN SPLIT -->
+  <div class="main">
+    <!-- LEFT: CONTROL PANEL -->
+    <aside class="sidebar">
+      <!-- Match Actions -->
+      <section class="card">
+        <div class="card-title">
+          <span>比赛总控 · MATCH CONTROL</span>
+          <span class="tag" id="sidebarStateTag">WAITING</span>
+        </div>
+        <div class="match-actions">
+          <button class="btn btn-start" id="btnStartMatch">▶ 开始游戏 / START</button>
+          <button class="btn btn-reset" id="btnResetMatch">↺ 结束 / RESET</button>
+        </div>
+        <div class="demo-bar">
+          <button class="btn btn-primary btn-xs" id="btnDemoOne">+ 模拟玩家 (Demo)</button>
+          <button class="btn btn-gold btn-xs" id="btnDemoFull">⚡ 3v3 演示开战</button>
+          <button class="btn btn-xs" id="btnClearDemo" title="清除模拟玩家">清Bot</button>
+        </div>
+      </section>
+
+      <!-- LAN Devices (R2.1) -->
+      <section class="card" id="lanDevicesCard">
+        <div class="card-title">
+          <span>局域网设备 · LAN DEVICES</span>
+          <span class="tag" id="devicesCountTag">0 ONLINE</span>
+        </div>
+        <div class="dev-list" id="lanDevicesList">
+          <div class="dev-empty">等待局域网 PICO / 模拟节点上线 (UDP 0x14)...</div>
+        </div>
+      </section>
+
+      <!-- 3v3 Roster -->
+      <section class="card">
+        <div class="card-title">
+          <span>3v3 实时阵营 · LIVE ROSTER</span>
+          <span class="tag" id="rosterCountTag">0 / 6</span>
+        </div>
+
+        <div class="team-block">
+          <div class="team-hdr blue">
+            <span>BLUE TEAM · 蓝队 (Slots 0-2)</span>
+            <span id="blueMeta">0/3 · 0 KO</span>
+          </div>
+          <div class="slot-list" id="blueSlots"></div>
+        </div>
+
+        <div class="team-block">
+          <div class="team-hdr red">
+            <span>RED TEAM · 红队 (Slots 3-5)</span>
+            <span id="redMeta">0/3 · 0 KO</span>
+          </div>
+          <div class="slot-list" id="redSlots"></div>
+        </div>
+      </section>
+
+      <!-- Room Creator & Rules -->
+      <section class="card">
+        <div class="card-title">
+          <span>房间与规则配置 · RULES</span>
+          <span class="tag" title="导播仅管理房间，不占用3v3对战席位">DIRECTOR · 非参战</span>
+        </div>
+        <div class="create-row">
+          <input class="input-code" id="customCodeInput" maxlength="8" placeholder="房号(4-8位/留空)">
+          <button class="btn btn-primary" style="flex:1" id="btnCreateRoom">+ 创建房间</button>
+          <button class="btn" id="btnApplyRules" title="将下方参数应用到当前房间">应用规则</button>
+        </div>
+
+        <div class="rule-grid">
+          <div class="rule-row">
+            <label for="rPetals">花瓣血量</label>
+            <input type="range" id="rPetals" min="1" max="8" step="1" value="4">
+            <span class="rule-val" id="vPetals">4</span>
+          </div>
+          <div class="rule-row">
+            <label for="rShield">护盾耐久</label>
+            <input type="range" id="rShield" min="1" max="6" step="1" value="3">
+            <span class="rule-val" id="vShield">3</span>
+          </div>
+          <div class="rule-row">
+            <label for="rDuration">比赛时长</label>
+            <input type="range" id="rDuration" min="30" max="180" step="5" value="80">
+            <span class="rule-val" id="vDuration">80s</span>
+          </div>
+          <div class="rule-row">
+            <label for="rOrbSpeed">能量球速度</label>
+            <input type="range" id="rOrbSpeed" min="8" max="24" step="1" value="16">
+            <span class="rule-val" id="vOrbSpeed">16m/s</span>
+          </div>
+          <div class="rule-row">
+            <label for="rWinKo">获胜 K.O. 数</label>
+            <input type="range" id="rWinKo" min="3" max="15" step="1" value="5">
+            <span class="rule-val" id="vWinKo">5</span>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- RIGHT: 3D SPECTATOR VIEWPORT -->
+    <main class="viewport-wrap">
+      <canvas id="spectatorCanvas"></canvas>
+      <div class="fpv-layer" id="fpvLayer">
+        <img id="fpvMainImg" alt="Live FPV">
+      </div>
+      <div class="fpv-wall" id="fpvWall"></div>
+
+      <!-- Top Broadcast Scoreboard -->
+      <div class="hud-scoreboard">
+        <div class="sb-side blue">
+          <span class="sb-team">BLUE</span>
+          <span class="sb-score" id="hudBlueScore">0</span>
+        </div>
+        <div class="sb-center">
+          <div class="sb-timer" id="hudTimer">01:20</div>
+          <div class="sb-state" id="hudStateLabel">WAITING · FIRST TO 5</div>
+        </div>
+        <div class="sb-side red">
+          <span class="sb-team">RED</span>
+          <span class="sb-score" id="hudRedScore">0</span>
+        </div>
+      </div>
+
+      <!-- Top-Left Camera Telemetry -->
+      <div class="hud-pov-badge" id="hudPovBadge">
+        <div class="pov-title"><span class="rec-dot"></span><span id="povTitleText">全局俯视战术视图</span></div>
+        <div id="povSubText" style="color:var(--muted)">拖拽旋转视角 · 滚轮缩放 · 按 1-6 切换玩家第一视角</div>
+      </div>
+
+      <!-- Center Match Banner (Countdown / Summary) -->
+      <div class="hud-banner" id="hudBanner" style="display:none;">
+        <div class="banner-big" id="bannerBig">3</div>
+        <div class="banner-sub" id="bannerSub">GET READY</div>
+      </div>
+
+      <!-- Kill Feed -->
+      <div class="hud-feed" id="hudFeed"></div>
+
+      <!-- Bottom Camera Mode Bar -->
+      <div class="hud-controls">
+        <div class="cam-toggle-group">
+          <button class="cam-btn active" id="btnModeFirst">👁 第一人称监控 (1st-Person)</button>
+          <button class="cam-btn" id="btnModeTactical">🛰 全局俯视战术视图 (3D Tactical)</button>
+          <button class="cam-btn" id="btnModeWall">📺 多视角监控墙 (Multi-View)</button>
+        </div>
+        <div class="pov-strip" id="povStrip"></div>
+      </div>
+    </main>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  // -------------------------------------------------------------------------
+  // Constants, Helpers & State
+  // -------------------------------------------------------------------------
+  const TRANSPARENT_GIF = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const MAX_CONCURRENT_MJPEG = 4;
+
+  let activeCode = null;
+  let roomsList = [];
+  let roomState = null;
+  let eventSource = null;
+  let pollTimer = null;
+  let camMode = "first"; // "first" | "tactical" | "wall"
+  let watchPlayerId = null;
+  let rulesDirty = false;
+  let lastRulesSyncCode = null;
+
+  let lanDevices = [];
+  let lastDevicesPushMs = 0;
+  let lastDevicesKey = "";
+  let lastRoomsKey = "";
+  let lastRosterKey = "";
+
+  const mainFpvState = { id: null, retryAfter: 0, live: false };
+  const wallTiles = new Map(); // id -> tile state
+
+  // Smoothed player poses for silky 60fps rendering from 30fps SSE
+  const smoothPoses = new Map(); // id -> { headPos, headRot, shieldPos, shieldRot }
+
+  // Interactive Tactical 3D Orbit Camera
+  const tacticalCam = {
+    yaw: 0.42,       // radians around court center
+    pitch: 0.82,     // elevation angle (radians)
+    dist: 10.6,      // distance from center
+    dragging: false,
+    lastX: 0,
+    lastY: 0,
+  };
+
+  // DOM
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("spectatorCanvas");
+  const ctx = canvas.getContext("2d");
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function escapeHtml(s) {
+    return (s == null ? "" : String(s)).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[c]));
+  }
+
+  function closeMjpegImg(img) {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    if (img.dataset.streamUrl) {
+      img.dataset.streamUrl = "";
+      img.src = TRANSPARENT_GIF;
+    }
+    img.classList.remove("live");
+  }
+
+  async function withBusy(btn, fn) {
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      syncControlsEnabled(Boolean(activeCode));
+    }
+  }
+
+  function syncControlsEnabled(hasRoom) {
+    const ids = [
+      "btnStartMatch", "btnResetMatch", "btnDemoOne",
+      "btnDemoFull", "btnClearDemo", "btnApplyRules", "btnDeleteRoom",
+    ];
+    for (const id of ids) {
+      const b = $(id);
+      if (b) b.disabled = !hasRoom;
+    }
+  }
+
+  function getDeviceInfo(id) {
+    if (!id) return null;
+    return lanDevices.find((d) => d.id === id) || null;
+  }
+
+  function hasDeviceFpv(id) {
+    if (!id) return false;
+    const d = getDeviceInfo(id);
+    if (d && d.hasFpv) return true;
+    const p = (roomState && roomState.players) ? roomState.players.find((pl) => pl.id === id) : null;
+    return Boolean(p && p.hasFpv);
+  }
+
+  const ruleEls = {
+    maxPetals: [$("rPetals"), $("vPetals"), (v) => `${v}`],
+    shieldHp:  [$("rShield"), $("vShield"), (v) => `${v}`],
+    duration:  [$("rDuration"), $("vDuration"), (v) => `${v}s`],
+    orbSpeed:  [$("rOrbSpeed"), $("vOrbSpeed"), (v) => `${v}m/s`],
+    winKo:     [$("rWinKo"), $("vWinKo"), (v) => `${v}`],
+  };
+
+  for (const [, [inp, out, fmt]] of Object.entries(ruleEls)) {
+    inp.addEventListener("input", () => {
+      out.textContent = fmt(inp.value);
+      rulesDirty = true;
+    });
+  }
+
+  function readRuleInputs() {
+    return {
+      maxPetals: Number($("rPetals").value),
+      shieldHp: Number($("rShield").value),
+      duration: Number($("rDuration").value),
+      orbSpeed: Number($("rOrbSpeed").value),
+      winKo: Number($("rWinKo").value),
+    };
+  }
+
+  function syncRuleInputs(rules) {
+    if (!rules) return;
+    for (const [k, [inp, out, fmt]] of Object.entries(ruleEls)) {
+      if (rules[k] !== undefined) {
+        inp.value = rules[k];
+        out.textContent = fmt(rules[k]);
+      }
+    }
+    rulesDirty = false;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const node = $("toast");
+    node.textContent = msg;
+    node.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => node.classList.remove("show"), 2000);
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP API & SSE Helpers
+  // -------------------------------------------------------------------------
+  async function api(method, url, body) {
+    const opts = { method, headers: {} };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function refreshInfo() {
+    try {
+      const info = await api("GET", "/api/info");
+      const ip = (info.lanIps && info.lanIps[0]) ? info.lanIps[0] : location.hostname;
+      $("serverNetInfo").textContent = `LAN ${ip} · UDP :${info.udpPort} · BEACON :${info.discoveryPort}`;
+    } catch (_) {}
+  }
+
+  async function refreshDevices() {
+    try {
+      const data = await api("GET", "/api/devices");
+      if (Array.isArray(data.devices)) {
+        lanDevices = data.devices;
+        lastDevicesPushMs = performance.now();
+        renderDevicesPanel();
+        syncMainFpvStream();
+        syncWallTiles();
+        updateHUD();
+      }
+    } catch (_) {}
+  }
+
+  async function refreshRooms(preferCode) {
+    try {
+      const data = await api("GET", "/api/rooms");
+      roomsList = data.rooms || [];
+      const sel = $("roomSelect");
+      const prev = preferCode || activeCode;
+      const roomsKey = JSON.stringify(roomsList.map((r) => [r.code, r.count, r.state]));
+
+      if (roomsList.length === 0) {
+        if (lastRoomsKey !== "__empty__" || sel.options.length === 0) {
+          lastRoomsKey = "__empty__";
+          sel.innerHTML = "";
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "无房间 (请新建)";
+          sel.appendChild(opt);
+        }
+        activeCode = null;
+        $("activeRoomCode").textContent = "----";
+        disconnectStream();
+        roomState = null;
+        if (watchPlayerId && !hasDeviceFpv(watchPlayerId)) {
+          watchPlayerId = null;
+        }
+        syncControlsEnabled(false);
+        syncMainFpvStream();
+        syncWallTiles();
+        updateHUD();
+        renderSidebar();
+        return;
+      }
+
+      const nextCode = roomsList.some((r) => r.code === prev) ? prev : roomsList[0].code;
+      if (roomsKey !== lastRoomsKey && document.activeElement !== sel) {
+        lastRoomsKey = roomsKey;
+        sel.innerHTML = "";
+        for (const r of roomsList) {
+          const opt = document.createElement("option");
+          opt.value = r.code;
+          opt.textContent = `#${r.code} (${r.count}/${r.max} · ${r.state})`;
+          if (r.code === nextCode) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
+      if (sel.value !== nextCode && document.activeElement !== sel) {
+        sel.value = nextCode;
+      }
+      if (nextCode !== activeCode) {
+        switchActiveRoom(nextCode);
+      }
+    } catch (_) {}
+  }
+
+  function disconnectStream() {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function setConnStatus(ok, label) {
+    const badge = $("connBadge");
+    badge.classList.toggle("offline", !ok);
+    $("connText").textContent = label;
+  }
+
+  function switchActiveRoom(code) {
+    activeCode = code;
+    $("activeRoomCode").textContent = code || "----";
+    lastRulesSyncCode = null;
+    rulesDirty = false;
+    smoothPoses.clear();
+    if (!code || !hasDeviceFpv(watchPlayerId)) {
+      watchPlayerId = null;
+    }
+    closeMjpegImg($("fpvMainImg"));
+    $("fpvLayer").classList.remove("active");
+    mainFpvState.id = null;
+    mainFpvState.live = false;
+    disconnectStream();
+    syncControlsEnabled(Boolean(code));
+    if (!code) {
+      roomState = null;
+      syncWallTiles();
+      updateHUD();
+      renderSidebar();
+      return;
+    }
+
+    // Open 30fps SSE stream with automatic polling fallback
+    if (typeof EventSource !== "undefined") {
+      try {
+        const es = new EventSource(`/api/stream?code=${encodeURIComponent(code)}`);
+        eventSource = es;
+        let sseErrors = 0;
+        es.onopen = () => { sseErrors = 0; setConnStatus(true, "SSE 30FPS"); };
+        es.onmessage = (ev) => {
+          try {
+            const snap = JSON.parse(ev.data);
+            if (Array.isArray(snap.devices)) {
+              lanDevices = snap.devices;
+              lastDevicesPushMs = performance.now();
+              renderDevicesPanel();
+            }
+            if (!snap.error) {
+              onStateUpdate(snap);
+            } else {
+              syncMainFpvStream();
+              syncWallTiles();
+            }
+          } catch (_) {}
+        };
+        es.onerror = () => {
+          sseErrors += 1;
+          setConnStatus(false, "RECONNECTING");
+          if (sseErrors >= 4 && eventSource === es) {
+            es.close();
+            eventSource = null;
+            startPollingFallback(code);
+          }
+        };
+        return;
+      } catch (_) {}
+    }
+    startPollingFallback(code);
+  }
+
+  function startPollingFallback(code) {
+    setConnStatus(true, "POLL 25FPS");
+    pollTimer = setInterval(async () => {
+      try {
+        const snap = await api("GET", `/api/state?code=${encodeURIComponent(code)}`);
+        onStateUpdate(snap);
+      } catch (_) {
+        setConnStatus(false, "OFFLINE");
+      }
+    }, 40);
+  }
+
+  function onStateUpdate(snap) {
+    roomState = snap;
+    if (Array.isArray(snap.devices)) {
+      lanDevices = snap.devices;
+      lastDevicesPushMs = performance.now();
+      renderDevicesPanel();
+    }
+    if (snap.code !== lastRulesSyncCode) {
+      lastRulesSyncCode = snap.code;
+      if (!rulesDirty) syncRuleInputs(snap.rules);
+    }
+
+    const players = snap.players || [];
+    const watchingInRoom = players.some((p) => p.id === watchPlayerId);
+    const watchingPreRoomFpv = Boolean(watchPlayerId && hasDeviceFpv(watchPlayerId));
+    if (players.length > 0) {
+      if (!watchPlayerId || (!watchingInRoom && !watchingPreRoomFpv)) {
+        const realPico = players.find((p) => !p.isBot && p.device === "PICO");
+        watchPlayerId = (realPico || players[0]).id;
+      }
+    } else if (!watchingPreRoomFpv) {
+      watchPlayerId = null;
+    }
+
+    syncControlsEnabled(true);
+    syncMainFpvStream();
+    syncWallTiles();
+    updateHUD();
+    renderSidebar();
+  }
+
+  // -------------------------------------------------------------------------
+  // LAN Devices Panel (R2.1) - Strict XSS-safe DOM
+  // -------------------------------------------------------------------------
+  function formatDeviceFreshness(d) {
+    const seen = Math.round(d.lastSeenMs || 0);
+    if (seen <= 1500) return { cls: "ok", text: `LIVE ${seen}ms` };
+    if (seen <= 5000) return { cls: "warn", text: `LAG ${seen}ms` };
+    return { cls: "bad", text: `STALE ${(seen / 1000).toFixed(1)}s` };
+  }
+
+  function renderDevicesPanel() {
+    const count = lanDevices.length;
+    $("devicesCountTag").textContent = `${count} ONLINE`;
+    const badge = $("devicesOnlineBadge");
+    if (badge) {
+      badge.textContent = `${count} DEV`;
+      badge.className = `chip ${count > 0 ? "ok" : ""}`;
+    }
+
+    const container = $("lanDevicesList");
+    if (count === 0) {
+      if (lastDevicesKey !== "__empty__") {
+        lastDevicesKey = "__empty__";
+        container.innerHTML = "";
+        container.appendChild(el("div", "dev-empty", "等待局域网 PICO / 模拟节点上线 (UDP 0x14)..."));
+      }
+      return;
+    }
+
+    const devKey = JSON.stringify(lanDevices.map((d) => [
+      d.id, d.ip, d.name, d.device, d.appState, d.mode, d.role,
+      d.roomCode, d.petals, d.maxPetals, d.shieldHp, d.maxShieldHp,
+      Boolean(d.anchorLocated), Boolean(d.hasFpv),
+    ]));
+    if (devKey === lastDevicesKey) {
+      for (const d of lanDevices) {
+        const esc = (window.CSS && CSS.escape) ? CSS.escape(d.id) : d.id.replace(/["\\]/g, "\\$&");
+        const fpsEl = container.querySelector(`[data-dev-fps="${esc}"]`);
+        if (fpsEl) fpsEl.textContent = `${Math.round(d.fps || 0)} FPS`;
+        const seenEl = container.querySelector(`[data-dev-seen="${esc}"]`);
+        if (seenEl) {
+          const fr = formatDeviceFreshness(d);
+          seenEl.className = `chip ${fr.cls}`;
+          seenEl.textContent = fr.text;
+        }
+      }
+      return;
+    }
+    lastDevicesKey = devKey;
+
+    container.innerHTML = "";
+    for (const d of lanDevices) {
+      const card = el("div", `dev-card${d.hasFpv ? " has-fpv" : ""}`);
+
+      const row1 = el("div", "dev-row");
+      const ident = el("div", "dev-ident");
+      const devType = String(d.device || "PICO");
+      const devBadgeCls = devType.toUpperCase() === "PC" ? "dev-badge pc" : "dev-badge";
+      ident.appendChild(el("span", devBadgeCls, devType));
+      const nameSpan = el("span", "dev-name", d.name || d.id);
+      nameSpan.title = String(d.name || d.id);
+      ident.appendChild(nameSpan);
+      ident.appendChild(el("span", "dev-id", `#${d.id}`));
+      row1.appendChild(ident);
+
+      const rightBox = el("div", "dev-chips");
+      if (d.role === "director") {
+        rightBox.appendChild(el("span", "chip warn", "DIRECTOR"));
+      } else {
+        rightBox.appendChild(el("span", "chip", "PLAYER"));
+      }
+      const fr = formatDeviceFreshness(d);
+      const seenChip = el("span", `chip ${fr.cls}`, fr.text);
+      seenChip.setAttribute("data-dev-seen", d.id);
+      rightBox.appendChild(seenChip);
+      row1.appendChild(rightBox);
+      card.appendChild(row1);
+
+      const row2 = el("div", "dev-chips");
+      row2.appendChild(el("span", "chip", d.ip || "—"));
+      const stateText = d.mode ? `${d.appState || "?"} · ${d.mode}` : (d.appState || "?");
+      row2.appendChild(el("span", "chip", stateText));
+
+      if (d.roomCode) {
+        const rcChip = el("span", "chip room", `#${d.roomCode}`);
+        rcChip.title = "点击切换到该房间";
+        rcChip.onclick = () => {
+          if (roomsList.some((r) => r.code === d.roomCode)) {
+            switchActiveRoom(d.roomCode);
+          } else {
+            showToast(`房间 #${d.roomCode} 不在当前列表`);
+          }
+        };
+        row2.appendChild(rcChip);
+      } else {
+        row2.appendChild(el("span", "chip", "未入房"));
+      }
+
+      row2.appendChild(el("span", "chip", `HP ${d.petals ?? 0}/${d.maxPetals ?? 4}`));
+      row2.appendChild(el("span", "chip", `SH ${d.shieldHp ?? 0}/${d.maxShieldHp ?? 3}`));
+      row2.appendChild(el("span", `chip ${d.anchorLocated ? "ok" : ""}`, d.anchorLocated ? "⚓ 已锚定" : "⚓ 未锚定"));
+
+      const fpsChip = el("span", "chip", `${Math.round(d.fps || 0)} FPS`);
+      fpsChip.setAttribute("data-dev-fps", d.id);
+      row2.appendChild(fpsChip);
+
+      if (d.hasFpv) {
+        const fpvBtn = el("button", "chip ok fpv-btn", "📹 FPV");
+        fpvBtn.type = "button";
+        fpvBtn.title = "切入该设备实时第一视角";
+        fpvBtn.onclick = () => selectPov(d.id);
+        row2.appendChild(fpvBtn);
+      } else {
+        row2.appendChild(el("span", "chip", "NO FPV"));
+      }
+
+      card.appendChild(row2);
+      container.appendChild(card);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Real FPV Playback (Single-View + Multi-View Wall)
+  // -------------------------------------------------------------------------
+  function syncMainFpvStream() {
+    const img = $("fpvMainImg");
+    const layer = $("fpvLayer");
+    const now = performance.now();
+    const shouldStream = Boolean(
+      camMode === "first" &&
+      watchPlayerId &&
+      hasDeviceFpv(watchPlayerId) &&
+      now >= mainFpvState.retryAfter
+    );
+
+    if (!shouldStream) {
+      closeMjpegImg(img);
+      layer.classList.remove("active");
+      mainFpvState.id = null;
+      mainFpvState.live = false;
+      return;
+    }
+
+    if (mainFpvState.id === watchPlayerId && img.dataset.streamUrl) {
+      return;
+    }
+
+    closeMjpegImg(img);
+    layer.classList.remove("active");
+    mainFpvState.id = watchPlayerId;
+    mainFpvState.live = false;
+
+    const targetId = watchPlayerId;
+    const url = `/api/fpv/${encodeURIComponent(targetId)}.mjpg?t=${Date.now()}`;
+    img.dataset.streamUrl = url;
+    img.onload = () => {
+      if (mainFpvState.id !== targetId || camMode !== "first") return;
+      mainFpvState.live = true;
+      layer.classList.add("active");
+      img.classList.add("live");
+      updateHUD();
+    };
+    img.onerror = () => {
+      closeMjpegImg(img);
+      layer.classList.remove("active");
+      if (mainFpvState.id === targetId) {
+        mainFpvState.id = null;
+        mainFpvState.live = false;
+        mainFpvState.retryAfter = performance.now() + 2000;
+        updateHUD();
+      }
+    };
+    img.src = url;
+  }
+
+  function getWallFeedItems() {
+    const items = [];
+    const seen = new Set();
+    const players = (roomState && roomState.players) ? [...roomState.players].sort((a, b) => a.slot - b.slot) : [];
+    for (const p of players) {
+      seen.add(p.id);
+      const dev = getDeviceInfo(p.id);
+      items.push({
+        id: p.id,
+        name: p.name,
+        device: p.device,
+        team: p.team,
+        slot: p.slot,
+        petals: p.petals,
+        maxPetals: p.maxPetals,
+        ko: p.ko,
+        alive: p.alive,
+        isBot: p.isBot,
+        hasFpv: Boolean(p.hasFpv || (dev && dev.hasFpv)),
+        fps: dev ? dev.fps : null,
+        shieldHp: dev ? dev.shieldHp : null,
+        maxShieldHp: dev ? dev.maxShieldHp : null,
+        player: p,
+      });
+    }
+    for (const d of lanDevices) {
+      if (seen.has(d.id) || d.role === "director" || !d.hasFpv) continue;
+      items.push({
+        id: d.id,
+        name: d.name || d.id,
+        device: d.device || "PICO",
+        team: 0,
+        slot: -1,
+        petals: d.petals ?? 4,
+        maxPetals: d.maxPetals ?? 4,
+        ko: 0,
+        alive: true,
+        isBot: false,
+        hasFpv: true,
+        fps: d.fps,
+        shieldHp: d.shieldHp,
+        maxShieldHp: d.maxShieldHp,
+        player: null,
+      });
+    }
+    return items;
+  }
+
+  function clearWallEmptyPlaceholder(wallEl) {
+    const ph = wallEl.querySelector(".dev-empty");
+    if (ph) ph.remove();
+  }
+
+  function destroyWallTile(tile) {
+    closeMjpegImg(tile.img);
+    if (tile.jpgTimer) {
+      clearInterval(tile.jpgTimer);
+      tile.jpgTimer = null;
+    }
+    tile.jpgPending = false;
+    tile.root.remove();
+  }
+
+  function syncWallTiles() {
+    const wall = $("fpvWall");
+    if (!wall) return;
+
+    if (camMode !== "wall") {
+      for (const tile of wallTiles.values()) {
+        destroyWallTile(tile);
+      }
+      wallTiles.clear();
+      clearWallEmptyPlaceholder(wall);
+      return;
+    }
+
+    const items = getWallFeedItems();
+    const keepIds = new Set(items.map((it) => it.id));
+    for (const [id, tile] of wallTiles.entries()) {
+      if (!keepIds.has(id)) {
+        destroyWallTile(tile);
+        wallTiles.delete(id);
+      }
+    }
+
+    if (items.length === 0) {
+      if (!wall.querySelector(".dev-empty")) {
+        const empty = el("div", "dev-empty", "暂无在线选手或 FPV 图传设备 — 添加模拟玩家或启动 PICO 头显即可多屏监控");
+        empty.style.gridColumn = "1 / -1";
+        empty.style.alignSelf = "center";
+        wall.appendChild(empty);
+      }
+      return;
+    }
+    clearWallEmptyPlaceholder(wall);
+
+    let mjpegBudget = MAX_CONCURRENT_MJPEG;
+    for (const it of items) {
+      let desiredMode = "2d";
+      if (it.hasFpv) {
+        if (mjpegBudget > 0) {
+          desiredMode = "mjpeg";
+          mjpegBudget -= 1;
+        } else {
+          desiredMode = "jpg";
+        }
+      }
+
+      let tile = wallTiles.get(it.id);
+      if (!tile) {
+        const teamCls = it.player ? (it.team === 0 ? " blue" : " red") : "";
+        const root = el("div", `fpv-tile${teamCls}`);
+        const tileCanvas = document.createElement("canvas");
+        const tileImg = document.createElement("img");
+        tileImg.alt = `${it.name} FPV`;
+        const hud = el("div", "fpv-tile-hud");
+        const titleEl = el("span", "");
+        titleEl.style.fontWeight = "800";
+        const metaEl = el("span", "chip");
+        hud.appendChild(titleEl);
+        hud.appendChild(metaEl);
+
+        const foot = el("div", "fpv-tile-foot");
+        const footLeftEl = el("span", "");
+        const footRightEl = el("span", "");
+        foot.appendChild(footLeftEl);
+        foot.appendChild(footRightEl);
+
+        root.appendChild(tileCanvas);
+        root.appendChild(tileImg);
+        root.appendChild(hud);
+        root.appendChild(foot);
+        root.onclick = () => selectPov(it.id);
+        wall.appendChild(root);
+
+        tile = {
+          id: it.id,
+          root,
+          canvas: tileCanvas,
+          ctx2d: tileCanvas.getContext("2d"),
+          img: tileImg,
+          titleEl,
+          metaEl,
+          footLeftEl,
+          footRightEl,
+          mode: "none",
+          jpgTimer: null,
+          jpgPending: false,
+          item: it,
+        };
+        wallTiles.set(it.id, tile);
+      } else {
+        tile.item = it;
+        tile.root.className = `fpv-tile${it.player ? (it.team === 0 ? " blue" : " red") : ""}`;
+      }
+
+      const slotTag = it.slot >= 0 ? `#${it.slot + 1} ` : "PRE-ROOM ";
+      tile.titleEl.textContent = `${slotTag}${it.name}`;
+      if (desiredMode === "mjpeg") {
+        tile.metaEl.className = "chip ok";
+        tile.metaEl.textContent = "LIVE FPV";
+      } else if (desiredMode === "jpg") {
+        tile.metaEl.className = "chip ok";
+        tile.metaEl.textContent = "FPV 8FPS";
+      } else {
+        tile.metaEl.className = "chip";
+        tile.metaEl.textContent = "2D PROJ";
+      }
+      const shTxt = it.shieldHp != null ? ` · SH:${it.shieldHp}/${it.maxShieldHp ?? 3}` : "";
+      const fpsTxt = it.fps != null ? ` · ${Math.round(it.fps)}FPS` : "";
+      tile.footLeftEl.textContent = `${it.device} · HP:${it.petals}/${it.maxPetals}${shTxt}`;
+      tile.footRightEl.textContent = `${it.player ? `${it.ko} K.O.` : "STANDBY"}${fpsTxt}`;
+
+      if (tile.mode !== desiredMode) {
+        closeMjpegImg(tile.img);
+        if (tile.jpgTimer) {
+          clearInterval(tile.jpgTimer);
+          tile.jpgTimer = null;
+        }
+        tile.jpgPending = false;
+        tile.mode = desiredMode;
+
+        if (desiredMode === "mjpeg") {
+          const url = `/api/fpv/${encodeURIComponent(it.id)}.mjpg?t=${Date.now()}`;
+          tile.img.dataset.streamUrl = url;
+          tile.img.onload = () => {
+            if (tile.mode === "mjpeg") tile.img.classList.add("live");
+          };
+          tile.img.onerror = () => {
+            closeMjpegImg(tile.img);
+          };
+          tile.img.src = url;
+        } else if (desiredMode === "jpg") {
+          const pollJpg = () => {
+            if (tile.mode !== "jpg" || tile.jpgPending) return;
+            tile.jpgPending = true;
+            const jpgUrl = `/api/fpv/${encodeURIComponent(it.id)}.jpg?t=${Date.now()}`;
+            tile.img.dataset.streamUrl = jpgUrl;
+            tile.img.onload = () => {
+              tile.jpgPending = false;
+              if (tile.mode === "jpg") tile.img.classList.add("live");
+            };
+            tile.img.onerror = () => {
+              tile.jpgPending = false;
+              tile.img.classList.remove("live");
+            };
+            tile.img.src = jpgUrl;
+          };
+          pollJpg();
+          tile.jpgTimer = setInterval(pollJpg, 125);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // UI Rendering (Left Sidebar + HUD Overlays)
+  // -------------------------------------------------------------------------
+  function updateHUD() {
+    const feed = $("hudFeed");
+    const banner = $("hudBanner");
+
+    if (!roomState) {
+      $("activeRoomCode").textContent = "----";
+      $("sidebarStateTag").textContent = "NO ROOM";
+      $("hudBlueScore").textContent = "0";
+      $("hudRedScore").textContent = "0";
+      $("hudTimer").textContent = "00:00";
+      $("hudStateLabel").textContent = "NO ROOM · 请创建房间";
+      banner.style.display = "none";
+      if (feed.dataset.last !== "") {
+        feed.dataset.last = "";
+        feed.innerHTML = "";
+      }
+    } else {
+      $("activeRoomCode").textContent = roomState.code;
+      $("sidebarStateTag").textContent = roomState.state;
+      $("hudBlueScore").textContent = roomState.blueScore;
+      $("hudRedScore").textContent = roomState.redScore;
+
+      const secs = Math.max(0, Math.ceil(roomState.timeLeft || 0));
+      const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+      const ss = String(secs % 60).padStart(2, "0");
+      $("hudTimer").textContent = `${mm}:${ss}`;
+      $("hudStateLabel").textContent = `${roomState.state} · FIRST TO ${roomState.rules.winKo}`;
+
+      // Center Countdown / Summary Banner
+      if (roomState.state === "COUNTDOWN") {
+        banner.style.display = "flex";
+        const cd = Math.max(1, Math.ceil(roomState.countdown || 0));
+        $("bannerBig").textContent = String(cd);
+        $("bannerBig").style.color = "var(--gold)";
+        $("bannerSub").textContent = "MATCH STARTING · 准备开战";
+      } else if (roomState.state === "SUMMARY") {
+        banner.style.display = "flex";
+        if (roomState.winner === 0) {
+          $("bannerBig").textContent = "BLUE WINS!";
+          $("bannerBig").style.color = "var(--blue)";
+        } else if (roomState.winner === 1) {
+          $("bannerBig").textContent = "RED WINS!";
+          $("bannerBig").style.color = "var(--red)";
+        } else {
+          $("bannerBig").textContent = "DRAW";
+          $("bannerBig").style.color = "var(--gold)";
+        }
+        $("bannerSub").textContent = `FINAL ${roomState.blueScore} : ${roomState.redScore}`;
+      } else {
+        banner.style.display = "none";
+      }
+
+      // Combat Feed (last 4 events, XSS-safe)
+      const evs = (roomState.events || []).slice(-4);
+      const feedKey = JSON.stringify(evs);
+      if (feed.dataset.last !== feedKey) {
+        feed.dataset.last = feedKey;
+        feed.innerHTML = "";
+        for (const e of evs) {
+          const kindCls = (e.kind === "ko" || e.kind === "match") ? ` ${e.kind}` : "";
+          feed.appendChild(el("div", `feed-item${kindCls}`, e.text || ""));
+        }
+      }
+    }
+
+    // POV Telemetry Badge
+    const watched = (roomState && roomState.players) ? roomState.players.find((p) => p.id === watchPlayerId) : null;
+    const watchedDev = getDeviceInfo(watchPlayerId);
+    if (camMode === "wall") {
+      const items = getWallFeedItems();
+      const fpvCount = items.filter((it) => it.hasFpv).length;
+      $("povTitleText").textContent = `多视角监控墙 · MULTI-VIEW (${items.length} 路)`;
+      $("povSubText").textContent = `实时 FPV: ${fpvCount} · 点击任意画面切入第一视角 · 按 W 或 V 切换视图`;
+    } else if (camMode === "first" && watched) {
+      const side = watched.team === 0 ? "BLUE" : "RED";
+      const fpvTag = mainFpvState.live ? "[LIVE FPV]" : (hasDeviceFpv(watched.id) ? "[缓冲 FPV · 2D 投影]" : "[2D 投影回退]");
+      $("povTitleText").textContent = `第一人称监控 · ${watched.name} [${side} #${watched.slot}] ${fpvTag}`;
+      const [hx, hy, hz] = watched.headPos;
+      const fwd = quatRotate(watched.headRot, [0, 0, 1]);
+      const yawDeg = Math.round((Math.atan2(fwd[0], fwd[2]) * 180) / Math.PI);
+      const pitchDeg = Math.round((Math.asin(clamp(fwd[1], -1, 1)) * 180) / Math.PI);
+      const gapTxt = formatNetStatus(watched).text;
+      const devExtra = watchedDev
+        ? ` · SH:${watchedDev.shieldHp}/${watchedDev.maxShieldHp} · ${Math.round(watchedDev.fps || 0)}FPS`
+        : "";
+      $("povSubText").textContent =
+        `DEV:${watched.device} · ${gapTxt} · HP:${watched.petals}/${watched.maxPetals} · KO:${watched.ko}${devExtra} · ` +
+        `POS(${hx.toFixed(1)},${hy.toFixed(1)},${hz.toFixed(1)}) YAW:${yawDeg}° PIT:${pitchDeg}°` +
+        (watched.shieldActive ? " · [SHIELD]" : "") +
+        (watched.invuln ? " · [INVULN]" : "");
+    } else if (camMode === "first" && watchedDev) {
+      const fpvTag = mainFpvState.live ? "[LIVE FPV]" : "[等待 FPV 画面]";
+      $("povTitleText").textContent = `头显第一视角 · ${watchedDev.name} ${fpvTag}`;
+      $("povSubText").textContent =
+        `DEV:${watchedDev.device} · ${watchedDev.appState || "?"} · HP:${watchedDev.petals}/${watchedDev.maxPetals} · ` +
+        `SH:${watchedDev.shieldHp}/${watchedDev.maxShieldHp} · ${Math.round(watchedDev.fps || 0)} FPS`;
+    } else if (camMode === "first") {
+      $("povTitleText").textContent = "第一人称监控 · 等待玩家加入";
+      $("povSubText").textContent = "点击左侧「+ 模拟玩家」或点击局域网设备的「FPV」按钮即可监控视角";
+    } else {
+      $("povTitleText").textContent = "全局俯视战术视图 · 3D TACTICAL";
+      $("povSubText").textContent = "鼠标拖拽旋转角度 · 滚轮缩放 · 双击重置 · 按 V 切换视图";
+    }
+  }
+
+  function formatNetStatus(p) {
+    const fresh = String(p.freshness || (p.isBot ? "SIM" : "LIVE")).toUpperCase();
+    const gap = Math.round(p.lastPoseGapMs || 0);
+    const seen = Math.round(p.lastSeenMs || 0);
+    if (fresh === "SIM") return { cls: "sim", text: `SIM ${gap}ms` };
+    if (fresh === "STALE") return { cls: "stale", text: `STALE ${(seen / 1000).toFixed(1)}s` };
+    if (fresh === "LAG") return { cls: "lag", text: `LAG ${seen}ms` };
+    return { cls: "live", text: `LIVE ${gap}ms` };
+  }
+
+  function updateNetPillsInPlace(players) {
+    for (const p of players) {
+      const esc = (window.CSS && CSS.escape) ? CSS.escape(p.id) : p.id.replace(/["\\]/g, "\\$&");
+      const pill = document.querySelector(`.net-pill[data-net-pid="${esc}"]`);
+      if (!pill) continue;
+      const st = formatNetStatus(p);
+      pill.className = `net-pill ${st.cls}`;
+      pill.textContent = st.text;
+    }
+  }
+
+  function renderSidebar() {
+    const players = (roomState && roomState.players) ? roomState.players : [];
+    const maxPetals = (roomState && roomState.rules) ? roomState.rules.maxPetals : 4;
+    const blueCount = players.filter((p) => p.team === 0).length;
+    const redCount = players.filter((p) => p.team === 1).length;
+    $("rosterCountTag").textContent = `${players.length} / 6`;
+    $("blueMeta").textContent = `${blueCount}/3 · ${roomState ? roomState.blueScore : 0} KO`;
+    $("redMeta").textContent = `${redCount}/3 · ${roomState ? roomState.redScore : 0} KO`;
+
+    // Build compact key so we don't churn DOM needlessly 30x/sec (latency pills update in-place!)
+    const rosterKey = JSON.stringify([
+      activeCode, watchPlayerId, camMode, maxPetals,
+      players.map((p) => [
+        p.id, p.name, p.device, p.team, p.slot, p.petals, p.ko, p.alive,
+        !!p.invuln, p.isBot, Math.ceil(p.respawnIn || 0), hasDeviceFpv(p.id),
+      ])
+    ]);
+    if (rosterKey === lastRosterKey) {
+      updateNetPillsInPlace(players);
+      return;
+    }
+    lastRosterKey = rosterKey;
+
+    const bySlot = new Map(players.map((p) => [p.slot, p]));
+    renderTeamSlots($("blueSlots"), [0, 1, 2], bySlot, maxPetals, 0);
+    renderTeamSlots($("redSlots"), [3, 4, 5], bySlot, maxPetals, 1);
+
+    // Bottom quick POV chips
+    const strip = $("povStrip");
+    strip.innerHTML = "";
+    for (const p of players) {
+      const btn = document.createElement("button");
+      btn.className = `pov-chip ${p.team === 0 ? "blue" : "red"} ${camMode === "first" && p.id === watchPlayerId ? "selected" : ""}`;
+      btn.textContent = `[${p.slot + 1}] ${p.name}${hasDeviceFpv(p.id) ? " 📹" : ""}`;
+      btn.onclick = () => selectPov(p.id);
+      strip.appendChild(btn);
+    }
+  }
+
+  function renderTeamSlots(container, slotIds, bySlot, maxPetals, team) {
+    container.innerHTML = "";
+    for (const slot of slotIds) {
+      const p = bySlot.get(slot);
+      if (!p) {
+        const div = document.createElement("div");
+        div.className = "slot-card empty";
+        div.innerHTML = `<span>SLOT ${slot} · 等待玩家加入</span><span>${team === 0 ? "BLUE" : "RED"}</span>`;
+        container.appendChild(div);
+        continue;
+      }
+      const watching = camMode === "first" && watchPlayerId === p.id;
+      const fpvLive = hasDeviceFpv(p.id);
+      const div = document.createElement("div");
+      div.className = `slot-card${watching ? " active-pov" : ""}`;
+
+      let pips = "";
+      for (let i = 0; i < maxPetals; i++) {
+        const lost = i >= p.petals ? " lost" : "";
+        const tint = team === 0 ? " blue-p" : "";
+        pips += `<span class="petal-pip${tint}${lost}"></span>`;
+      }
+      const respawnHtml = !p.alive
+        ? `<span class="respawn-tag">复活 ${(p.respawnIn || 0).toFixed(1)}s</span>`
+        : (p.invuln ? `<span class="invuln-tag">保护中</span>` : "");
+      const devCls = p.isBot ? "bot" : (p.device === "PC" ? "pc" : "");
+      const devTxt = p.isBot ? `BOT·${p.device}` : p.device;
+      const net = formatNetStatus(p);
+      const fpvChip = fpvLive ? `<span class="chip ok">FPV</span>` : "";
+
+      div.innerHTML = `
+        <div class="slot-top">
+          <div class="player-ident">
+            <span class="dev-badge ${devCls}">${escapeHtml(devTxt)}</span>
+            <span class="player-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+          </div>
+          <div class="slot-top-right">
+            ${fpvChip}
+            <span class="net-pill ${net.cls}" data-net-pid="${escapeHtml(p.id)}">${escapeHtml(net.text)}</span>
+            <span class="ko-pill">${p.ko} K.O.</span>
+          </div>
+        </div>
+        <div class="slot-bottom">
+          <div class="petals-row">${pips}${respawnHtml}</div>
+          <div class="slot-btns">
+            <button class="btn btn-xs btn-switch" title="切换阵营">⇄ 换队</button>
+            <button class="btn btn-xs btn-pov ${watching ? "watching" : ""}" title="切换至该玩家第一视角">👁 ${watching ? "监控中" : "第一视角"}</button>
+            <button class="btn btn-xs btn-kick" title="移出房间">×</button>
+          </div>
+        </div>
+      `;
+      div.querySelector(".btn-switch").onclick = () => switchPlayerTeam(p.id);
+      div.querySelector(".btn-pov").onclick = () => selectPov(p.id);
+      div.querySelector(".btn-kick").onclick = () => kickPlayer(p.id);
+      container.appendChild(div);
+    }
+  }
+
+  function selectPov(playerId) {
+    watchPlayerId = playerId;
+    mainFpvState.retryAfter = 0;
+    setCamMode("first");
+  }
+
+  function setCamMode(mode) {
+    camMode = mode;
+    $("btnModeFirst").classList.toggle("active", mode === "first");
+    $("btnModeTactical").classList.toggle("active", mode === "tactical");
+    $("btnModeWall").classList.toggle("active", mode === "wall");
+    $("fpvWall").classList.toggle("active", mode === "wall");
+    lastRosterKey = "";
+    syncMainFpvStream();
+    syncWallTiles();
+    renderSidebar();
+    updateHUD();
+  }
+
+  // -------------------------------------------------------------------------
+  // Button Actions
+  // -------------------------------------------------------------------------
+  $("roomSelect").addEventListener("change", (e) => {
+    if (e.target.value) switchActiveRoom(e.target.value);
+  });
+
+  $("roomCodePill").addEventListener("click", () => {
+    if (!activeCode) return;
+    if (navigator.clipboard) navigator.clipboard.writeText(activeCode).catch(() => {});
+    showToast(`已复制房间号: ${activeCode}`);
+  });
+
+  $("btnCreateRoom").addEventListener("click", () => withBusy($("btnCreateRoom"), async () => {
+    const custom = $("customCodeInput").value.trim().replace(/[^a-zA-Z0-9]/g, "").slice(0, 8);
+    try {
+      const created = await api("POST", "/api/rooms", {
+        code: custom || undefined,
+        rules: readRuleInputs(),
+      });
+      $("customCodeInput").value = "";
+      rulesDirty = false;
+      await refreshRooms(created.code);
+      switchActiveRoom(created.code);
+      showToast(`已创建房间 #${created.code}`);
+    } catch (err) {
+      showToast(`创建失败: ${err.message}`);
+    }
+  }));
+
+  $("btnApplyRules").addEventListener("click", () => withBusy($("btnApplyRules"), async () => {
+    if (!activeCode) return;
+    try {
+      const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/rules`, { rules: readRuleInputs() });
+      rulesDirty = false;
+      onStateUpdate(updated);
+      showToast("已同步房间规则到所有端");
+    } catch (err) {
+      showToast(`更新规则失败: ${err.message}`);
+    }
+  }));
+
+  $("btnDeleteRoom").addEventListener("click", () => withBusy($("btnDeleteRoom"), async () => {
+    if (!activeCode) return;
+    const delCode = activeCode;
+    try {
+      await api("DELETE", `/api/rooms/${encodeURIComponent(delCode)}`);
+      showToast(`已删除房间 #${delCode}`);
+      activeCode = null;
+      await refreshRooms();
+    } catch (err) {
+      showToast(`删除失败: ${err.message}`);
+    }
+  }));
+
+  $("btnStartMatch").addEventListener("click", () => withBusy($("btnStartMatch"), async () => {
+    if (!activeCode) return;
+    try {
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/start`, { countdown: 3.0 });
+      onStateUpdate(snap);
+      showToast("比赛倒计时开始!");
+    } catch (err) {
+      showToast(`启动失败: ${err.message}`);
+    }
+  }));
+
+  $("btnResetMatch").addEventListener("click", () => withBusy($("btnResetMatch"), async () => {
+    if (!activeCode) return;
+    try {
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/reset`, {});
+      onStateUpdate(snap);
+      showToast("房间已重置为 WAITING");
+    } catch (err) {
+      showToast(`重置失败: ${err.message}`);
+    }
+  }));
+
+  $("btnDemoOne").addEventListener("click", () => withBusy($("btnDemoOne"), async () => {
+    if (!activeCode) return;
+    try {
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/demo`, { count: 1 });
+      onStateUpdate(snap);
+      showToast(snap.spawned > 0 ? "已生成 1 名模拟玩家" : "房间已满 (6/6)");
+    } catch (err) {
+      showToast(`模拟失败: ${err.message}`);
+    }
+  }));
+
+  $("btnDemoFull").addEventListener("click", () => withBusy($("btnDemoFull"), async () => {
+    if (!activeCode) return;
+    try {
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/demo`, { fill: true, autoStart: true, countdown: 2.0 });
+      onStateUpdate(snap);
+      showToast("3v3 演示战局已启动!");
+    } catch (err) {
+      showToast(`演示启动失败: ${err.message}`);
+    }
+  }));
+
+  $("btnClearDemo").addEventListener("click", () => withBusy($("btnClearDemo"), async () => {
+    if (!activeCode) return;
+    try {
+      const snap = await api("DELETE", `/api/rooms/${encodeURIComponent(activeCode)}/demo`);
+      onStateUpdate(snap);
+      showToast(`已清除 ${snap.removed || 0} 名模拟玩家`);
+    } catch (err) {
+      showToast(`清除失败: ${err.message}`);
+    }
+  }));
+
+  async function switchPlayerTeam(pid) {
+    if (!activeCode) return;
+    try {
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/players/${encodeURIComponent(pid)}/switch`, {});
+      onStateUpdate(snap);
+    } catch (err) {
+      showToast(`换队失败: ${err.message}`);
+    }
+  }
+
+  async function kickPlayer(pid) {
+    if (!activeCode) return;
+    try {
+      const snap = await api("DELETE", `/api/rooms/${encodeURIComponent(activeCode)}/players/${encodeURIComponent(pid)}`);
+      onStateUpdate(snap);
+    } catch (err) {
+      showToast(`移除失败: ${err.message}`);
+    }
+  }
+
+  $("btnModeFirst").addEventListener("click", () => setCamMode("first"));
+  $("btnModeTactical").addEventListener("click", () => setCamMode("tactical"));
+  $("btnModeWall").addEventListener("click", () => setCamMode("wall"));
+
+  // Canvas Interactive Orbit (Tactical mode) + Shortcuts
+  canvas.addEventListener("mousedown", (e) => {
+    tacticalCam.dragging = true;
+    tacticalCam.lastX = e.clientX;
+    tacticalCam.lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { tacticalCam.dragging = false; });
+  window.addEventListener("mousemove", (e) => {
+    if (!tacticalCam.dragging || camMode !== "tactical") return;
+    const dx = e.clientX - tacticalCam.lastX;
+    const dy = e.clientY - tacticalCam.lastY;
+    tacticalCam.lastX = e.clientX;
+    tacticalCam.lastY = e.clientY;
+    tacticalCam.yaw += dx * 0.007;
+    tacticalCam.pitch = clamp(tacticalCam.pitch + dy * 0.006, 0.22, 1.48);
+  });
+  canvas.addEventListener("wheel", (e) => {
+    if (camMode !== "tactical") return;
+    e.preventDefault();
+    tacticalCam.dist = clamp(tacticalCam.dist + e.deltaY * 0.008, 5.2, 18.0);
+  }, { passive: false });
+  canvas.addEventListener("dblclick", () => {
+    if (camMode === "tactical") {
+      tacticalCam.yaw = 0.42;
+      tacticalCam.pitch = 0.82;
+      tacticalCam.dist = 10.6;
+    }
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.key === "v" || e.key === "V") {
+      const next = camMode === "first" ? "tactical" : (camMode === "tactical" ? "wall" : "first");
+      setCamMode(next);
+    } else if (e.key === "w" || e.key === "W") {
+      setCamMode(camMode === "wall" ? "first" : "wall");
+    } else if (e.key >= "1" && e.key <= "6" && roomState && roomState.players) {
+      const slot = Number(e.key) - 1;
+      const p = roomState.players.find((pl) => pl.slot === slot);
+      if (p) selectPov(p.id);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Pure HTML5 Canvas 3D Perspective Math (Unity Left-Handed Y-Up)
+  // -------------------------------------------------------------------------
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+
+  function vecAdd(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+  function vecSub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function vecScale(a, s) { return [a[0] * s, a[1] * s, a[2] * s]; }
+  function vecDot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function vecCross(a, b) {
+    return [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0],
+    ];
+  }
+  function vecNorm(a) {
+    const m = Math.hypot(a[0], a[1], a[2]);
+    return m > 1e-6 ? [a[0] / m, a[1] / m, a[2] / m] : [0, 0, 1];
+  }
+  function vecLerp(a, b, t) {
+    return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  }
+
+  function quatRotate(q, v) {
+    const [qx, qy, qz, qw] = q;
+    const [vx, vy, vz] = v;
+    const tx = 2 * (qy * vz - qz * vy);
+    const ty = 2 * (qz * vx - qx * vz);
+    const tz = 2 * (qx * vy - qy * vx);
+    return [
+      vx + qw * tx + (qy * tz - qz * ty),
+      vy + qw * ty + (qz * tx - qx * tz),
+      vz + qw * tz + (qx * ty - qy * tx),
+    ];
+  }
+
+  function quatSlerp(a, b, t) {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    let dot = ax * bx + ay * by + az * bz + aw * bw;
+    if (dot < 0) { dot = -dot; bx = -bx; by = -by; bz = -bz; bw = -bw; }
+    if (dot > 0.9995) {
+      const rx = ax + (bx - ax) * t;
+      const ry = ay + (by - ay) * t;
+      const rz = az + (bz - az) * t;
+      const rw = aw + (bw - aw) * t;
+      const m = Math.hypot(rx, ry, rz, rw) || 1;
+      return [rx / m, ry / m, rz / m, rw / m];
+    }
+    const theta0 = Math.acos(clamp(dot, -1, 1));
+    const sin0 = Math.sin(theta0);
+    const s0 = Math.sin((1 - t) * theta0) / sin0;
+    const s1 = Math.sin(t * theta0) / sin0;
+    return [ax * s0 + bx * s1, ay * s0 + by * s1, az * s0 + bz * s1, aw * s0 + bw * s1];
+  }
+
+  function buildFirstPersonCamForPlayer(W, H, p) {
+    const zNear = 0.12;
+    const fovDeg = 74;
+    const f = (H * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+    const sp = smoothPoses.get(p.id) || p;
+    const pos = sp.headPos;
+    const q = sp.headRot;
+    return {
+      pos,
+      right: vecNorm(quatRotate(q, [1, 0, 0])),
+      up: vecNorm(quatRotate(q, [0, 1, 0])),
+      forward: vecNorm(quatRotate(q, [0, 0, 1])),
+      f,
+      cx: W * 0.5,
+      cy: H * 0.5,
+      zNear,
+      isFirstPerson: true,
+      watchedPlayer: p,
+    };
+  }
+
+  // Camera object: { pos, right, up, forward, f, cx, cy, zNear }
+  function buildCamera(W, H, nowSec) {
+    const zNear = 0.12;
+    const fovDeg = camMode === "first" ? 74 : 56;
+    const f = (H * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+
+    const watched = (camMode === "first" && roomState && roomState.players)
+      ? roomState.players.find((p) => p.id === watchPlayerId)
+      : null;
+
+    if (watched) {
+      return buildFirstPersonCamForPlayer(W, H, watched);
+    }
+
+    // Tactical 3D Broadcast Overview (or graceful idle orbit when room has no players yet)
+    const target = [0, 0.7, 1.55];
+    const yaw = camMode === "tactical" ? tacticalCam.yaw : (0.35 + Math.sin(nowSec * 0.22) * 0.28);
+    const pitch = camMode === "tactical" ? tacticalCam.pitch : 0.48;
+    const dist = camMode === "tactical" ? tacticalCam.dist : 8.6;
+    const horiz = Math.cos(pitch) * dist;
+    const pos = [
+      target[0] + Math.sin(yaw) * horiz,
+      target[1] + Math.sin(pitch) * dist,
+      target[2] - Math.cos(yaw) * horiz,
+    ];
+    const forward = vecNorm(vecSub(target, pos));
+    const right = vecNorm(vecCross([0, 1, 0], forward));
+    const up = vecNorm(vecCross(forward, right));
+    return {
+      pos,
+      right,
+      up,
+      forward,
+      f,
+      cx: W * 0.5,
+      cy: H * 0.5,
+      zNear,
+      isFirstPerson: false,
+      watchedPlayer: null,
+    };
+  }
+
+  function toCamSpace(cam, p) {
+    const dx = p[0] - cam.pos[0];
+    const dy = p[1] - cam.pos[1];
+    const dz = p[2] - cam.pos[2];
+    return [
+      dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2],
+      dx * cam.up[0] + dy * cam.up[1] + dz * cam.up[2],
+      dx * cam.forward[0] + dy * cam.forward[1] + dz * cam.forward[2],
+    ];
+  }
+
+  function projectCamPt(cam, cp) {
+    const invZ = cam.f / cp[2];
+    return [cam.cx + cp[0] * invZ, cam.cy - cp[1] * invZ, cp[2], invZ];
+  }
+
+  function projectWorld(cam, p) {
+    const cp = toCamSpace(cam, p);
+    if (cp[2] <= cam.zNear) return null;
+    return projectCamPt(cam, cp);
+  }
+
+  // Clip 3D segment against z = cam.zNear
+  function drawLine3D(c, cam, pA, pB, color, width = 1.2) {
+    let a = toCamSpace(cam, pA);
+    let b = toCamSpace(cam, pB);
+    const zn = cam.zNear;
+    if (a[2] <= zn && b[2] <= zn) return;
+    if (a[2] <= zn) {
+      const t = (zn - a[2]) / (b[2] - a[2]);
+      a = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, zn];
+    } else if (b[2] <= zn) {
+      const t = (zn - b[2]) / (a[2] - b[2]);
+      b = [b[0] + (a[0] - b[0]) * t, b[1] + (a[1] - b[1]) * t, zn];
+    }
+    const sa = projectCamPt(cam, a);
+    const sb = projectCamPt(cam, b);
+    c.strokeStyle = color;
+    c.lineWidth = width;
+    c.beginPath();
+    c.moveTo(sa[0], sa[1]);
+    c.lineTo(sb[0], sb[1]);
+    c.stroke();
+  }
+
+  // Clip 3D polygon against z = cam.zNear (Sutherland-Hodgman)
+  function clipPolyNear(camPts, zn) {
+    if (camPts.length < 3) return [];
+    const out = [];
+    for (let i = 0; i < camPts.length; i++) {
+      const cur = camPts[i];
+      const prev = camPts[(i + camPts.length - 1) % camPts.length];
+      const curIn = cur[2] >= zn;
+      const prevIn = prev[2] >= zn;
+      if (curIn !== prevIn) {
+        const t = (zn - prev[2]) / (cur[2] - prev[2]);
+        out.push([
+          prev[0] + (cur[0] - prev[0]) * t,
+          prev[1] + (cur[1] - prev[1]) * t,
+          zn,
+        ]);
+      }
+      if (curIn) out.push(cur);
+    }
+    return out;
+  }
+
+  function drawPoly3D(c, cam, worldPts, fillStyle, strokeStyle, lineWidth = 1.4) {
+    const camPts = worldPts.map((p) => toCamSpace(cam, p));
+    const clipped = clipPolyNear(camPts, cam.zNear);
+    if (clipped.length < 3) return false;
+    c.beginPath();
+    for (let i = 0; i < clipped.length; i++) {
+      const s = projectCamPt(cam, clipped[i]);
+      if (i === 0) c.moveTo(s[0], s[1]);
+      else c.lineTo(s[0], s[1]);
+    }
+    c.closePath();
+    if (fillStyle) {
+      c.fillStyle = fillStyle;
+      c.fill();
+    }
+    if (strokeStyle) {
+      c.strokeStyle = strokeStyle;
+      c.lineWidth = lineWidth;
+      c.stroke();
+    }
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // 3D Scene Rendering (Court, Players, Orbiting Petals, Hex Shields, Orbs)
+  // -------------------------------------------------------------------------
+  function drawBackdrop(c, W, H, cam) {
+    // Pitch-aware cyber horizon gradient
+    const pitchShift = clamp(-cam.forward[1] * H * 0.45, -H * 0.45, H * 0.45);
+    const horizonY = H * 0.48 + pitchShift;
+    const grad = c.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "#020611");
+    grad.addColorStop(clamp(horizonY / H, 0.1, 0.9), "#091830");
+    grad.addColorStop(1, "#040a15");
+    c.fillStyle = grad;
+    c.fillRect(0, 0, W, H);
+
+    // Subtle cyber horizon glow line
+    const glow = c.createRadialGradient(W * 0.5, horizonY, 10, W * 0.5, horizonY, W * 0.65);
+    glow.addColorStop(0, "rgba(0, 229, 255, 0.10)");
+    glow.addColorStop(0.55, "rgba(37, 99, 235, 0.04)");
+    glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    c.fillStyle = glow;
+    c.fillRect(0, 0, W, H);
+  }
+
+  function drawArenaCourt(c, cam, nowSec) {
+    // Blue half-court tint (Z: -3.0 .. 1.55)
+    drawPoly3D(
+      c, cam,
+      [[-3.55, 0, -3.0], [3.55, 0, -3.0], [3.55, 0, 1.55], [-3.55, 0, 1.55]],
+      "rgba(0, 180, 255, 0.075)",
+      null
+    );
+    // Red half-court tint (Z: 1.55 .. 5.5)
+    drawPoly3D(
+      c, cam,
+      [[-3.55, 0, 1.55], [3.55, 0, 1.55], [3.55, 0, 5.5], [-3.55, 0, 5.5]],
+      "rgba(255, 59, 107, 0.075)",
+      null
+    );
+
+    // Floor Grid (matches Unity PracticeStage.CreateRoom X in [-4..4], Z in [-3..5])
+    for (let x = -4; x <= 4; x++) {
+      const col = Math.abs(x) === 4 ? "rgba(56, 189, 248, 0.20)" : "rgba(56, 189, 248, 0.14)";
+      drawLine3D(c, cam, [x, 0, -3.0], [x, 0, 5.5], col, 1);
+    }
+    for (let z = -3; z <= 5; z++) {
+      drawLine3D(c, cam, [-4.0, 0, z], [4.0, 0, z], "rgba(56, 189, 248, 0.14)", 1);
+    }
+
+    // Glowing HADO Sidelines & Endlines
+    drawLine3D(c, cam, [-3.55, 0.02, -3.0], [-3.55, 0.02, 5.5], "rgba(0, 229, 255, 0.85)", 2.2);
+    drawLine3D(c, cam, [3.55, 0.02, -3.0], [3.55, 0.02, 5.5], "rgba(0, 229, 255, 0.85)", 2.2);
+    drawLine3D(c, cam, [-3.55, 0.02, -3.0], [3.55, 0.02, -3.0], "rgba(0, 229, 255, 0.85)", 2.2);
+    drawLine3D(c, cam, [-3.55, 0.02, 5.5], [3.55, 0.02, 5.5], "rgba(255, 59, 107, 0.85)", 2.2);
+
+    // Neon Center Divider Strip (Z = 1.55)
+    const pulse = 0.75 + 0.25 * Math.sin(nowSec * 3.8);
+    drawLine3D(c, cam, [-3.6, 0.03, 1.55], [3.6, 0.03, 1.55], `rgba(110, 255, 240, ${pulse.toFixed(2)})`, 3.2);
+
+    // Arena Side Columns & Holographic Rails
+    for (const side of [-1, 1]) {
+      const wx = side * 4.15;
+      drawLine3D(c, cam, [wx, 1.0, -2.5], [wx, 1.0, 5.4], "rgba(56, 189, 248, 0.26)", 1.3);
+      drawLine3D(c, cam, [wx, 3.4, -2.5], [wx, 3.4, 5.4], "rgba(56, 189, 248, 0.22)", 1.2);
+      for (let bay = 0; bay < 4; bay++) {
+        const bz = -1.9 + bay * 2.15;
+        const col = bay < 2 ? "rgba(0, 229, 255, 0.34)" : "rgba(255, 86, 130, 0.34)";
+        drawLine3D(c, cam, [wx, 0.0, bz], [wx, 3.6, bz], col, 1.8);
+      }
+    }
+
+    // Back / Front Arena End Wall Frames
+    drawLine3D(c, cam, [-4.15, 3.4, 5.5], [4.15, 3.4, 5.5], "rgba(255, 86, 130, 0.45)", 1.8);
+    drawLine3D(c, cam, [-4.15, 3.4, -3.0], [4.15, 3.4, -3.0], "rgba(0, 229, 255, 0.45)", 1.8);
+    drawLine3D(c, cam, [-4.15, 0, 5.5], [-4.15, 3.4, 5.5], "rgba(255, 86, 130, 0.38)", 1.6);
+    drawLine3D(c, cam, [4.15, 0, 5.5], [4.15, 3.4, 5.5], "rgba(255, 86, 130, 0.38)", 1.6);
+    drawLine3D(c, cam, [-4.15, 0, -3.0], [-4.15, 3.4, -3.0], "rgba(0, 229, 255, 0.38)", 1.6);
+    drawLine3D(c, cam, [4.15, 0, -3.0], [4.15, 3.4, -3.0], "rgba(0, 229, 255, 0.38)", 1.6);
+
+    // Overhead 3D Arena Arch Frames
+    drawPoly3D(
+      c, cam,
+      [[-2.2, 3.25, 5.45], [2.2, 3.25, 5.45], [2.2, 3.72, 5.45], [-2.2, 3.72, 5.45]],
+      "rgba(255, 59, 107, 0.14)",
+      "rgba(255, 96, 140, 0.55)",
+      1.3
+    );
+    drawPoly3D(
+      c, cam,
+      [[-2.2, 3.25, -2.95], [2.2, 3.25, -2.95], [2.2, 3.72, -2.95], [-2.2, 3.72, -2.95]],
+      "rgba(0, 229, 255, 0.14)",
+      "rgba(0, 229, 255, 0.55)",
+      1.3
+    );
+  }
+
+  function drawHexShield3D(c, cam, shieldPos, shieldRot, team, isOwnFirstPerson) {
+    const isBlue = team === 0;
+    const baseFill = isOwnFirstPerson
+      ? (isBlue ? "rgba(0, 229, 255, 0.10)" : "rgba(255, 59, 107, 0.10)")
+      : (isBlue ? "rgba(0, 229, 255, 0.24)" : "rgba(255, 59, 107, 0.24)");
+    const edgeCol = isBlue ? "rgba(110, 248, 255, 0.92)" : "rgba(255, 118, 152, 0.92)";
+    const innerCol = isBlue ? "rgba(0, 229, 255, 0.55)" : "rgba(255, 59, 107, 0.55)";
+
+    const outerPts = [];
+    const innerPts = [];
+    for (let i = 0; i < 6; i++) {
+      const a = (Math.PI * 2 * i) / 6 + Math.PI / 6;
+      const ox = Math.cos(a) * 0.55;
+      const oy = Math.sin(a) * 0.55;
+      const ix = Math.cos(a) * 0.34;
+      const iy = Math.sin(a) * 0.34;
+      outerPts.push(vecAdd(shieldPos, quatRotate(shieldRot, [ox, oy, 0])));
+      innerPts.push(vecAdd(shieldPos, quatRotate(shieldRot, [ix, iy, -0.02])));
+    }
+
+    drawPoly3D(c, cam, outerPts, baseFill, edgeCol, isOwnFirstPerson ? 2.4 : 2.0);
+    drawPoly3D(c, cam, innerPts, null, innerCol, 1.3);
+    for (let i = 0; i < 6; i++) {
+      drawLine3D(c, cam, innerPts[i], outerPts[i], innerCol, 1.1);
+    }
+  }
+
+  function drawPlayer3D(c, cam, p, sp, nowSec) {
+    const [hx, hy, hz] = sp.headPos;
+    const hrot = sp.headRot;
+    const isBlue = p.team === 0;
+    const alive = p.alive;
+    const alpha = alive ? 1.0 : 0.32 + 0.14 * Math.sin(nowSec * 12);
+    const flash = p.hitFlash || 0;
+
+    const mainCol = flash > 0.1
+      ? `rgba(255, 245, 190, ${alpha})`
+      : (isBlue ? `rgba(0, 229, 255, ${alpha})` : `rgba(255, 68, 112, ${alpha})`);
+    const fillCol = flash > 0.1
+      ? `rgba(255, 224, 120, ${(0.45 * alpha).toFixed(2)})`
+      : (isBlue ? `rgba(0, 185, 255, ${(0.28 * alpha).toFixed(2)})` : `rgba(255, 59, 107, ${(0.28 * alpha).toFixed(2)})`);
+
+    // Player horizontal facing basis from headRot
+    const rawFwd = quatRotate(hrot, [0, 0, 1]);
+    const horizFwd = vecNorm([rawFwd[0], 0, rawFwd[2]]);
+    const horizRight = vecNorm(vecCross([0, 1, 0], horizFwd));
+
+    // Ground holographic shadow ring (+ golden aura ring during spawn invulnerability)
+    const ringPts = [];
+    for (let i = 0; i < 12; i++) {
+      const a = (Math.PI * 2 * i) / 12;
+      ringPts.push([hx + Math.cos(a) * 0.38, 0.02, hz + Math.sin(a) * 0.38]);
+    }
+    drawPoly3D(c, cam, ringPts, isBlue ? "rgba(0,229,255,0.14)" : "rgba(255,59,107,0.14)", mainCol, 1.2);
+    if (p.invuln && alive) {
+      const invPts = [];
+      const pulseR = 0.56 + 0.06 * Math.sin(nowSec * 14);
+      const invY = Math.max(0.55, hy - 0.42);
+      for (let i = 0; i < 14; i++) {
+        const a = (Math.PI * 2 * i) / 14;
+        invPts.push([hx + Math.cos(a) * pulseR, invY, hz + Math.sin(a) * pulseR]);
+      }
+      drawPoly3D(c, cam, invPts, "rgba(255, 216, 77, 0.10)", "rgba(255, 224, 102, 0.92)", 2.0);
+    }
+
+    // Body joint anchors
+    const neck = [hx, Math.max(0.55, hy - 0.19), hz];
+    const hip = [hx, Math.max(0.35, hy - 0.72), hz];
+    const lShoulder = vecAdd(neck, vecScale(horizRight, -0.24));
+    const rShoulder = vecAdd(neck, vecScale(horizRight, 0.24));
+    const lHip = vecAdd(hip, vecScale(horizRight, -0.14));
+    const rHip = vecAdd(hip, vecScale(horizRight, 0.14));
+    const lFoot = [hx - horizRight[0] * 0.17, 0.02, hz - horizRight[2] * 0.17];
+    const rFoot = [hx + horizRight[0] * 0.17, 0.02, hz + horizRight[2] * 0.17];
+
+    // Stylized humanoid torso armor plate
+    drawPoly3D(c, cam, [lShoulder, rShoulder, rHip, lHip], fillCol, mainCol, 1.8);
+
+    // Legs & arms (right arm extended forward in HADO firing stance)
+    drawLine3D(c, cam, lHip, lFoot, mainCol, 2.2);
+    drawLine3D(c, cam, rHip, rFoot, mainCol, 2.2);
+    const rHand = vecAdd(rShoulder, vecAdd(vecScale(rawFwd, 0.44), [0, -0.08, 0]));
+    const lHand = vecAdd(lShoulder, vecAdd(vecScale(horizRight, -0.14), [0, -0.28, 0]));
+    drawLine3D(c, cam, rShoulder, rHand, mainCol, 2.4);
+    drawLine3D(c, cam, lShoulder, lHand, mainCol, 1.8);
+
+    // Right HADO gauntlet glow core
+    const rHandProj = projectWorld(cam, rHand);
+    if (rHandProj) {
+      const r = clamp(0.065 * rHandProj[3], 2.5, 11);
+      c.fillStyle = isBlue ? "#80f8ff" : "#ff96b0";
+      c.beginPath();
+      c.arc(rHandProj[0], rHandProj[1], r, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // Head + VR Headset Visor
+    const headProj = projectWorld(cam, [hx, hy, hz]);
+    if (headProj) {
+      const hr = clamp(0.145 * headProj[3], 4, 34);
+      c.fillStyle = fillCol;
+      c.strokeStyle = mainCol;
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(headProj[0], headProj[1], hr, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+
+      // Gaze laser indicator in tactical view
+      if (!cam.isFirstPerson) {
+        const gazeEnd = vecAdd([hx, hy, hz], vecScale(rawFwd, 1.35));
+        drawLine3D(c, cam, [hx, hy, hz], gazeEnd, isBlue ? "rgba(0,229,255,0.45)" : "rgba(255,59,107,0.45)", 1.3);
+      }
+
+      // Glowing VR visor strip on front of head
+      const visorL = vecAdd([hx, hy, hz], quatRotate(hrot, [-0.11, 0.01, 0.13]));
+      const visorR = vecAdd([hx, hy, hz], quatRotate(hrot, [0.11, 0.01, 0.13]));
+      drawLine3D(c, cam, visorL, visorR, "#ffffff", clamp(hr * 0.28, 2, 6));
+    }
+
+    // Orbiting HADO Petals around torso
+    const maxP = p.maxPetals || 4;
+    const torsoCenter = [hx, Math.max(0.55, hy - 0.42), hz];
+    const orbitAngle = nowSec * 1.45 + p.slot * 0.9;
+    const orbitR = 0.56;
+    for (let i = 0; i < maxP; i++) {
+      const a = orbitAngle + (Math.PI * 2 * i) / maxP;
+      const px = torsoCenter[0] + (horizRight[0] * Math.cos(a) + horizFwd[0] * Math.sin(a)) * orbitR;
+      const py = torsoCenter[1] + Math.sin(a * 2 + nowSec * 2) * 0.08;
+      const pz = torsoCenter[2] + (horizRight[2] * Math.cos(a) + horizFwd[2] * Math.sin(a)) * orbitR;
+      const spPetal = projectWorld(cam, [px, py, pz]);
+      if (!spPetal) continue;
+      const pr = clamp(0.085 * spPetal[3], 2.5, 15);
+      const intact = alive && i < p.petals;
+      c.save();
+      c.translate(spPetal[0], spPetal[1]);
+      c.rotate(Math.PI / 4);
+      if (intact) {
+        c.fillStyle = isBlue ? "#38f8ff" : "#ff4b8b";
+        c.shadowColor = isBlue ? "#00e5ff" : "#ff3b6b";
+        c.shadowBlur = 10;
+        c.fillRect(-pr * 0.7, -pr * 0.7, pr * 1.4, pr * 1.4);
+      } else {
+        c.strokeStyle = "rgba(148, 163, 184, 0.35)";
+        c.lineWidth = 1;
+        c.strokeRect(-pr * 0.6, -pr * 0.6, pr * 1.2, pr * 1.2);
+      }
+      c.restore();
+    }
+
+    // Floating Nameplate & Petal Counter above head
+    const tagProj = projectWorld(cam, [hx, hy + 0.36, hz]);
+    if (tagProj && tagProj[2] < 22) {
+      const label = `${p.name} · ${p.petals}/${maxP}`;
+      c.font = "700 11px ui-monospace, monospace";
+      const tw = c.measureText(label).width;
+      const bx = tagProj[0] - tw * 0.5 - 7;
+      const by = tagProj[1] - 18;
+      c.fillStyle = "rgba(5, 11, 22, 0.76)";
+      c.strokeStyle = isBlue ? "rgba(0, 229, 255, 0.7)" : "rgba(255, 59, 107, 0.7)";
+      c.lineWidth = 1;
+      c.beginPath();
+      if (c.roundRect) c.roundRect(bx, by, tw + 14, 18, 5);
+      else c.rect(bx, by, tw + 14, 18);
+      c.fill();
+      c.stroke();
+      c.fillStyle = alive ? "#f0f9ff" : "#ffd84d";
+      c.textAlign = "center";
+      c.textBaseline = "middle";
+      c.fillText(alive ? label : `${p.name} [K.O.]`, tagProj[0], by + 9.5);
+    }
+  }
+
+  function drawOrb3D(c, cam, orb) {
+    const isBlue = orb.team === 0;
+    const coreColor = orb.charged ? "#fff7c2" : (isBlue ? "#d6feff" : "#ffd2df");
+    const glowColor = orb.charged ? "rgba(255, 200, 48, 0.85)" : (isBlue ? "rgba(0, 229, 255, 0.82)" : "rgba(255, 59, 107, 0.82)");
+
+    // Ribbon trail
+    const trail = orb.trail || [];
+    for (let i = 1; i < trail.length; i++) {
+      const frac = i / trail.length;
+      const col = orb.charged
+        ? `rgba(255, 208, 64, ${(frac * 0.7).toFixed(2)})`
+        : (isBlue ? `rgba(0, 229, 255, ${(frac * 0.65).toFixed(2)})` : `rgba(255, 59, 107, ${(frac * 0.65).toFixed(2)})`);
+      drawLine3D(c, cam, trail[i - 1], trail[i], col, (orb.charged ? 4.5 : 3.0) * frac);
+    }
+
+    const sp = projectWorld(cam, orb.pos);
+    if (!sp) return;
+    const radius = clamp((orb.charged ? 0.24 : 0.16) * sp[3], 3.5, 42);
+    const grad = c.createRadialGradient(sp[0], sp[1], radius * 0.12, sp[0], sp[1], radius * 1.9);
+    grad.addColorStop(0, coreColor);
+    grad.addColorStop(0.4, glowColor);
+    grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+    c.fillStyle = grad;
+    c.beginPath();
+    c.arc(sp[0], sp[1], radius * 1.9, 0, Math.PI * 2);
+    c.fill();
+
+    if (orb.charged) {
+      c.strokeStyle = "rgba(255, 232, 128, 0.9)";
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.arc(sp[0], sp[1], radius * 1.15, 0, Math.PI * 2);
+      c.stroke();
+    }
+  }
+
+  function drawImpact3D(c, cam, eff) {
+    const sp = projectWorld(cam, eff.pos);
+    if (!sp) return;
+    const progress = clamp(eff.age / Math.max(0.01, eff.ttl), 0, 1);
+    const fade = 1 - progress;
+    const maxR = eff.kind === "ko" ? 1.25 : (eff.kind === "shield" ? 0.72 : 0.65);
+    const r = clamp((0.15 + progress * maxR) * sp[3], 4, 140);
+    let stroke = `rgba(255, 216, 77, ${fade.toFixed(2)})`;
+    if (eff.kind === "shield") stroke = `rgba(80, 240, 255, ${fade.toFixed(2)})`;
+    else if (eff.kind === "hit") stroke = eff.team === 0 ? `rgba(0, 229, 255, ${fade.toFixed(2)})` : `rgba(255, 59, 107, ${fade.toFixed(2)})`;
+
+    c.strokeStyle = stroke;
+    c.lineWidth = eff.kind === "ko" ? 3.5 * fade + 1 : 2.2 * fade + 0.8;
+    c.beginPath();
+    c.arc(sp[0], sp[1], r, 0, Math.PI * 2);
+    c.stroke();
+
+    if (eff.kind === "ko") {
+      c.strokeStyle = `rgba(255, 255, 255, ${(fade * 0.8).toFixed(2)})`;
+      c.lineWidth = 1.5;
+      c.beginPath();
+      c.arc(sp[0], sp[1], r * 0.62, 0, Math.PI * 2);
+      c.stroke();
+    }
+  }
+
+  function drawFirstPersonOverlay(c, W, H, watched) {
+    const isBlue = watched.team === 0;
+    const accent = isBlue ? "rgba(0, 229, 255, 0.78)" : "rgba(255, 59, 107, 0.78)";
+
+    // Subtle VR visor vignette + corner brackets
+    const vig = c.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.32, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, watched.hitFlash > 0.1 ? "rgba(255, 50, 80, 0.34)" : "rgba(2, 6, 16, 0.42)");
+    c.fillStyle = vig;
+    c.fillRect(0, 0, W, H);
+
+    // Center Tactical Crosshair
+    const cx = W * 0.5;
+    const cy = H * 0.5;
+    c.strokeStyle = accent;
+    c.lineWidth = 1.6;
+    c.beginPath();
+    c.arc(cx, cy, 13, 0, Math.PI * 2);
+    c.stroke();
+
+    const gap = 6, len = 14;
+    c.beginPath();
+    c.moveTo(cx - gap - len, cy); c.lineTo(cx - gap, cy);
+    c.moveTo(cx + gap, cy); c.lineTo(cx + gap + len, cy);
+    c.moveTo(cx, cy - gap - len); c.lineTo(cx, cy - gap);
+    c.moveTo(cx, cy + gap); c.lineTo(cx, cy + gap + len);
+    c.stroke();
+
+    c.fillStyle = "#ffffff";
+    c.beginPath();
+    c.arc(cx, cy, 2.2, 0, Math.PI * 2);
+    c.fill();
+
+    // Monitored player K.O. tint if respawning
+    if (!watched.alive) {
+      c.fillStyle = "rgba(180, 20, 45, 0.22)";
+      c.fillRect(0, 0, W, H);
+      c.font = "900 18px ui-monospace, monospace";
+      c.fillStyle = "#ffd84d";
+      c.textAlign = "center";
+      c.fillText(`RESPAWNING IN ${(watched.respawnIn || 0).toFixed(1)}s`, cx, cy + 48);
+    }
+  }
+
+  function renderCameraView(targetCtx, W, H, cam, players, orbs, impacts, nowSec) {
+    drawBackdrop(targetCtx, W, H, cam);
+    drawArenaCourt(targetCtx, cam, nowSec);
+
+    // Depth-sorted render queue (Painter's Algorithm: farthest -> nearest)
+    const drawQueue = [];
+    for (const p of players) {
+      const sp = smoothPoses.get(p.id) || p;
+      const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
+      if (!isSelf) {
+        const depth = toCamSpace(cam, sp.headPos)[2];
+        drawQueue.push({ depth, fn: () => drawPlayer3D(targetCtx, cam, p, sp, nowSec) });
+      }
+      if (p.shieldActive && p.alive) {
+        const sDepth = toCamSpace(cam, sp.shieldPos)[2];
+        drawQueue.push({
+          depth: sDepth,
+          fn: () => drawHexShield3D(targetCtx, cam, sp.shieldPos, sp.shieldRot, p.team, isSelf),
+        });
+      }
+    }
+
+    for (const orb of orbs) {
+      const depth = toCamSpace(cam, orb.pos)[2];
+      drawQueue.push({ depth, fn: () => drawOrb3D(targetCtx, cam, orb) });
+    }
+
+    for (const eff of impacts) {
+      const depth = toCamSpace(cam, eff.pos)[2];
+      drawQueue.push({ depth, fn: () => drawImpact3D(targetCtx, cam, eff) });
+    }
+
+    drawQueue.sort((a, b) => b.depth - a.depth);
+    for (const item of drawQueue) item.fn();
+
+    if (cam.isFirstPerson && cam.watchedPlayer) {
+      drawFirstPersonOverlay(targetCtx, W, H, cam.watchedPlayer);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Main 60FPS Render Loop
+  // -------------------------------------------------------------------------
+  let lastFrameTs = performance.now();
+
+  function renderFrame(ts) {
+    const dt = clamp((ts - lastFrameTs) / 1000, 0.001, 0.05);
+    lastFrameTs = ts;
+    const nowSec = ts / 1000;
+
+    // Smoothly interpolate all player poses toward latest server snapshot
+    const players = (roomState && roomState.players) ? roomState.players : [];
+    const orbs = (roomState && roomState.orbs) ? roomState.orbs : [];
+    const impacts = (roomState && roomState.impacts) ? roomState.impacts : [];
+    const blend = 1 - Math.exp(-18 * dt);
+    const activeIds = new Set();
+    for (const p of players) {
+      activeIds.add(p.id);
+      const cur = smoothPoses.get(p.id);
+      if (!cur) {
+        smoothPoses.set(p.id, {
+          headPos: [...p.headPos],
+          headRot: [...p.headRot],
+          shieldPos: [...p.shieldPos],
+          shieldRot: [...p.shieldRot],
+        });
+      } else {
+        cur.headPos = vecLerp(cur.headPos, p.headPos, blend);
+        cur.headRot = quatSlerp(cur.headRot, p.headRot, blend);
+        cur.shieldPos = vecLerp(cur.shieldPos, p.shieldPos, blend);
+        cur.shieldRot = quatSlerp(cur.shieldRot, p.shieldRot, blend);
+      }
+    }
+    for (const id of smoothPoses.keys()) {
+      if (!activeIds.has(id)) smoothPoses.delete(id);
+    }
+
+    if (camMode === "wall") {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      for (const tile of wallTiles.values()) {
+        if (tile.img.classList.contains("live")) continue;
+        const rect = tile.canvas.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) continue;
+        const tw = Math.max(1, Math.floor(rect.width * dpr));
+        const th = Math.max(1, Math.floor(rect.height * dpr));
+        if (tile.canvas.width !== tw || tile.canvas.height !== th) {
+          tile.canvas.width = tw;
+          tile.canvas.height = th;
+        }
+        tile.ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const cam = tile.item.player
+          ? buildFirstPersonCamForPlayer(rect.width, rect.height, tile.item.player)
+          : buildCamera(rect.width, rect.height, nowSec);
+        renderCameraView(tile.ctx2d, rect.width, rect.height, cam, players, orbs, impacts, nowSec);
+      }
+    } else if (!mainFpvState.live) {
+      // Resize main canvas cleanly to HiDPI container
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.floor(rect.width * dpr));
+      const targetH = Math.max(1, Math.floor(rect.height * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const W = rect.width;
+      const H = rect.height;
+      const cam = buildCamera(W, H, nowSec);
+      renderCameraView(ctx, W, H, cam, players, orbs, impacts, nowSec);
+    }
+
+    requestAnimationFrame(renderFrame);
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+  refreshInfo();
+  refreshDevices();
+  refreshRooms();
+  setInterval(() => refreshRooms(), 4000);
+  setInterval(() => {
+    if (!eventSource || !activeCode || (performance.now() - lastDevicesPushMs > 1200)) {
+      refreshDevices();
+    }
+  }, 1500);
+  requestAnimationFrame(renderFrame);
+})();
+</script>
+</body>
+</html>

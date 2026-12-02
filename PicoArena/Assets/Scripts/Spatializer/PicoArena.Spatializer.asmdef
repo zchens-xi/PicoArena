@@ -1,0 +1,19 @@
+{
+  "name": "PicoArena.Spatializer",
+  "rootNamespace": "PicoArena.Spatializer",
+  "references": [
+    "PicoArena",
+    "Pico.Spatializer"
+  ],
+  "includePlatforms": [
+    "Android"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
