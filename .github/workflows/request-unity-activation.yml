@@ -8,17 +8,32 @@ jobs:
     name: Request Unity Manual Activation File (.alf)
     runs-on: ubuntu-latest
     steps:
-      - name: Request Unity activation file
+      - name: Generate Unity activation file (.alf) inside unityci/editor
         id: get-activation-file
-        uses: game-ci/unity-request-activation-file@v2
-        with:
-          unityVersion: 2022.3.62f1
+        run: |
+          set -euo pipefail
+          mkdir -p activation-out
+          docker run --rm \
+            -v "$PWD/activation-out:/work" \
+            -w /work \
+            unityci/editor:ubuntu-2022.3.62f1-linux-il2cpp-3 \
+            bash -lc '
+              UNITY_BIN=$(command -v unity-editor || echo /opt/unity/Editor/Unity)
+              "$UNITY_BIN" -batchmode -nographics -quit -createManualActivationFile -logFile /work/unity-activation.log || true
+            '
+          sudo chown -R "$(id -u):$(id -g)" activation-out
+          ALF_FILE=$(find activation-out -maxdepth 1 -name '*.alf' | head -n 1)
+          if [ -z "$ALF_FILE" ] || [ ! -s "$ALF_FILE" ]; then
+            echo "::error::Failed to generate .alf activation file"
+            tail -n 80 activation-out/unity-activation.log || true
+            exit 1
+          fi
+          echo "Generated activation file: $ALF_FILE ($(wc -c < "$ALF_FILE") bytes)"
+          echo "filePath=$ALF_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Upload Unity activation file artifact
         uses: actions/upload-artifact@v4
         with:
           name: unity-activation-file
-          path: |
-            ${{ steps.get-activation-file.outputs.filePath }}
-            *.alf
+          path: ${{ steps.get-activation-file.outputs.filePath }}
           if-no-files-found: error
