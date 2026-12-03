@@ -283,6 +283,7 @@ namespace PicoArena.Editor
             if (report.summary.result != BuildResult.Succeeded)
                 throw new InvalidOperationException($"Windows build ended with {report.summary.result}.");
             Debug.Log($"[PicoArena] Windows preview built: {executable}");
+            Debug.Log("Build succeeded!");
         }
 
         [MenuItem("PICO Arena/Build Linux Preview")]

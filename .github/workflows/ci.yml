@@ -12,10 +12,11 @@
 #       * UNITY_LICENSE  : Enterprise/Industry license file (used only when
 #                          UNITY_PASSWORD is empty so it never overrides `personal`)
 #   - Seat protection: `concurrency` uses `cancel-in-progress: false` so an
-#     in-flight run finishes returning its Personal seat cleanly, and the 3 Unity
+#     in-flight run finishes returning its Personal seat cleanly, and the 4 Unity
 #     jobs run strictly sequentially (`python-tests` -> `unity-editmode-tests`
-#     -> `linux-build-and-e2e` -> `android-pico-build`) so only 1 Unity container
-#     holds the Personal seat at a time.
+#     -> `linux-build-and-e2e` -> `windows-build` -> `android-pico-build`
+#     -> `auto-prerelease`) so only 1 Unity container holds the Personal seat at
+#     a time.
 
 name: PicoArena CI
 
@@ -340,10 +341,75 @@ jobs:
             ci-artifacts/
             PicoArena/Builds/Linux/
 
+  windows-build:
+    name: Windows x64 Standalone Build
+    runs-on: ubuntu-latest
+    needs: [python-tests, linux-build-and-e2e]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PICO Unity Integration SDK 3.4.0
+        id: cache-pico-sdk
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Packages/com.unity.xr.picoxr
+          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+
+      - name: Download & verify PICO SDK 3.4.0
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
+          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
+          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
+          rm -f "$RUNNER_TEMP/pico-sdk.zip"
+          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
+          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+
+      - name: Cache Unity Library (StandaloneWindows64)
+        uses: actions/cache@v4
+        with:
+          path: PicoArena/Library
+          key: Library-StandaloneWindows64-${{ hashFiles('PicoArena/Assets/**', 'PicoArena/Packages/manifest.json', 'PicoArena/ProjectSettings/**') }}
+          restore-keys: |
+            Library-StandaloneWindows64-
+
+      - name: Build Windows x64 Standalone (.exe)
+        uses: game-ci/unity-builder@v6
+        env:
+          UNITY_LICENSING_METHOD: ${{ secrets.UNITY_PASSWORD != '' && secrets.UNITY_SERIAL == '' && 'personal' || '' }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+          UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
+        with:
+          unityVersion: 2022.3.62f1
+          projectPath: PicoArena
+          targetPlatform: StandaloneWindows64
+          buildMethod: PicoArena.Editor.PicoArenaSetup.BuildDesktop
+          buildsPath: PicoArena/Builds
+
+      - name: Verify Windows x64 build
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" PicoArena/Builds PicoArena/Library || true
+          test -f PicoArena/Builds/Windows/PicoArena.exe
+          test -f PicoArena/Builds/Windows/UnityPlayer.dll
+          test -d PicoArena/Builds/Windows/PicoArena_Data
+          ls -lh PicoArena/Builds/Windows/
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: picoarena-windows-x64
+          path: PicoArena/Builds/Windows/
+
   android-pico-build:
     name: Android ARM64 PICO SDK 3.4.0 Build
     runs-on: ubuntu-latest
-    needs: [python-tests, linux-build-and-e2e]
+    needs: [python-tests, windows-build]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -423,3 +489,336 @@ jobs:
         with:
           name: picoarena-android-apk
           path: PicoArena/Builds/PicoArena-MR.apk
+
+  auto-prerelease:
+    name: Auto Publish Test Pre-release (0.0.x)
+    runs-on: ubuntu-latest
+    needs: [python-tests, unity-editmode-tests, linux-build-and-e2e, windows-build, android-pico-build]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install cross-platform packaging tools (rpm, nsis)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y rpm nsis
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: picoarena-android-apk
+          path: release-stage/android
+
+      - name: Download Windows x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: picoarena-windows-x64
+          path: release-stage/windows
+
+      - name: Download Linux build & E2E artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-e2e-artifacts
+          path: release-stage/linux-all
+
+      - name: Compute next 0.0.N version
+        id: ver
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          max_patch=0
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^v?0\.0\.([0-9]+)$ ]]; then
+              n=$((10#${BASH_REMATCH[1]}))
+              if (( n > max_patch )); then
+                max_patch=$n
+              fi
+            fi
+          done < <(git tag -l)
+          next_patch=$((max_patch + 1))
+          version="0.0.${next_patch}"
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Computed next prerelease version: ${version} (tag: ${tag}, prev max: ${max_patch})"
+
+      - name: Package APK, Windows (.exe/.zip), Fedora/RHEL (.rpm), Ubuntu/Debian (.deb), Linux/Server (.zip)
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+
+          # Resolve staged build directories (absolute paths)
+          APK_SRC="$(find release-stage/android -type f -name 'PicoArena-MR.apk' | head -n 1)"
+          test -f "$APK_SRC"
+
+          WIN_DIR="$(find release-stage/windows -type f -name 'PicoArena.exe' -printf '%h\n' | head -n 1)"
+          test -n "$WIN_DIR"
+          WIN_DIR="$(cd "$WIN_DIR" && pwd)"
+
+          LINUX_DIR="$(find release-stage/linux-all -type f -name 'PicoArena.x86_64' -printf '%h\n' | head -n 1)"
+          test -n "$LINUX_DIR"
+          LINUX_DIR="$(cd "$LINUX_DIR" && pwd)"
+          chmod +x "${LINUX_DIR}/PicoArena.x86_64"
+
+          # 1. Android PICO 4 Ultra MR APK
+          cp -f "$APK_SRC" "release-dist/PicoArena-MR-${RELEASE_TAG}.apk"
+
+          # 2. Windows x64 Installer (.exe via NSIS)
+          cat > release-stage/picoarena.nsi <<'NSIEOF'
+          Unicode True
+          !include "MUI2.nsh"
+
+          Name "PicoArena ${VERSION}"
+          OutFile "${OUT_FILE}"
+          InstallDir "$LOCALAPPDATA\Programs\PicoArena"
+          InstallDirRegKey HKCU "Software\PicoArena" "InstallDir"
+          RequestExecutionLevel user
+          SetCompressor /SOLID lzma
+
+          !define MUI_ABORTWARNING
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !define MUI_FINISHPAGE_RUN "$INSTDIR\PicoArena.exe"
+          !insertmacro MUI_PAGE_FINISH
+
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+
+          !insertmacro MUI_LANGUAGE "SimpChinese"
+          !insertmacro MUI_LANGUAGE "English"
+
+          Section "PicoArena" SecMain
+            SetOutPath "$INSTDIR"
+            File /r "${WIN_SRC}/*"
+            WriteRegStr HKCU "Software\PicoArena" "InstallDir" "$INSTDIR"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoArena" "DisplayName" "PicoArena ${VERSION}"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoArena" "DisplayVersion" "${VERSION}"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoArena" "Publisher" "PicoArena"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoArena" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+            CreateDirectory "$SMPROGRAMS\PicoArena"
+            CreateShortcut "$SMPROGRAMS\PicoArena\PicoArena.lnk" "$INSTDIR\PicoArena.exe"
+            CreateShortcut "$SMPROGRAMS\PicoArena\Uninstall PicoArena.lnk" "$INSTDIR\Uninstall.exe"
+            CreateShortcut "$DESKTOP\PicoArena.lnk" "$INSTDIR\PicoArena.exe"
+          SectionEnd
+
+          Section "Uninstall"
+            Delete "$DESKTOP\PicoArena.lnk"
+            Delete "$SMPROGRAMS\PicoArena\PicoArena.lnk"
+            Delete "$SMPROGRAMS\PicoArena\Uninstall PicoArena.lnk"
+            RMDir "$SMPROGRAMS\PicoArena"
+            RMDir /r "$INSTDIR"
+            DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PicoArena"
+            DeleteRegKey HKCU "Software\PicoArena"
+          SectionEnd
+          NSIEOF
+          WIN_SETUP_OUT="$PWD/release-dist/PicoArena-Windows-x64-Setup-${RELEASE_TAG}.exe"
+          makensis -V2 \
+            -DVERSION="${RELEASE_VERSION}" \
+            -DWIN_SRC="${WIN_DIR}" \
+            -DOUT_FILE="${WIN_SETUP_OUT}" \
+            release-stage/picoarena.nsi
+          test -s "$WIN_SETUP_OUT"
+          python3 -c 'import sys; d=open(sys.argv[1],"rb").read(2); assert d==b"MZ", f"Invalid PE header: {d!r}"' "$WIN_SETUP_OUT"
+
+          # 3. Linux Fedora / RHEL / Rocky / Alma x86_64 (.rpm)
+          RPM_TOP="$PWD/release-stage/rpmbuild"
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "${RPM_TOP}/SPECS/picoarena.spec" <<'RPMEOF'
+          %define debug_package %{nil}
+          %define _build_id_links none
+          %define __strip /bin/true
+          %define __os_install_post %{nil}
+          %define _binary_payload w6.gzdio
+
+          Name:           picoarena
+          Version:        %{pkg_version}
+          Release:        1
+          Summary:        PicoArena Mixed Reality Arena Desktop Preview and Director Monitor
+          License:        Proprietary
+          URL:            https://github.com/zchens-xi/PicoArena
+          BuildArch:      x86_64
+          AutoReqProv:    no
+          Requires:       mesa-libGL, libXcursor, libXrandr, libXi, libXinerama, vulkan-loader, alsa-lib
+
+          %description
+          PicoArena desktop preview and 3D director monitor client for Fedora, RHEL, Rocky, and AlmaLinux (x86_64).
+
+          %install
+          mkdir -p %{buildroot}/opt/picoarena
+          mkdir -p %{buildroot}/usr/bin
+          mkdir -p %{buildroot}/usr/share/applications
+          cp -a %{linux_src}/. %{buildroot}/opt/picoarena/
+          chmod 0755 %{buildroot}/opt/picoarena/PicoArena.x86_64
+          cat > %{buildroot}/usr/bin/picoarena <<'LAUNCHEOF'
+          #!/bin/sh
+          exec /opt/picoarena/PicoArena.x86_64 "$@"
+          LAUNCHEOF
+          chmod 0755 %{buildroot}/usr/bin/picoarena
+          cat > %{buildroot}/usr/share/applications/picoarena.desktop <<'DESKEOF'
+          [Desktop Entry]
+          Type=Application
+          Name=PicoArena
+          Comment=PicoArena Mixed Reality Arena Desktop Preview & Director Monitor
+          Exec=/usr/bin/picoarena
+          Terminal=false
+          Categories=Game;
+          DESKEOF
+          chmod 0644 %{buildroot}/usr/share/applications/picoarena.desktop
+
+          %files
+          /opt/picoarena
+          /usr/bin/picoarena
+          /usr/share/applications/picoarena.desktop
+          RPMEOF
+          rpmbuild -bb \
+            --define "_topdir ${RPM_TOP}" \
+            --define "pkg_version ${RELEASE_VERSION}" \
+            --define "linux_src ${LINUX_DIR}" \
+            "${RPM_TOP}/SPECS/picoarena.spec"
+          RPM_BUILT="$(find "${RPM_TOP}/RPMS" -type f -name '*.rpm' | head -n 1)"
+          test -f "$RPM_BUILT"
+          RPM_OUT="release-dist/PicoArena-Fedora-RHEL-x86_64-${RELEASE_TAG}.rpm"
+          cp -f "$RPM_BUILT" "$RPM_OUT"
+          rpm -qip "$RPM_OUT"
+          rpm -qlp "$RPM_OUT" | grep -q "/opt/picoarena/PicoArena.x86_64"
+          rpm -qlp "$RPM_OUT" | grep -q "/usr/bin/picoarena"
+
+          # 4. Linux Ubuntu / Debian amd64 (.deb)
+          DEB_ROOT="release-stage/debbuild/picoarena_${RELEASE_VERSION}_amd64"
+          mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/opt/picoarena" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
+          cp -a "${LINUX_DIR}/." "${DEB_ROOT}/opt/picoarena/"
+          chmod 0755 "${DEB_ROOT}/opt/picoarena/PicoArena.x86_64"
+          cat > "${DEB_ROOT}/usr/bin/picoarena" <<'LAUNCHEOF'
+          #!/bin/sh
+          exec /opt/picoarena/PicoArena.x86_64 "$@"
+          LAUNCHEOF
+          chmod 0755 "${DEB_ROOT}/usr/bin/picoarena"
+          cat > "${DEB_ROOT}/usr/share/applications/picoarena.desktop" <<'DESKEOF'
+          [Desktop Entry]
+          Type=Application
+          Name=PicoArena
+          Comment=PicoArena Mixed Reality Arena Desktop Preview & Director Monitor
+          Exec=/usr/bin/picoarena
+          Terminal=false
+          Categories=Game;
+          DESKEOF
+          chmod 0644 "${DEB_ROOT}/usr/share/applications/picoarena.desktop"
+          INSTALLED_KB="$(du -sk "${DEB_ROOT}/opt" "${DEB_ROOT}/usr" | awk '{s+=$1} END{print s}')"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<DEBEOF
+          Package: picoarena
+          Version: ${RELEASE_VERSION}
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Installed-Size: ${INSTALLED_KB}
+          Maintainer: PicoArena <noreply@github.com>
+          Depends: libc6, libgl1, libglu1-mesa, libxcursor1, libxrandr2, libxi6, libxinerama1, libvulkan1, libasound2 | libasound2t64
+          Description: PicoArena Mixed Reality Arena Desktop Preview and Director Monitor
+           PicoArena desktop preview and 3D director monitor client for Ubuntu and Debian (amd64).
+          DEBEOF
+          chmod 0755 "${DEB_ROOT}/DEBIAN"
+          chmod 0644 "${DEB_ROOT}/DEBIAN/control"
+          DEB_OUT="release-dist/PicoArena-Ubuntu-Debian-amd64-${RELEASE_TAG}.deb"
+          dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT"
+          dpkg-deb -I "$DEB_OUT"
+          dpkg-deb -c "$DEB_OUT" | grep -q "./opt/picoarena/PicoArena.x86_64"
+          dpkg-deb -c "$DEB_OUT" | grep -q "./usr/bin/picoarena"
+
+          # 5. Portable clean ZIP packages: Windows x64, Linux x86_64 (+x preserved), and Cross-Platform Server
+          WIN_DIR="$WIN_DIR" LINUX_DIR="$LINUX_DIR" python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+
+          def zip_dir(src_dir: Path, out_zip: Path, root_name: str, skip_pycache: bool = False) -> None:
+              with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for path in sorted(src_dir.rglob("*")):
+                      if path.is_dir():
+                          continue
+                      if skip_pycache and ("__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}):
+                          continue
+                      arcname = Path(root_name) / path.relative_to(src_dir)
+                      zf.write(path, arcname)
+
+          zip_dir(Path(os.environ["WIN_DIR"]), Path(f"release-dist/PicoArena-Windows-x64-{tag}.zip"), "PicoArena-Windows")
+          zip_dir(Path(os.environ["LINUX_DIR"]), Path(f"release-dist/PicoArena-Linux-x86_64-{tag}.zip"), "PicoArena-Linux")
+          zip_dir(Path("PicoArena/Server"), Path(f"release-dist/PicoArena-Server-{tag}.zip"), "PicoArena-Server", skip_pycache=True)
+
+          # Verify +x bit preserved for PicoArena.x86_64 inside Linux clean zip
+          with zipfile.ZipFile(f"release-dist/PicoArena-Linux-x86_64-{tag}.zip") as zf:
+              info = zf.getinfo("PicoArena-Linux/PicoArena.x86_64")
+              mode = (info.external_attr >> 16) & 0o777
+              assert (mode & 0o111) != 0, f"Linux binary missing +x in zip: {oct(mode)}"
+          PY
+
+          # 6. SHA256 checksums for all release assets
+          (cd release-dist && sha256sum \
+            "PicoArena-MR-${RELEASE_TAG}.apk" \
+            "PicoArena-Windows-x64-Setup-${RELEASE_TAG}.exe" \
+            "PicoArena-Windows-x64-${RELEASE_TAG}.zip" \
+            "PicoArena-Fedora-RHEL-x86_64-${RELEASE_TAG}.rpm" \
+            "PicoArena-Ubuntu-Debian-amd64-${RELEASE_TAG}.deb" \
+            "PicoArena-Linux-x86_64-${RELEASE_TAG}.zip" \
+            "PicoArena-Server-${RELEASE_TAG}.zip" > SHA256SUMS.txt)
+          ls -lh release-dist/
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["RELEASE_VERSION"]
+          sha = os.environ["GITHUB_SHA"][:7]
+          branch = os.environ.get("GITHUB_REF_NAME", "main")
+          notes = (
+              f"## PicoArena 测试版 `{ver}` (`{tag}`)\n\n"
+              f"- **提交**：`{sha}`（分支 `{branch}`）\n"
+              f"- **版本策略**：自动递增小版本号（`0.0.1` -> `0.0.2` -> `0.0.3` ...，不区分大版本）\n"
+              f"- **CI 验证**：Python 服务端测试、Unity EditMode 测试、Linux Xvfb 多端 E2E、Windows x64 构建、Android ARM64 PICO SDK 3.4.0 构建全部通过。\n\n"
+              f"### 发布产物\n"
+              f"- **PICO 4 Ultra (Android ARM64)**：`PicoArena-MR-{tag}.apk`\n"
+              f"- **Windows x64 安装包 (.exe)**：`PicoArena-Windows-x64-Setup-{tag}.exe`\n"
+              f"- **Windows x64 纯净免安装版 (.zip)**：`PicoArena-Windows-x64-{tag}.zip`（内含 `PicoArena.exe`）\n"
+              f"- **Linux Fedora / 红帽系 (RHEL / Rocky / Alma) (.rpm)**：`PicoArena-Fedora-RHEL-x86_64-{tag}.rpm`\n"
+              f"- **Linux Ubuntu / Debian 系 (.deb)**：`PicoArena-Ubuntu-Debian-amd64-{tag}.deb`\n"
+              f"- **Linux x86_64 纯净免安装版 (.zip)**：`PicoArena-Linux-x86_64-{tag}.zip`（Ubuntu / Fedora 通用）\n"
+              f"- **裁判控制台与服务端纯净版 (.zip)**：`PicoArena-Server-{tag}.zip`（跨平台 Python）\n"
+              f"- **校验文件**：`SHA256SUMS.txt`\n"
+          )
+          Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+          gh release create "$RELEASE_TAG" \
+            "release-dist/PicoArena-MR-${RELEASE_TAG}.apk" \
+            "release-dist/PicoArena-Windows-x64-Setup-${RELEASE_TAG}.exe" \
+            "release-dist/PicoArena-Windows-x64-${RELEASE_TAG}.zip" \
+            "release-dist/PicoArena-Fedora-RHEL-x86_64-${RELEASE_TAG}.rpm" \
+            "release-dist/PicoArena-Ubuntu-Debian-amd64-${RELEASE_TAG}.deb" \
+            "release-dist/PicoArena-Linux-x86_64-${RELEASE_TAG}.zip" \
+            "release-dist/PicoArena-Server-${RELEASE_TAG}.zip" \
+            "release-dist/SHA256SUMS.txt" \
+            --target "$GITHUB_SHA" \
+            --title "PicoArena ${RELEASE_VERSION} (测试版)" \
+            --notes-file release-notes.md \
+            --prerelease
