@@ -184,6 +184,7 @@ jobs:
           UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
+          cliVersion: v0.1.77
           projectPath: PicoArena
           targetPlatform: StandaloneLinux64
           buildMethod: PicoArena.Editor.PicoArenaSetup.BuildLinux
@@ -386,6 +387,7 @@ jobs:
           UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
+          cliVersion: v0.1.77
           projectPath: PicoArena
           targetPlatform: StandaloneWindows64
           buildMethod: PicoArena.Editor.PicoArenaSetup.BuildDesktop
@@ -451,6 +453,7 @@ jobs:
           UNITY_LICENSE: ${{ secrets.UNITY_PASSWORD == '' && secrets.UNITY_LICENSE || '' }}
         with:
           unityVersion: 2022.3.62f1
+          cliVersion: v0.1.77
           projectPath: PicoArena
           targetPlatform: Android
           buildMethod: PicoArena.Editor.PicoArenaSetup.BuildAndroid
