@@ -695,8 +695,9 @@ jobs:
           RPM_OUT="release-dist/PicoArena-Fedora-RHEL-x86_64-${RELEASE_TAG}.rpm"
           cp -f "$RPM_BUILT" "$RPM_OUT"
           rpm -qip "$RPM_OUT"
-          rpm -qlp "$RPM_OUT" | grep -q "/opt/picoarena/PicoArena.x86_64"
-          rpm -qlp "$RPM_OUT" | grep -q "/usr/bin/picoarena"
+          rpm -qlp "$RPM_OUT" > release-stage/rpm-contents.txt
+          grep -Fxq "/opt/picoarena/PicoArena.x86_64" release-stage/rpm-contents.txt
+          grep -Fxq "/usr/bin/picoarena" release-stage/rpm-contents.txt
 
           # 4. Linux Ubuntu / Debian amd64 (.deb)
           DEB_ROOT="release-stage/debbuild/picoarena_${RELEASE_VERSION}_amd64"
@@ -736,8 +737,10 @@ jobs:
           DEB_OUT="release-dist/PicoArena-Ubuntu-Debian-amd64-${RELEASE_TAG}.deb"
           dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT"
           dpkg-deb -I "$DEB_OUT"
-          dpkg-deb -c "$DEB_OUT" | grep -q "./opt/picoarena/PicoArena.x86_64"
-          dpkg-deb -c "$DEB_OUT" | grep -q "./usr/bin/picoarena"
+          # Read the full listing before searching so tar can finish under pipefail.
+          dpkg-deb -c "$DEB_OUT" > release-stage/deb-contents.txt
+          grep -q " \./opt/picoarena/PicoArena\.x86_64$" release-stage/deb-contents.txt
+          grep -q " \./usr/bin/picoarena$" release-stage/deb-contents.txt
 
           # 5. Portable clean ZIP packages: Windows x64, Linux x86_64 (+x preserved), and Cross-Platform Server
           WIN_DIR="$WIN_DIR" LINUX_DIR="$LINUX_DIR" python3 - <<'PY'
