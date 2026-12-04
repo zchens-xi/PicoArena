@@ -168,7 +168,10 @@
   #sidelineDialog .sideline-controls { display: grid; gap: 8px; margin-top: 8px; }
   #sidelineDialog :is(#sidelineOverlayMode, #sidelineLive) { display: none; }
   #sidelineSetupCanvas { display: block; width: 100%; aspect-ratio: 16 / 9; margin-top: 8px; background: #10131A; }
+  #sidelineFloorActions[hidden] { display: none; }
   #sidelineSetupCanvas[data-marking] { cursor: crosshair; }
+  canvas[data-floor-calibration] { cursor: grab; touch-action: none; }
+  canvas[data-floor-calibration]:active { cursor: grabbing; }
   #captureControls .cam-btn { min-height: 27px; padding-block: 3px; }
   @media (prefers-reduced-motion: reduce) {
     .camera-bank .cam-btn { transition: none; }
@@ -682,6 +685,7 @@
           <div class="sideline-actions">
             <select id="sidelineDevice" aria-label="场边摄像头"><option value="">默认摄像头</option></select>
             <button class="btn btn-xs btn-primary" id="sidelineStart">开启摄像头</button>
+            <button class="btn btn-xs" id="sidelineFloorStart" disabled>拖框标定</button>
             <button class="btn btn-xs" id="sidelineCalibrate" disabled>标定八个点</button>
             <button class="btn btn-xs" id="sidelineUndo" hidden>撤回一点</button>
             <button class="btn btn-xs btn-gold" id="sidelineLive" disabled>进入转播</button>
@@ -706,7 +710,11 @@
             <input class="sideline-stream-url" id="sidelineStreamUrl" placeholder="外置摄像机 RTSP/RTMP/SRT 地址 (MediaMTX WebRTC 拉流)" aria-label="外置摄像机流地址">
             <button class="btn btn-xs" id="sidelineStreamOpen" type="button">接入网络摄像机</button>
           </div>
-          <small id="sidelineStatus" role="status">推荐：连接摄像头后点「YOLO 自动标定」，1 名戴已对齐头显的玩家走动 8 秒即可零贴码完成标定；也支持手动「标定八个点」。</small>
+          <div class="sideline-actions" id="sidelineFloorActions" hidden>
+            <button class="btn btn-xs btn-primary" id="sidelineFloorSave" type="button">保存地面框</button>
+            <button class="btn btn-xs" id="sidelineFloorCancel" type="button">取消拖框</button>
+          </div>
+          <small id="sidelineStatus" role="status">连接摄像头后，可用「拖框标定」快速对齐地面，或用「标定八个点」精确标定。</small>
         </section>
 
         <div class="fpv-layer" id="fpvLayer">
@@ -1175,8 +1183,8 @@
   let glArena = null;
 
   // Each floor mark has a second point directly above it, 1.50 m from the floor.
-  const sidelineMarks = [[-2, -1.5], [2, -1.5], [2, 4], [-2, 4]]
-    .flatMap(([x, z]) => [[x, 0, z], [x, 1.5, z]]);
+  const sidelineFloorCorners = [[-2, 0, -1.5], [2, 0, -1.5], [2, 0, 4], [-2, 0, 4]];
+  const sidelineMarks = sidelineFloorCorners.flatMap(([x, , z]) => [[x, 0, z], [x, 1.5, z]]);
   const sidelineVideo = $("sidelineVideo");
   const sidelineViewport = canvas.closest(".viewport-wrap");
   let sidelineStream = null;
@@ -1185,6 +1193,7 @@
   let sidelineKey = "";
   let sidelineCalibration = null;
   let sidelineClicks = null;
+  let sidelineFloorDraft = null;
   let sidelineOpening = false;
   let sidelineRequest = 0;
   const sidelineSnapshots = [];
@@ -1367,6 +1376,7 @@
     sidelineViewport.classList.remove("is-marking");
     $("sidelineSetupCanvas").removeAttribute("data-marking");
     $("sidelineUndo").hidden = true;
+    clearSidelineFloorDraft();
   }
 
   function stopSideline() {
@@ -1561,6 +1571,55 @@
     return { matrix, rms };
   }
 
+  function floorEdgeSide(a, b, p) {
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+  }
+
+  function fitSidelineFloor(corners, width, height) {
+    if (width <= 0 || height <= 0 || corners.length !== 4) return null;
+    // Keep corners ordered and reject folded or almost edge-on quadrilaterals.
+    if (corners.some((p, i) => p.some((n) => !Number.isFinite(n) || n < 0 || n > 1)
+      || floorEdgeSide(p, corners[(i + 1) % 4], corners[(i + 2) % 4]) > -.0005)) return null;
+
+    const rows = [], values = [];
+    sidelineFloorCorners.forEach((point, i) => {
+      const [x, , z] = calibrationPoint(point);
+      const [u, v] = corners[i].map((value) => value - .5);
+      rows.push([x, z, 1, 0, 0, 0, -u * x, -u * z]);
+      rows.push([0, 0, 0, x, z, 1, -v * x, -v * z]);
+      values.push(u, v);
+    });
+    const h = solveCalibration(rows, values);
+    if (!h?.every(Number.isFinite)) return null;
+
+    // Estimate a centered, square-pixel lens from the two perpendicular floor axes.
+    const aspect = width / height;
+    const horizontal = [h[0], h[3] / aspect, h[6]];
+    const longitudinal = [h[1], h[4] / aspect, h[7]];
+    const [ux, vx, wx] = horizontal, [uz, vz, wz] = longitudinal;
+    const tilt = [wx * wz, wx * wx - wz * wz];
+    const planar = [ux * uz + vx * vz, ux * ux + vx * vx - uz * uz - vz * vz];
+    const strength = tilt[0] ** 2 + tilt[1] ** 2;
+    const f2 = strength > 1e-7 ? -(tilt[0] * planar[0] + tilt[1] * planar[1]) / strength : 0;
+    const focal = f2 > .09 && f2 < 9 ? Math.sqrt(f2) : .85;
+    const axisX = [ux / focal, vx / focal, wx];
+    const axisZ = [uz / focal, vz / focal, wz];
+    const up = vecNorm(vecCross(axisX, axisZ));
+    const ground = [h[2] / focal, h[5] / (focal * aspect), 1];
+    if (vecDot(ground, up) >= -.02) return null;
+
+    // Keep the floor projection exact; the four points constrain height only indirectly.
+    const yScale = (Math.hypot(...axisX) + Math.hypot(...axisZ)) / 2;
+    const vertical = [up[0] * focal, up[1] * focal * aspect, up[2]].map((n) => n * yScale);
+    const matrix = [
+      [h[0], vertical[0], h[1], h[2] + vertical[0] / 4],
+      [h[3], vertical[1], h[4], h[5] + vertical[1] / 4],
+      [h[6], vertical[2], h[7], 1 + vertical[2] / 4],
+    ];
+    if (sidelineFloorCorners.some((point) => cameraCoordinates(matrix, point)[2] <= .08)) return null;
+    return matrix;
+  }
+
   function sidelineVideoRect(width, height) {
     const vw = sidelineVideo.videoWidth > 0 ? sidelineVideo.videoWidth : sidelineCalibDims[0];
     const vh = sidelineVideo.videoHeight > 0 ? sidelineVideo.videoHeight : sidelineCalibDims[1];
@@ -1719,6 +1778,7 @@
     if (manualBtn) manualBtn.disabled = running || !sidelineKey || !roomState;
     if (finBtn) finBtn.hidden = !running;
     if (cancelBtn) cancelBtn.hidden = !running;
+    updateSidelineFloorControls();
   }
 
   function cancelYoloAutoCalibration(silent = false) {
@@ -1966,12 +2026,18 @@
         if (Number.isFinite(cal.delayMs) && Number($("sidelineDelay").value || 0) === 0) {
           $("sidelineDelay").value = String(clamp(Math.round(cal.delayMs), 0, 500));
         }
-        $("sidelineLive").disabled = false;
+        $("sidelineLive").disabled = !!sidelineFloorDraft;
         applySidelineOverlayClass();
-        const errPx = Number.isFinite(cal.rmsPx) ? cal.rmsPx : (Number.isFinite(cal.rms) ? cal.rms : 0);
-        const tag = cal.method === "yolo-seg-markerless" ? "YOLO 自动标定" : "服务器标定";
-        const hint = sidelineKey ? "可直接进入转播。" : "点击「开启摄像头」即可叠加实景（OBS 透明/绿幕层可直接输出）。";
-        sidelineMessage(`已自动同步${tag}（误差 ${errPx.toFixed(1)} px · 延迟 ${cal.delayMs || 0} ms）。${hint}`);
+        if (!sidelineFloorDraft) {
+          const hint = sidelineKey ? "可直接进入转播。" : "开启摄像头后可叠加实景。";
+          if (cal.method === "4-point-floor") {
+            sidelineMessage(`已同步地面框快速标定。${hint}`);
+          } else {
+            const errPx = Number.isFinite(cal.rmsPx) ? cal.rmsPx : (Number.isFinite(cal.rms) ? cal.rms : 0);
+            const tag = cal.method === "yolo-seg-markerless" ? "YOLO 自动标定" : "服务器标定";
+            sidelineMessage(`已自动同步${tag}（误差 ${errPx.toFixed(1)} px · 延迟 ${cal.delayMs || 0} ms）。${hint}`);
+          }
+        }
         updateYoloMetaBadge();
       }
     } catch (_) {}
@@ -1984,6 +2050,7 @@
     sidelineSnapshots.length = 0;
     if (key) sidelineCalibration = null;
     let savedError = 0;
+    let savedMethod = "";
     resetSidelineMarks();
     $("sidelineControls").hidden = false;
     if (key && roomState) {
@@ -1992,6 +2059,7 @@
         if (saved?.matrix?.length === 3 && isSidelineCalibrationCompatible(saved)
             && saved.matrix.every((row) => row.length === 4 && row.every(Number.isFinite))) {
           sidelineCalibration = saved.matrix;
+          savedMethod = saved.method;
           savedError = Number.isFinite(saved.rms) ? saved.rms : (Number.isFinite(saved.rmsPx) ? saved.rmsPx : 0);
           if (Number.isFinite(saved.delayMs) && Number($("sidelineDelay").value || 0) === 0) {
             $("sidelineDelay").value = String(clamp(Math.round(saved.delayMs), 0, 500));
@@ -2005,9 +2073,10 @@
     if (yoloBtn) yoloBtn.disabled = !key || !roomState || yoloCalib.active;
     $("sidelineLive").disabled = !sidelineCalibration;
     if (sidelineCalibration && key) {
-      sidelineMessage(`已载入标定，重投影误差 ${savedError.toFixed(1)} px。相机或场地移动后请重新标定。`);
+      sidelineMessage(savedMethod === "4-point-floor" ? "已载入地面框快速标定。相机或场地移动后请重新标定。"
+        : `已载入标定，重投影误差 ${savedError.toFixed(1)} px。相机或场地移动后请重新标定。`);
     } else if (key) {
-      sidelineMessage(roomState ? "摄像头已连接。推荐点击「YOLO 自动标定 (8秒)」让 1 名已对齐玩家绕场走一圈，或点「标定八个点」。" : "摄像头已连接，等待比赛房间。");
+      sidelineMessage(roomState ? "摄像头已连接。无头显时点「拖框标定」，也可选八点或 YOLO 标定。" : "摄像头已连接，等待比赛房间。");
       if (roomState) pullServerSidelineCalibrationIfEmpty(key);
     }
     updateYoloMetaBadge();
@@ -2063,8 +2132,38 @@
 
   const arOffscreenCanvas = document.createElement("canvas");
   const arOffscreenCtx = arOffscreenCanvas.getContext("2d", { alpha: true });
+  const sidelineModelCanvas = document.createElement("canvas");
+  let sidelineModels;
+
+  function renderSidelineModels(c, width, height, cam, players, orbs, impacts, now) {
+    // The Canvas path also cuts effects around real players and YOLO silhouettes.
+    if (width < 450 || yoloOcclusionEnabled || players.some((p) => !p.isBot && p.online !== false)) return false;
+    if (sidelineModels === undefined) sidelineModels = createWebGLArenaEngine(sidelineModelCanvas, true);
+    if (!sidelineModels || !cam.pos) return false;
+
+    const { x, y, w, h } = cam.rect;
+    const renderWidth = Math.min(sidelineVideo.videoWidth || sidelineCalibDims?.[0] || 1280, 1280);
+    const renderHeight = Math.round(renderWidth * h / w);
+    const bots = players.filter((p) => p.isBot);
+    if (!sidelineModels.render(renderWidth, renderHeight, 1, cam, bots, orbs, impacts, now)) return false;
+    for (const bot of bots) {
+      if (!bot.alive) continue;
+      const [px, , pz] = (smoothPoses.get(bot.id) || bot).headPos;
+      for (const [radius, opacity] of [[.37, .09], [.25, .13], [.16, .16]]) {
+        const shadow = Array.from({ length: 12 }, (_, i) => {
+          const theta = 2 * Math.PI * i / 12;
+          return [px + radius * Math.cos(theta), .006, pz + radius * Math.sin(theta)];
+        });
+        drawPoly3D(c, cam, shadow, prismCss(PRISM.ink, opacity), null);
+      }
+    }
+    c.drawImage(sidelineModelCanvas, x, y, w, h);
+    renderWebGLOverlay2D(c, width, height, cam, bots, false);
+    return true;
+  }
 
   function renderSidelineAr(c, width, height, camera, players, orbs, impacts, now) {
+    if (renderSidelineModels(c, width, height, camera, players, orbs, impacts, now)) return;
     const transform = c.getTransform();
     const scale = clamp(Math.hypot(transform.a, transform.b), 1, 2);
     const w = Math.ceil(width * scale), h = Math.ceil(height * scale);
@@ -2085,7 +2184,9 @@
   }
 
   function renderSideline(c, width, height, players, orbs, impacts, nowSec) {
-    const pureOverlay = Boolean(cameraOutput && sidelineCalibration && !sidelineClicks && sidelineOverlayMode !== "composite");
+    const draft = c.canvas === sidelineEditorCanvas() ? sidelineFloorDraft : null;
+    const matrix = draft?.matrix || sidelineCalibration;
+    const pureOverlay = Boolean(cameraOutput && sidelineCalibration && !draft && !sidelineClicks && sidelineOverlayMode !== "composite");
     if (pureOverlay && sidelineOverlayMode === "transparent") {
       c.clearRect(0, 0, width, height);
     } else if (pureOverlay && sidelineOverlayMode === "chroma") {
@@ -2105,16 +2206,24 @@
     c.beginPath();
     c.rect(rect.x, rect.y, rect.w, rect.h);
     c.clip();
-    if (sidelineCalibration && !sidelineClicks && !yoloCalib.active) {
+    if (matrix && !sidelineClicks && !yoloCalib.active) {
       ensureYoloOcclusionPump();
-      const [u, , depth] = sidelineCalibration.map((row) => row.slice(0, 3));
+      const [u, v, depth] = matrix.map((row) => row.slice(0, 3));
+      const origin = cameraCoordinates(matrix, [0, 0, 0]);
+      const ux = vecCross(v, depth), vx = vecCross(depth, u), zx = vecCross(u, v);
+      const determinant = vecDot(u, ux);
+      const cameraPosition = Math.abs(determinant) > 1e-9
+        ? vecScale(vecAdd(vecAdd(vecScale(ux, origin[0]), vecScale(vx, origin[1])),
+            vecScale(zx, origin[2])), -3 / determinant)
+        : null;
       const direction = vecNorm(depth);
       const uPerp = vecSub(u, vecScale(direction, vecDot(u, direction)));
       const f = rect.w * Math.hypot(...uPerp) / 3;
       const camRight = vecNorm(uPerp);
       const camUp = vecNorm(vecCross(direction, camRight));
       const cam = {
-        matrix: sidelineCalibration,
+        matrix,
+        pos: cameraPosition,
         rect,
         f,
         right: camRight,
@@ -2152,6 +2261,7 @@
       c.fillText(`YOLO-Seg 自动标定 [${yoloCalib.playerName}] · ${warnText}`, rect.x + 12, rect.y + 17);
       c.restore();
     }
+    if (draft) drawSidelineFloor(c, rect, draft);
     (sidelineClicks || []).forEach(([u, v], index) => {
       const x = rect.x + u * rect.w, y = rect.y + v * rect.h;
       c.strokeStyle = "#10131A";
@@ -2169,9 +2279,166 @@
     c.restore();
   }
 
+  function sidelineEditorCanvas() {
+    return cameraOutput ? canvas : $("sidelineSetupCanvas");
+  }
+
+  function updateSidelineFloorControls() {
+    $("sidelineFloorStart").disabled = !sidelineKey || !roomState || yoloCalib.active || !!sidelineFloorDraft;
+    $("sidelineFloorActions").hidden = !sidelineFloorDraft;
+    $("sidelineFloorSave").disabled = !sidelineFloorDraft?.matrix || sidelineFloorDraft.saving;
+    $("sidelineFloorCancel").disabled = !!sidelineFloorDraft?.saving;
+  }
+
+  function clearSidelineFloorDraft() {
+    sidelineFloorDraft = null;
+    sidelineEditorCanvas().removeAttribute("data-floor-calibration");
+    updateSidelineFloorControls();
+  }
+
+  function refreshSidelineFloorDraft() {
+    const draft = sidelineFloorDraft;
+    draft.matrix = fitSidelineFloor(draft.corners, sidelineVideo.videoWidth, sidelineVideo.videoHeight);
+    sidelineMessage(draft.matrix
+      ? "拖动四角贴到地面，拖框内可整体移动。场地为 4 × 5.5 米，满意后保存。"
+      : "请保持 1–4 的顺序，并把四个角分开，贴在同一块地面上。");
+    updateSidelineFloorControls();
+  }
+
+  function beginSidelineFloor() {
+    if (!sidelineKey || !roomState || yoloCalib.active) return;
+    resetSidelineMarks();
+    const projected = sidelineCalibration && sidelineFloorCorners.map((point) => {
+      const [u, v, depth] = cameraCoordinates(sidelineCalibration, point);
+      return depth > .08 ? [u / depth + .5, v / depth + .5] : [NaN, NaN];
+    });
+    const corners = projected && fitSidelineFloor(projected, sidelineVideo.videoWidth, sidelineVideo.videoHeight)
+      ? projected : [[.83, .86], [.67, .52], [.33, .52], [.17, .86]];
+    sidelineFloorDraft = { corners, matrix: null, drag: null, saving: false };
+    sidelineEditorCanvas().setAttribute("data-floor-calibration", "");
+    $("sidelineLive").disabled = true;
+    refreshSidelineFloorDraft();
+  }
+
+  function cancelSidelineFloor() {
+    clearSidelineFloorDraft();
+    $("sidelineLive").disabled = !sidelineCalibration;
+    sidelineMessage(sidelineCalibration ? "已取消拖框，继续使用上次保存的标定。" : "已取消拖框，可重新开始标定。");
+  }
+
+  async function saveSidelineFloor() {
+    const draft = sidelineFloorDraft;
+    if (!draft?.matrix || draft.saving) return;
+    const key = sidelineKey;
+    draft.saving = true;
+    updateSidelineFloorControls();
+    const payload = {
+      method: "4-point-floor",
+      quality: "APPROXIMATE",
+      width: sidelineVideo.videoWidth,
+      height: sidelineVideo.videoHeight,
+      matrix: draft.matrix,
+      delayMs: clamp(Number($("sidelineDelay").value || 0), 0, 500),
+      cameraKey: key,
+      roomCode: roomState?.code || "",
+      anchorId: roomState?.anchorId || "",
+    };
+    try {
+      await api("POST", "/api/sideline/calibration", payload);
+      if (draft !== sidelineFloorDraft || key !== sidelineKey) return;
+      sidelineCalibration = draft.matrix;
+      try { localStorage.setItem(`pico-sideline-v1:${key}`, JSON.stringify(payload)); } catch (_) {}
+      clearSidelineFloorDraft();
+      $("sidelineLive").disabled = false;
+      applySidelineOverlayClass();
+      sidelineMessage("地面框已保存。此模式为快速标定，建议先预监检查叠加位置。");
+    } catch (error) {
+      if (draft !== sidelineFloorDraft) return;
+      draft.saving = false;
+      updateSidelineFloorControls();
+      sidelineMessage(`保存失败：${error.message}`);
+    }
+  }
+
+  function sidelineFloorPointer(event) {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const rect = sidelineVideoRect(bounds.width, bounds.height);
+    return { rect, point: [(event.clientX - bounds.left - rect.x) / rect.w,
+      (event.clientY - bounds.top - rect.y) / rect.h] };
+  }
+
+  function grabSidelineFloor(event) {
+    const draft = sidelineFloorDraft;
+    if (!draft || draft.saving || draft.drag || event.button !== 0) return;
+    const { rect, point } = sidelineFloorPointer(event);
+    const index = draft.corners.findIndex(([u, v]) => Math.hypot((u - point[0]) * rect.w, (v - point[1]) * rect.h) <= 20);
+    const inside = draft.corners.every((p, i) => floorEdgeSide(p, draft.corners[(i + 1) % 4], point) <= 0);
+    if (index < 0 && !inside) return;
+    draft.drag = { id: event.pointerId, index, start: point, corners: draft.corners.map((p) => [...p]) };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+
+  function moveSidelineFloor(event) {
+    const draft = sidelineFloorDraft;
+    const drag = draft?.drag;
+    if (!drag || drag.id !== event.pointerId || draft.saving) return;
+    const { point } = sidelineFloorPointer(event);
+    if (drag.index >= 0) {
+      const anchor = drag.corners[drag.index];
+      draft.corners[drag.index] = anchor.map((value, axis) => clamp(value + point[axis] - drag.start[axis], .01, .99));
+    } else {
+      const shift = point.map((value, axis) => {
+        const coords = drag.corners.map((p) => p[axis]);
+        return clamp(value - drag.start[axis], .01 - Math.min(...coords), .99 - Math.max(...coords));
+      });
+      draft.corners = drag.corners.map(([u, v]) => [u + shift[0], v + shift[1]]);
+    }
+    refreshSidelineFloorDraft();
+  }
+
+  function drawSidelineFloor(c, rect, draft) {
+    const points = draft.corners.map(([u, v]) => [rect.x + u * rect.w, rect.y + v * rect.h]);
+    const color = draft.matrix ? "#39F5D3" : "#FF815C";
+    c.save();
+    c.beginPath();
+    points.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y));
+    c.closePath();
+    c.fillStyle = draft.matrix ? "rgba(57,245,211,.12)" : "rgba(255,129,92,.12)";
+    c.fill();
+    c.strokeStyle = "#10131A";
+    c.lineWidth = 5;
+    c.stroke();
+    c.strokeStyle = color;
+    c.lineWidth = 2;
+    c.stroke();
+    c.font = "700 13px system-ui";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    points.forEach(([x, y], i) => {
+      c.beginPath();
+      c.arc(x, y, 11, 0, Math.PI * 2);
+      c.fillStyle = "#10131A";
+      c.fill();
+      c.stroke();
+      c.fillStyle = color;
+      c.fillText(String(i + 1), x, y);
+    });
+    c.restore();
+  }
+
   function bindSidelineControls() {
     applySidelineOverlayClass();
     $("sidelineStart").addEventListener("click", openSideline);
+    $("sidelineFloorStart").addEventListener("click", beginSidelineFloor);
+    $("sidelineFloorSave").addEventListener("click", saveSidelineFloor);
+    $("sidelineFloorCancel").addEventListener("click", cancelSidelineFloor);
+    const editorCanvas = sidelineEditorCanvas();
+    editorCanvas.addEventListener("pointerdown", grabSidelineFloor);
+    editorCanvas.addEventListener("pointermove", moveSidelineFloor);
+    editorCanvas.addEventListener("lostpointercapture", (event) => {
+      if (sidelineFloorDraft?.drag?.id === event.pointerId) sidelineFloorDraft.drag = null;
+    });
     const streamBtn = $("sidelineStreamOpen");
     if (streamBtn) streamBtn.addEventListener("click", openSidelineNetworkStream);
     const overlaySel = $("sidelineOverlayMode");
@@ -2190,7 +2457,11 @@
       });
     }
     const yoloCalibBtn = $("sidelineYoloCalib");
-    if (yoloCalibBtn) yoloCalibBtn.addEventListener("click", startYoloAutoCalibration);
+    if (yoloCalibBtn) yoloCalibBtn.addEventListener("click", () => {
+      if (sidelineFloorDraft?.saving) return;
+      if (sidelineFloorDraft) cancelSidelineFloor();
+      startYoloAutoCalibration();
+    });
     const yoloFinishBtn = $("sidelineYoloFinish");
     if (yoloFinishBtn) yoloFinishBtn.addEventListener("click", finishYoloAutoCalibration);
     const yoloCancelBtn = $("sidelineYoloCancel");
@@ -2209,6 +2480,8 @@
       });
     }
     $("sidelineCalibrate").addEventListener("click", () => {
+      if (sidelineFloorDraft?.saving) return;
+      clearSidelineFloorDraft();
       cancelYoloAutoCalibration(true);
       // An old matrix cannot be trusted once recalibration starts.
       try { localStorage.removeItem(`pico-sideline-v1:${sidelineKey}`); } catch (_) {}
@@ -2227,7 +2500,12 @@
     });
     $("sidelineLive").addEventListener("click", () => { $("sidelineControls").hidden = true; });
     window.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && cameraOutput) $("sidelineControls").hidden = false;
+      if (event.key !== "Escape") return;
+      if (sidelineFloorDraft && !sidelineFloorDraft.saving) {
+        event.preventDefault();
+        cancelSidelineFloor();
+      }
+      if (cameraOutput) $("sidelineControls").hidden = false;
     });
     (cameraOutput ? canvas : $("sidelineSetupCanvas")).addEventListener("click", takeSidelineMark);
     window.addEventListener("pagehide", stopSideline);
@@ -5096,7 +5374,7 @@
       drawPoly3D(c,cam,helmet,prismCss(PRISM.ceramic,alpha),prismCss(PRISM.ink),2);
 
       // Gaze laser indicator in tactical view
-      if (!cam.isFirstPerson && !cam.isBroadcast) {
+      if (!cam.isReal && !cam.isFirstPerson && !cam.isBroadcast) {
         const gazeEnd = vecAdd([hx, hy, hz], vecScale(rawFwd, 1.35));
         drawLine3D(c, cam, [hx, hy, hz], gazeEnd, isBlue ? "rgba(0, 232, 198,0.45)" : "rgba(255, 74, 38,0.45)", 1.3);
       }
@@ -5275,39 +5553,6 @@
     c.restore();
   }
 
-  function drawSidelineBot(c, cam, p, sp, now) {
-    if (!p.alive) return;
-    const head = sp.headPos;
-    const team = prismTeam(p.team);
-    const base = [head[0], .015, head[2]];
-    const floor = [[-.25,0],[-.14,-.16],[.14,-.16],[.25,0],[.14,.16],[-.14,.16]];
-    drawPoly3D(c, cam, floor.map(([x,z]) => [base[0]+x,base[1],base[2]+z]),
-      prismCss(PRISM.ink,.32),prismCss(team,.72),1.4);
-    for (let i=0;i<p.petals;i++) {
-      const side = i%2 ? 1 : -1, lane = Math.floor(i/2);
-      const point = prismPoint(head,cam.right,cam.up,side*(.29+lane*.081),.08+lane*.056);
-      drawPoly3D(c,cam,PRISM.fin.map(([x,y]) => prismPoint(point,cam.right,cam.up,x*.15*side,y*.14)),
-        prismCss(PRISM.ink,.94),prismCss(team),1.4);
-    }
-    const tag = projectWorld(cam,vecAdd(head,[0,.29,0]));
-    if (tag) {
-      prismPanel(c,tag[0]-36,tag[1]-9,72,18,team);
-      c.fillStyle = "#F4F6FA";
-      c.font = "bold 10px system-ui";
-      c.textAlign = "center"; c.textBaseline = "middle";
-      c.fillText(p.name,tag[0]+3,tag[1],56);
-    }
-    if (p.rightHandTracked) {
-      const hand = p.rightHandPos;
-      const size = .041 + (p.chargeRatio || 0)/255*.105;
-      const angle = now*8;
-      const frame = prismFrame(quatRotate(p.rightHandRot || sp.headRot,[0,0,1]));
-      const blade = vecAdd(vecScale(frame.right,Math.cos(angle)),vecScale(frame.up,Math.sin(angle)));
-      drawPoly3D(c,cam,PRISM.core.map(([x,y]) => prismPoint(hand,blade,frame.fwd,x*size,y*size)),
-        prismCss(PRISM.ceramic,.87),prismCss(team),1.2);
-    }
-  }
-
   function renderCameraView(targetCtx, W, H, cam, players, orbs, impacts, nowSec) {
     if (!cam.isReal) {
       drawBackdrop(targetCtx, W, H, cam);
@@ -5366,13 +5611,9 @@
     for (const p of players) {
       const sp = smoothPoses.get(p.id) || p;
       const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
-      if (!isSelf && !cam.isReal) {
+      if (!isSelf && sp.headPos && (!cam.isReal || p.isBot)) {
         const depth = toCamSpace(cam, sp.headPos)[2];
         drawQueue.push({ depth, fn: () => drawPlayer3D(targetCtx, cam, p, sp, nowSec) });
-      }
-      if (cam.isReal && p.isBot && sp.headPos) {
-        const depth = toCamSpace(cam, sp.headPos)[2];
-        drawQueue.push({depth, fn: () => drawSidelineBot(targetCtx, cam, p, sp, nowSec)});
       }
       if (cam.isReal && targetCtx === arOffscreenCtx && !p.isBot && p.online !== false && sp.headPos) {
         const head = sp.headPos;
@@ -5433,12 +5674,12 @@
   // -------------------------------------------------------------------------
   // Hardware-Accelerated WebGL2 3D Broadcast Engine (Zero-CDN, Inline GLSL)
   // -------------------------------------------------------------------------
-  function createWebGLArenaEngine(glCanvas) {
+  function createWebGLArenaEngine(glCanvas, overlay = false) {
     if (!glCanvas) return null;
     let gl = null;
     try {
       gl = glCanvas.getContext("webgl2", {
-        alpha: false,
+        alpha: overlay,
         antialias: true,
         depth: true,
         stencil: false,
@@ -6120,6 +6361,25 @@ void main() {
     let activeLightCount = 0;
 
     function buildVP(cam, W, H) {
+      if (cam.matrix) {
+        // The calibrated matrix yields centered video coordinates, with Y down.
+        const [u, v, depth] = cam.matrix;
+        const origin = cameraCoordinates(cam.matrix, [0, 0, 0]);
+        const near = cam.zNear;
+        const far = 85;
+        const scale = (far + near) / (far - near);
+        for (let i = 0; i < 3; i++) {
+          vpMat[4 * i] = 2 * u[i] / 3;
+          vpMat[4 * i + 1] = -2 * v[i] / 3;
+          vpMat[4 * i + 2] = scale * depth[i] / 3;
+          vpMat[4 * i + 3] = depth[i] / 3;
+        }
+        vpMat[12] = 2 * origin[0];
+        vpMat[13] = -2 * origin[1];
+        vpMat[14] = scale * origin[2] - 2 * far * near / (far - near);
+        vpMat[15] = origin[2];
+        return;
+      }
       const R = cam.right, U = cam.up, F = cam.forward, P = cam.pos;
       const sx = (2 * cam.f) / W;
       const sy = (2 * cam.f) / H;
@@ -6433,6 +6693,12 @@ void main() {
       return { rHand, chestFront, horizFwd, horizRight };
     }
 
+    function blendEffects(additive = false) {
+      const dst = additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA;
+      if (overlay) gl.blendFuncSeparate(gl.SRC_ALPHA, dst, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      else gl.blendFunc(gl.SRC_ALPHA, dst);
+    }
+
     function render(W, H, dpr, cam, players, orbs, impacts, nowSec) {
       if (contextLost) return false;
       const targetW = Math.max(1, Math.floor(W * dpr));
@@ -6469,19 +6735,25 @@ void main() {
         pushLight(sp.headPos[0], .9, sp.headPos[2], 2.1, ...prismRgb(prismTeam(p.team)), .37);
       }
 
-      // ---- PASS 1: Atmospheric Esports Backdrop ----
-      gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(false);
-      gl.disable(gl.BLEND);
-      gl.disable(gl.CULL_FACE);
-      gl.useProgram(skyProg);
-      gl.uniform3fv(skyU.uCamRight, cam.right);
-      gl.uniform3fv(skyU.uCamUp, cam.up);
-      gl.uniform3fv(skyU.uCamFwd, cam.forward);
-      gl.uniform2f(skyU.uTanHalf, W / (2 * cam.f), H / (2 * cam.f));
-      gl.uniform1f(skyU.uTime, nowSec);
-      gl.bindVertexArray(emptyVAO);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (overlay) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      } else {
+        // ---- PASS 1: Atmospheric Esports Backdrop ----
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.CULL_FACE);
+        gl.useProgram(skyProg);
+        gl.uniform3fv(skyU.uCamRight, cam.right);
+        gl.uniform3fv(skyU.uCamUp, cam.up);
+        gl.uniform3fv(skyU.uCamFwd, cam.forward);
+        gl.uniform2f(skyU.uTanHalf, W / (2 * cam.f), H / (2 * cam.f));
+        gl.uniform1f(skyU.uTime, nowSec);
+        gl.bindVertexArray(emptyVAO);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      }
 
       // Clear depth buffer for 3D scene
       gl.enable(gl.DEPTH_TEST);
@@ -6489,16 +6761,19 @@ void main() {
       gl.depthMask(true);
       gl.clear(gl.DEPTH_BUFFER_BIT);
 
-      // ---- PASS 2: Reflective Cyber-Arena Floor ----
-      gl.useProgram(floorProg);
-      gl.uniformMatrix4fv(floorU.uVP, false, vpMat);
-      gl.uniform3fv(floorU.uCamPos, cam.pos);
-      gl.uniform1f(floorU.uTime, nowSec);
-      gl.uniform1i(floorU.uLightCount, activeLightCount);
-      gl.uniform4fv(floorU.uLightPos, lightPosArr);
-      gl.uniform4fv(floorU.uLightCol, lightColArr);
-      gl.bindVertexArray(floorVAO);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      if (!overlay) {
+        // ---- PASS 2: Reflective Cyber-Arena Floor ----
+        gl.useProgram(floorProg);
+        gl.uniformMatrix4fv(floorU.uVP, false, vpMat);
+        gl.uniform3fv(floorU.uCamPos, cam.pos);
+        gl.uniform1f(floorU.uTime, nowSec);
+        gl.uniform1i(floorU.uLightCount, activeLightCount);
+        gl.uniform4fv(floorU.uLightPos, lightPosArr);
+        gl.uniform4fv(floorU.uLightCol, lightColArr);
+        gl.bindVertexArray(floorVAO);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      }
 
       // ---- PASS 3: Opaque Stadium Architecture + Alive Cyber-Warriors ----
       gl.enable(gl.CULL_FACE);
@@ -6511,7 +6786,7 @@ void main() {
       gl.uniform4fv(pbrU.uLightPos, lightPosArr);
       gl.uniform4fv(pbrU.uLightCol, lightColArr);
 
-      drawStadiumArchitecture(cam, nowSec);
+      if (!overlay) drawStadiumArchitecture(cam, nowSec);
 
       const playerExtras = [];
       const deadPlayers = [];
@@ -6534,7 +6809,7 @@ void main() {
 
       // 4a. Respawning ghost warriors (alpha blend)
       if (deadPlayers.length > 0) {
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        blendEffects();
         const ghostAlpha = 0.28 + 0.12 * Math.sin(nowSec * 11.0);
         for (const { p, sp } of deadPlayers) {
           const info = drawCyberWarriorPBR(p, sp, nowSec, ghostAlpha);
@@ -6552,7 +6827,7 @@ void main() {
       for (const { p, sp, info } of playerExtras) {
         const [hx, hy, hz] = sp.headPos;
         const team = prismRgb(prismTeam(p.team));
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        blendEffects();
         setTransformBasis(info.horizRight, info.horizFwd, [0,1,0], [hx,.02,hz], .77,.75,.04);
         drawVFX(meshes.kiteRim, 4, team, ceramic, p.alive ? .60 : .18, .10, nowSec);
         if (p.invuln && p.alive) {
@@ -6601,7 +6876,7 @@ void main() {
           const { p, sp, isSelf } = item;
           const team = prismRgb(prismTeam(p.team));
           const contact = prismShieldContact(p, sp.shieldPos, impacts);
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          blendEffects();
           setTransformQuat(sp.shieldPos, sp.shieldRot, 1,1,1);
           const {capacity: segments, hp, ratio, litAnchors} = prismShieldParts(p);
           const highlight = contact?.kind === "parry" ? prismRgb(PRISM.burst) : ceramic;
@@ -6631,7 +6906,7 @@ void main() {
           const { fwd, right, up } = frame;
           const radius = prismOrbRadius(orb);
           const [x,y,z] = orb.pos;
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+          blendEffects(true);
           if (y >= 0) {
             const flat = vecNorm([fwd[0],0,fwd[2]]);
             setTransformBasis([-flat[2],0,flat[0]],flat,[0,1,0],[x,.006,z],radius*2.4+y*.07,radius*2.9+y*.07,1);
@@ -6640,7 +6915,7 @@ void main() {
           for (const ribbon of prismOrbRibbons(orb,frame,radius,nowSec))
             drawTrailRibbon(cam,ribbon,radius*(orb.charged ? .20 : .39),team,ceramic,.82,nowSec);
 
-          gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+          blendEffects();
           setTransformBasis(right,fwd,up,orb.pos,radius*2.10,radius*2.08,radius*2.10);
           gl.enable(gl.CULL_FACE);
           gl.cullFace(gl.FRONT);
@@ -6664,7 +6939,7 @@ void main() {
           const isKo = eff.kind === "ko";
           const broken = eff.kind === "shieldBreak";
           if (broken) {
-            gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+            blendEffects();
             prismShieldBurst(eff, (pos, angle, size, alpha, tint) => {
               setTransformBasis([Math.cos(angle),Math.sin(angle),0],[-Math.sin(angle),Math.cos(angle),0],[0,0,1],pos,size*.50,size,size*.26);
               drawVFX(meshes.fin,4,prismRgb(prismTeam(eff.team)),prismRgb(tint),alpha,.32,nowSec);
@@ -6672,7 +6947,7 @@ void main() {
             continue;
           }
           if (eff.kind === "crossfire" || eff.kind === "parry") {
-            gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+            blendEffects();
             const burst = prismRgb(PRISM.burst);
             prismContactSegments(cam,eff,(a,b,opacity) => {
               const vector = vecSub(b,a), axis = vecNorm(vector);
@@ -6687,7 +6962,7 @@ void main() {
           const maxR = isKo ? 1.45 : (eff.kind === "shield" ? 0.82 : 0.76);
           const curR = 0.14 + Math.pow(prog, 0.58) * maxR;
 
-          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+          blendEffects(true);
           // Short faceted flash at the point of impact
           const flashFade = Math.max(0, 1 - prog * 2.4);
           if (flashFade > 0.01) {
@@ -6739,8 +7014,8 @@ void main() {
   }
 
   // Crisp HiDPI 2D Esports Nameplates + First-Person HUD Overlay on top of WebGL2 3D
-  function renderWebGLOverlay2D(c, W, H, cam, players) {
-    c.clearRect(0, 0, W, H);
+  function renderWebGLOverlay2D(c, W, H, cam, players, clear = true) {
+    if (clear) c.clearRect(0, 0, W, H);
     for (const p of players) {
       const sp = smoothPoses.get(p.id) || p;
       const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
