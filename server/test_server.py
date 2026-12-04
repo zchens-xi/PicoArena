@@ -9,18 +9,31 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import os
 import re
+import shutil
 import socket
+import sqlite3
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+import uuid
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import arena_server as srv
+try:
+    import room_codes
+except ImportError:
+    room_codes = None  # type: ignore[assignment]
 
 
 def get_free_udp_port() -> int:
@@ -34,11 +47,19 @@ def get_free_udp_port() -> int:
 class UdpTestClient:
     """Helper UDP client speaking exact V2 wire protocol."""
 
-    def __init__(self, server_addr: Tuple[str, int], client_id: str, name: str, device: str = "PICO") -> None:
+    def __init__(
+        self,
+        server_addr: Tuple[str, int],
+        client_id: str,
+        name: str,
+        device: str = "PICO",
+        session_key: Optional[str] = None,
+    ) -> None:
         self.server_addr = server_addr
         self.client_id = client_id
         self.name = name
         self.device = device
+        self.session_key = session_key
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.25)
@@ -60,6 +81,8 @@ class UdpTestClient:
             "device": self.device,
             "code": code,
         }
+        if self.session_key is not None:
+            body["sessionKey"] = self.session_key
         if team is not None:
             body["team"] = team
         if manual is not None:
@@ -74,6 +97,17 @@ class UdpTestClient:
         if team is not None:
             body["team"] = team
         self.send_ctrl(srv.MSG_SWITCH_TEAM, body)
+
+    def tracking(self, anchor: str, located: bool, publish: bool = False) -> None:
+        self.send_ctrl(
+            srv.MSG_TRACKING,
+            {
+                "id": self.client_id,
+                "anchorId": anchor,
+                "located": located,
+                "publish": publish,
+            },
+        )
 
     def list_rooms(self) -> None:
         self.send_ctrl(srv.MSG_LIST_ROOMS, {"id": self.client_id})
@@ -213,6 +247,40 @@ class UdpTestClient:
                 continue
 
 
+class TestMatchSpawn(unittest.TestCase):
+    def test_both_teams_spawn_in_mirrored_lanes_facing_each_other(self) -> None:
+        for lane, expected_x in enumerate((0.0, -1.45, 1.45)):
+            with self.subTest(lane=lane):
+                blue_pos, blue_rot = srv.default_spawn_pose(srv.TEAM_BLUE, lane)
+                red_pos, red_rot = srv.default_spawn_pose(srv.TEAM_RED, lane + 3)
+                self.assertEqual(blue_pos[:2], [expected_x, 1.62])
+                self.assertEqual(red_pos[:2], blue_pos[:2])
+                self.assertLess(blue_pos[2], srv.COURT_MID_Z)
+                self.assertAlmostEqual((blue_pos[2] + red_pos[2]) / 2, srv.COURT_MID_Z)
+                self.assertAlmostEqual(abs(blue_rot[3]), 1.0)
+                self.assertAlmostEqual(abs(red_rot[1]), 1.0)
+
+    def test_match_start_resets_desktop_pose_and_keeps_headset_tracking(self) -> None:
+        room = srv.ArenaRoom("1234")
+        now = time.monotonic()
+        tracked_pos = [0.4, 1.7, 2.5]
+        pc = room.add_or_update_player("desktop1", "PC", "PC", srv.TEAM_BLUE, None, now)
+        headset = room.add_or_update_player("headset1", "PICO", "PICO", srv.TEAM_RED, None, now)
+        for countdown in (3.0, 0.0):
+            with self.subTest(countdown=countdown):
+                pc.head_pos = [0.0, 1.85, -1.05]
+                pc.shield_active = True
+                pc.record_pose_history(now)
+                headset.head_pos = tracked_pos
+
+                room.start_match(countdown)
+
+                self.assertEqual((pc.head_pos, pc.head_rot), srv.default_spawn_pose(pc.team, pc.slot))
+                self.assertFalse(pc.shield_active)
+                self.assertFalse(pc.pose_history)
+                self.assertEqual(headset.head_pos, tracked_pos)
+
+
 class TestArenaServerV2(unittest.TestCase):
     def setUp(self) -> None:
         self.discovery_port = get_free_udp_port()
@@ -236,10 +304,28 @@ class TestArenaServerV2(unittest.TestCase):
             c.close()
         self.server.stop()
 
-    def make_client(self, cid: str, name: str, device: str = "PICO") -> UdpTestClient:
-        c = UdpTestClient(self.udp_addr, cid, name, device)
+    def make_client(
+        self,
+        cid: str,
+        name: str,
+        device: str = "PICO",
+        session_key: Optional[str] = None,
+    ) -> UdpTestClient:
+        c = UdpTestClient(self.udp_addr, cid, name, device, session_key=session_key)
         self.clients.append(c)
         return c
+
+    def wait_state(self, code: str, predicate, timeout: float = 2.5) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        latest: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            status, _, raw = self.http_req("GET", f"/api/state?code={code}")
+            self.assertEqual(status, 200)
+            latest = json.loads(raw.decode("utf-8"))
+            if predicate(latest):
+                return latest
+            time.sleep(0.02)
+        self.fail(f"room {code} did not reach requested state: {latest}")
 
     def http_req(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Tuple[int, str, bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3.0)
@@ -369,12 +455,15 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(blue_slots, [0, 1, 2])
         self.assertEqual(red_slots, [3, 4, 5])
 
-        # 7th player cannot exceed 6-player 3v3 limit
+        # 7th player cannot exceed 6-player 3v3 limit -> receives RoomError
         c_extra = self.make_client("extra007", "Spectator", "PC")
         c_extra.join("4829")
         full_state = c_extra.recv_json(srv.MSG_ROOM_STATE)
-        self.assertEqual(len(full_state["players"]), 6)
-        self.assertFalse(any(p["id"] == "extra007" for p in full_state["players"]))
+        self.assertIn("房间已满", full_state.get("error", ""))
+        _, _, st_raw = self.http_req("GET", "/api/state?code=4829")
+        st_snap = json.loads(st_raw.decode("utf-8"))
+        self.assertEqual(len(st_snap["players"]), 6)
+        self.assertFalse(any(p["id"] == "extra007" for p in st_snap["players"]))
 
         # Leave one Red player, then Blue player c0 switches to Red
         red_player = next(p for p in last_state["players"] if p["team"] == 1)
@@ -450,7 +539,7 @@ class TestArenaServerV2(unittest.TestCase):
         fu = srv.FIRE_STRUCT.unpack(fire_pkt)
         self.assertEqual(fu[1], 0)          # authoritative slot
         self.assertEqual(fu[2], b"blue0001")
-        self.assertEqual(fu[3], 55)
+        self.assertGreater(fu[3], 0)        # server-issued orb_id matching authoritative MSG_HIT
         self.assertEqual(fu[10], 1)         # charged
         self.assertEqual(fu[11], 0)         # authoritative team=0 (overwrote forged team=1)
         c2.expect_no_type(srv.MSG_FIRE, duration=0.15)
@@ -460,7 +549,7 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(len(orbs), 1)
         self.assertTrue(orbs[0]["charged"])
 
-    # 5. Authoritative HIT, Deduplication, K.O. & Match Victory
+    # 5. Server-Authoritative PvP Orb HIT, Spoof Rejection, Deduplication, K.O. & Match Victory
     def test_authoritative_hit_ko_and_win(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "7777",
@@ -474,6 +563,9 @@ class TestArenaServerV2(unittest.TestCase):
         c1.recv_json(srv.MSG_ROOM_STATE)
         c2.join("7777", team=1)
         c2.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_pose(seq=1, head_pos=(0.0, 1.6, -0.5), head_rot=(0.0, 0.0, 0.0, 1.0))
+        c2.send_pose(seq=1, head_pos=(0.0, 1.6, 2.5), head_rot=(0.0, 1.0, 0.0, 0.0))
+        self.wait_state("7777", lambda s: any(p["id"] == "vic00001" and abs(p["headPos"][2] - 2.5) < 0.05 for p in s["players"]))
 
         # Start immediately (countdown=0)
         st, _, _ = self.http_req("POST", "/api/rooms/7777/start", {"countdown": 0})
@@ -481,54 +573,69 @@ class TestArenaServerV2(unittest.TestCase):
         c1.drain()
         c2.drain()
 
-        # Send HIT damage=1 twice with same seq -> deduplicated to 1 damage (petals 2 -> 1)
-        c1.send_hit("vic00001", seq=101, damage=1, attacker_slot=255)
-        c1.send_hit("vic00001", seq=101, damage=1, attacker_slot=255)
+        # Client-spoofed MSG_HIT must be completely ignored!
+        c1.send_hit("vic00001", seq=999, damage=2, attacker_slot=0)
+        c2.expect_no_type(srv.MSG_HIT, duration=0.2)
+        snap_spoof = self.wait_state("7777", lambda s: True)
+        self.assertEqual(next(p["petals"] for p in snap_spoof["players"] if p["id"] == "vic00001"), 2)
+
+        # Send normal FIRE twice with same seq -> deduplicated to 1 orb -> server resolves damage=1 (petals 2 -> 1)
+        c1.send_fire(seq=101, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=0, team=0)
+        c1.send_fire(seq=101, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=0, team=0)
         hit_pkt = c2.recv_type(srv.MSG_HIT)
+        hit_pkt_atk = c1.recv_type(srv.MSG_HIT)
+        self.assertEqual(hit_pkt, hit_pkt_atk)
         self.assertEqual(len(hit_pkt), 18)
         hu = srv.HIT_STRUCT.unpack(hit_pkt)
         self.assertEqual(hu[1], 0)          # authoritative attackerSlot
         self.assertEqual(hu[2], b"vic00001")
-        self.assertEqual(hu[3], 101)
+        self.assertGreater(hu[3], 0)        # server orb_id
         self.assertEqual(hu[4], 1)
 
-        state1 = c2.recv_json(srv.MSG_ROOM_STATE)
+        state1 = self.wait_state("7777", lambda s: next(p["petals"] for p in s["players"] if p["id"] == "vic00001") == 1)
         vic1 = next(p for p in state1["players"] if p["id"] == "vic00001")
-        self.assertEqual(vic1["petals"], 1)
         self.assertTrue(vic1["alive"])
         self.assertEqual(state1["blueScore"], 0)
 
-        # Second HIT -> K.O.!
+        # Second normal orb -> K.O.!
+        c1.drain()
         c2.drain()
-        c1.send_hit("vic00001", seq=102, damage=1)
-        state2 = c2.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_fire(seq=102, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=0, team=0)
+        hit_ko = srv.HIT_STRUCT.unpack(c2.recv_type(srv.MSG_HIT))
+        self.assertEqual(hit_ko[4], 1)
+        state2 = self.wait_state("7777", lambda s: s["blueScore"] == 1)
         vic2 = next(p for p in state2["players"] if p["id"] == "vic00001")
         atk2 = next(p for p in state2["players"] if p["id"] == "atk00001")
         self.assertEqual(vic2["petals"], 0)
         self.assertFalse(vic2["alive"])
         self.assertEqual(atk2["ko"], 1)
-        self.assertEqual(state2["blueScore"], 1)
         self.assertEqual(state2["state"], "PLAYING")
 
-        # Fast-forward respawn twice to reach winKo=3 -> SUMMARY winner=0 (Blue)
+        # Fast-forward respawn twice and fire charged orbs (damage=2) to reach winKo=3 -> SUMMARY winner=0 (Blue)
         with self.server.lock:
             room = self.server.rooms["7777"]
             room.players["vic00001"].alive = True
             room.players["vic00001"].petals = 2
+            room.players["vic00001"].invuln_until = 0.0
+        c1.drain()
         c2.drain()
-        c1.send_hit("vic00001", seq=103, damage=2)
-        state3 = c2.recv_json(srv.MSG_ROOM_STATE)
-        self.assertEqual(state3["blueScore"], 2)
+        c1.send_fire(seq=103, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=1, team=0)
+        hit_c1 = srv.HIT_STRUCT.unpack(c2.recv_type(srv.MSG_HIT))
+        self.assertEqual(hit_c1[4], 2)
+        state3 = self.wait_state("7777", lambda s: s["blueScore"] == 2)
         self.assertFalse(next(p for p in state3["players"] if p["id"] == "vic00001")["alive"])
 
         with self.server.lock:
             room.players["vic00001"].alive = True
             room.players["vic00001"].petals = 2
+            room.players["vic00001"].invuln_until = 0.0
+        c1.drain()
         c2.drain()
-        c1.send_hit("vic00001", seq=104, damage=2)
-        state_win = c2.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_fire(seq=104, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=1, team=0)
+        hit_c2 = srv.HIT_STRUCT.unpack(c2.recv_type(srv.MSG_HIT))
+        self.assertEqual(hit_c2[4], 2)
+        state_win = self.wait_state("7777", lambda s: s["state"] == "SUMMARY")
         self.assertEqual(state_win["blueScore"], 3)
-        self.assertEqual(state_win["state"], "SUMMARY")
         self.assertEqual(state_win["winner"], 0)
 
     # 6. HTTP REST, Rules Clamping, Countdown -> Playing, Reset, Zero-CDN Dashboard
@@ -551,6 +658,7 @@ class TestArenaServerV2(unittest.TestCase):
         created = json.loads(raw.decode("utf-8"))
         self.assertEqual(created["rules"], {
             "maxPetals": 8, "shieldHp": 1, "duration": 30, "orbSpeed": 24.0, "winKo": 3,
+            "overtimeEnabled": True, "overtimeDuration": 20.0,
         })
 
         # Countdown -> Playing transition
@@ -611,11 +719,11 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(cleared["removed"], 6)
         self.assertEqual(len(cleared["players"]), 0)
 
-    # 8. Victim-self-reported MSG_HIT (attacker_slot resolution) + 1.5s Spawn Invulnerability
+    # 8. Server-Authoritative PvP Orb KO, Client MSG_HIT Rejection & 1.5s Spawn Invulnerability
     def test_victim_self_reported_hit_and_spawn_invulnerability(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "8811",
-            "rules": {"maxPetals": 2, "shieldHp": 3, "duration": 80, "orbSpeed": 16, "winKo": 5},
+            "rules": {"maxPetals": 2, "shieldHp": 3, "duration": 80, "orbSpeed": 18, "winKo": 5},
         })
         self.assertEqual(st, 201)
 
@@ -625,24 +733,31 @@ class TestArenaServerV2(unittest.TestCase):
         c1.recv_json(srv.MSG_ROOM_STATE)
         c2.join("8811", team=1)
         c2.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_pose(seq=1, head_pos=(0.0, 1.6, -0.5), head_rot=(0.0, 0.0, 0.0, 1.0))
+        c2.send_pose(seq=1, head_pos=(0.0, 1.6, 2.2), head_rot=(0.0, 1.0, 0.0, 0.0))
+        self.wait_state("8811", lambda s: any(p["id"] == "vic00002" and abs(p["headPos"][2] - 2.2) < 0.05 for p in s["players"]))
 
         st, _, _ = self.http_req("POST", "/api/rooms/8811/start", {"countdown": 0})
         self.assertEqual(st, 200)
         c1.drain()
         c2.drain()
 
-        # Victim c2 self-reports getting hit by attacker at slot 0 (sent twice for dedup)
-        c2.send_hit("vic00002", seq=201, damage=2, attacker_slot=0)
-        c2.send_hit("vic00002", seq=201, damage=2, attacker_slot=0)
+        # Client-sent MSG_HIT (from victim or attacker) is ignored by server-authoritative combat
+        c2.send_hit("vic00002", seq=200, damage=2, attacker_slot=0)
+        c1.expect_no_type(srv.MSG_HIT, duration=0.2)
+
+        # Server-authoritative charged orb hits c2 for 2 damage -> K.O.!
+        c1.send_fire(seq=201, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=1, team=0)
+        c1.send_fire(seq=201, origin=(0.0, 1.26, 0.0), direction=(0.0, 0.0, 1.0), charged=1, team=0)
         hit_pkt = c1.recv_type(srv.MSG_HIT)
         self.assertEqual(len(hit_pkt), 18)
         hu = srv.HIT_STRUCT.unpack(hit_pkt)
-        self.assertEqual(hu[1], 0)          # resolved attackerSlot == c1 (Blue slot 0), NOT victim slot 3!
+        self.assertEqual(hu[1], 0)          # resolved attackerSlot == c1 (Blue slot 0)
         self.assertEqual(hu[2], b"vic00002")
-        self.assertEqual(hu[3], 201)
+        self.assertGreater(hu[3], 0)
         self.assertEqual(hu[4], 2)
 
-        state_ko = c1.recv_json(srv.MSG_ROOM_STATE)
+        state_ko = self.wait_state("8811", lambda s: s["blueScore"] == 1)
         atk_p = next(p for p in state_ko["players"] if p["id"] == "atk00002")
         vic_p = next(p for p in state_ko["players"] if p["id"] == "vic00002")
         self.assertEqual(atk_p["ko"], 1)
@@ -657,46 +772,40 @@ class TestArenaServerV2(unittest.TestCase):
         with self.server.lock:
             self.server.rooms["8811"].players["vic00002"].respawn_at = time.monotonic() - 0.01
 
-        # Wait for respawn ROOM_STATE broadcast
-        deadline = time.monotonic() + 1.5
-        respawned = False
-        while time.monotonic() < deadline:
-            rs = c2.recv_json(srv.MSG_ROOM_STATE, timeout=0.5)
-            vp = next(p for p in rs["players"] if p["id"] == "vic00002")
-            if vp["alive"] and vp["petals"] == 2:
-                respawned = True
-                break
-        self.assertTrue(respawned, "Victim did not respawn via _tick_room")
-
-        # Verify /api/state exposes active spawn invulnerability
-        st, _, raw = self.http_req("GET", "/api/state?code=8811")
-        self.assertEqual(st, 200)
-        snap_inv = json.loads(raw.decode("utf-8"))
+        snap_inv = self.wait_state(
+            "8811",
+            lambda s: any(p["id"] == "vic00002" and p["alive"] and p["petals"] == 2 for p in s["players"]),
+        )
         vic_snap = next(p for p in snap_inv["players"] if p["id"] == "vic00002")
         self.assertTrue(vic_snap["invuln"])
         self.assertGreater(vic_snap["invulnIn"], 0.8)
 
-        # Hits during 1.5s spawn invulnerability must be completely blocked (both victim-reported & attacker-reported)
+        # Orbs hitting during 1.5s spawn invulnerability must deal NO damage and emit NO MSG_HIT
         c1.drain()
         c2.drain()
-        c2.send_hit("vic00002", seq=202, damage=1, attacker_slot=0)
-        c1.send_hit("vic00002", seq=203, damage=1, attacker_slot=0)
-        c1.expect_no_type(srv.MSG_HIT, duration=0.25)
+        c1.send_fire(seq=202, origin=(0.0, 1.26, 0.2), direction=(0.0, 0.0, 1.0), charged=0, team=0)
+        c1.expect_no_type(srv.MSG_HIT, duration=0.35)
 
         st, _, raw2 = self.http_req("GET", "/api/state?code=8811")
         vic_still = next(p for p in json.loads(raw2.decode("utf-8"))["players"] if p["id"] == "vic00002")
         self.assertEqual(vic_still["petals"], 2)
         self.assertTrue(vic_still["alive"])
 
-        # Wait out remainder of 1.5s spawn invulnerability -> subsequent hit MUST deal damage
-        time.sleep(1.45)
+        # Keep both PICO players fresh while waiting out remainder of 1.5s spawn invulnerability
+        time.sleep(0.7)
+        c1.send_pose(seq=2, head_pos=(0.0, 1.6, -0.5), head_rot=(0.0, 0.0, 0.0, 1.0))
+        c2.send_pose(seq=2, head_pos=(0.0, 1.6, 2.2), head_rot=(0.0, 1.0, 0.0, 0.0))
+        time.sleep(0.6)
         c1.drain()
-        c2.send_hit("vic00002", seq=204, damage=1, attacker_slot=0)
+        c2.drain()
+        c1.send_fire(seq=204, origin=(0.0, 1.26, 0.2), direction=(0.0, 0.0, 1.0), charged=0, team=0)
         hit_after = c1.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_after)[3], 204)
-        state_after = c1.recv_json(srv.MSG_ROOM_STATE)
-        vic_after = next(p for p in state_after["players"] if p["id"] == "vic00002")
-        self.assertEqual(vic_after["petals"], 1)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_after)[4], 1)
+        state_after = self.wait_state(
+            "8811",
+            lambda s: next(p["petals"] for p in s["players"] if p["id"] == "vic00002") == 1,
+        )
+        self.assertEqual(next(p["petals"] for p in state_after["players"] if p["id"] == "vic00002"), 1)
 
     # 9. Pose Gap & Freshness Telemetry in Spectator State + Dashboard Pill
     def test_pose_gap_and_freshness_telemetry(self) -> None:
@@ -1125,9 +1234,57 @@ class TestArenaServerV2(unittest.TestCase):
             "btnModeWall",
             "MAX_CONCURRENT_MJPEG",
             "TRANSPARENT_GIF",
+            "getDisplayMedia",
+            'id="tab-devices"',
+            'id="broadcastOutput"',
+            'id="sidelineOutput"',
+            "fpvCaptureVideo",
+            "calibAnchorId",
+            "calibPausedBanner",
         ):
             self.assertIn(token, html)
         self.assertIsNone(re.search(r"https?://|<script[^>]+src|<link[^>]+href|@import", html, re.IGNORECASE))
+
+    def test_director_join_requires_local_console_and_client_join(self) -> None:
+        client = self.make_client("dirjoin1", "Director join player", "PC")
+        token = uuid.uuid4().hex
+        announce = {
+            "id": "dirjoin1", "name": "Director join player", "device": "PC", "appState": "Title",
+            "directorJoinToken": token, "directorJoinReady": True,
+        }
+        client.send_ctrl(srv.MSG_CLIENT_ANNOUNCE, announce)
+        deadline = time.monotonic() + 2
+        while True:
+            _, _, raw = self.http_req("GET", "/api/devices")
+            device = next((d for d in json.loads(raw)["devices"] if d["id"] == "dirjoin1"), None)
+            if device:
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertTrue(device["directorJoinReady"])
+        self.assertNotIn(token, raw.decode())
+        route = "/api/rooms/4829/director-join"
+        body = {"id": "dirjoin1", "team": srv.TEAM_RED}
+        self.assertEqual(self.http_req_raw("POST", route, json.dumps(body).encode(), {
+            "Content-Type": "application/json",
+            "Origin": "https://another-origin.invalid",
+        })[0], 403)
+        self.assertEqual(self.http_req("POST", route, body)[0], 202)
+        self.assertFalse(self.wait_state("4829", lambda state: True)["players"])
+
+        client.send_ctrl(srv.MSG_CLIENT_ANNOUNCE, announce)
+        offer = client.recv_json(srv.MSG_DIRECTOR_JOIN)
+        self.assertEqual((offer["id"], offer["code"], offer["team"], offer["token"]), ("dirjoin1", "4829", srv.TEAM_RED, token))
+        join = {
+            "id": "dirjoin1", "name": "Director join player", "device": "PC", "code": "4829",
+            "team": srv.TEAM_RED, "sessionKey": uuid.uuid4().hex, "directorJoinId": offer["requestId"], "manual": True,
+        }
+        client.send_ctrl(srv.MSG_JOIN_ROOM, join)
+        joined = client.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual((joined["players"][0]["id"], joined["players"][0]["team"]), ("dirjoin1", srv.TEAM_RED))
+        self.assertEqual(self.http_req("POST", route, body)[0], 409)
+        client.send_ctrl(srv.MSG_JOIN_ROOM, join)
+        self.assertEqual(len(self.wait_state("4829", lambda state: len(state["players"]) == 1)["players"]), 1)
 
     # 18. Regression: Empty-Slot .mjpg Waits Without CPU Busy-Spin & Streams Once Posted
     def test_fpv_mjpeg_empty_slot_waits_without_busy_spin(self) -> None:
@@ -1179,6 +1336,8 @@ class TestArenaServerV2(unittest.TestCase):
             "duration": 80,
             "orbSpeed": 16.0,
             "winKo": 5,
+            "overtimeEnabled": True,
+            "overtimeDuration": 20.0,
         })
 
         raw_post_rules = b'{"maxPetals":1e309,"winKo":"inf","duration":false,"orbSpeed":true}'
@@ -1192,6 +1351,8 @@ class TestArenaServerV2(unittest.TestCase):
             "duration": 80,
             "orbSpeed": 16.0,
             "winKo": 5,
+            "overtimeEnabled": True,
+            "overtimeDuration": 20.0,
         })
 
         raw_patch_rules = b'{"shieldHp":Infinity,"orbSpeed":"-inf","duration":-Infinity}'
@@ -1205,6 +1366,8 @@ class TestArenaServerV2(unittest.TestCase):
             "duration": 80,
             "orbSpeed": 16.0,
             "winKo": 5,
+            "overtimeEnabled": True,
+            "overtimeDuration": 20.0,
         })
 
     # 20. Regression: >65536-Byte JSON Body Returns 413 + Connection: close & Does Not Poison Keep-Alive
@@ -1364,7 +1527,7 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertFalse(pl2["hasFpv"])
         self.assertEqual(pl2["fpvUpdatedMs"], 0.0)
 
-    # 24. Regression: Victim Self-Reported HIT from Rebound UDP Port Updates addr_room & last_seen
+    # 24. Regression: Spoofed Client MSG_HIT from New Socket Must NOT Deal Damage or Hijack addr_room
     def test_hit_from_rebound_victim_port_rebinds_addr(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "8899",
@@ -1386,34 +1549,19 @@ class TestArenaServerV2(unittest.TestCase):
         c2_old.drain()
 
         old_addr = c2_old.sock.getsockname()
-        with self.server.lock:
-            vic = self.server.rooms["8899"].players["vic00009"]
-            vic.last_seen = time.monotonic() - 10.0
-            stale_ts = vic.last_seen
-
-        # Victim sends 0x03 HIT from a brand-new UDP socket/port
+        # Spoofed client MSG_HIT from a new UDP port is completely ignored (server-authoritative combat)
         c2_new = self.make_client("vic00009", "PICO-Red", "PICO")
         new_addr = c2_new.sock.getsockname()
         self.assertNotEqual(old_addr, new_addr)
         c2_new.send_hit("vic00009", seq=301, damage=1, attacker_slot=atk_slot)
-
-        hit_pkt = c2_new.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt)[3], 301)
-        rs_after = c2_new.recv_json(srv.MSG_ROOM_STATE)
-        vic_after = next(p for p in rs_after["players"] if p["id"] == "vic00009")
-        self.assertEqual(vic_after["petals"], 2)
-
-        with self.server.lock:
-            self.assertNotIn(old_addr, self.server.addr_room)
-            self.assertEqual(self.server.addr_room.get(new_addr), ("8899", "vic00009"))
-            self.assertEqual(self.server.rooms["8899"].players["vic00009"].addr, new_addr)
-            self.assertGreater(self.server.rooms["8899"].players["vic00009"].last_seen, stale_ts)
-
-        # Attacker-reported HIT must NEVER rebind victim's addr to attacker's addr
         c1.send_hit("vic00009", seq=302, damage=1, attacker_slot=atk_slot)
-        c2_new.recv_type(srv.MSG_HIT)
+        c1.expect_no_type(srv.MSG_HIT, duration=0.2)
+
         with self.server.lock:
-            self.assertEqual(self.server.rooms["8899"].players["vic00009"].addr, new_addr)
+            self.assertEqual(self.server.rooms["8899"].players["vic00009"].petals, 3)
+            self.assertEqual(self.server.rooms["8899"].players["vic00009"].addr, old_addr)
+            self.assertEqual(self.server.addr_room.get(old_addr), ("8899", "vic00009"))
+            self.assertNotIn(new_addr, self.server.addr_room)
             self.assertEqual(self.server.addr_room.get(c1.sock.getsockname()), ("8899", "atk00009"))
 
     # 25. Regression: Huge Integer Countdown (10**400) in /start & /demo Returns 400 (No OverflowError)
@@ -1425,7 +1573,7 @@ class TestArenaServerV2(unittest.TestCase):
         st2, _, raw2 = self.http_req("POST", "/api/rooms/4829/demo", {"count": 1, "autoStart": True, "countdown": huge})
         self.assertEqual(st2, 400, f"Expected 400 for /demo huge countdown, got {st2}: {raw2}")
 
-    # 26. Regression: 26-byte 0x03 HIT from Attacker's New Port Must NOT Hijack Victim Addr (While Victim Rebinds)
+    # 26. Regression: 26-byte Client 0x03 HIT Is Ignored (No Damage & No Addr Hijack)
     def test_hit_26b_reporter_id_prevents_victim_addr_hijack(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "8901",
@@ -1445,34 +1593,24 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(st, 200)
         atk.drain()
         vic.drain()
+        atk_addr = atk.sock.getsockname()
         vic_addr = vic.sock.getsockname()
 
-        # Attacker sends 26-byte HIT (with reporter_id=atk00010) from a brand-new UDP socket
+        # Both 26-byte attacker and victim client MSG_HIT packets are rejected
         atk_new = self.make_client("atk00010", "PICO-Blue", "PICO")
-        atk_new_addr = atk_new.sock.getsockname()
-        self.assertNotEqual(atk_new_addr, atk.sock.getsockname())
-        atk_new.send_hit("vic00010", seq=401, damage=1, attacker_slot=atk_slot, reporter_id="atk00010")
-
-        hit_pkt = vic.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt)[3], 401)
-        with self.server.lock:
-            self.assertEqual(self.server.rooms["8901"].players["vic00010"].addr, vic_addr)
-            self.assertEqual(self.server.addr_room.get(vic_addr), ("8901", "vic00010"))
-            self.assertEqual(self.server.rooms["8901"].players["atk00010"].addr, atk_new_addr)
-            self.assertEqual(self.server.addr_room.get(atk_new_addr), ("8901", "atk00010"))
-
-        # Victim sends 26-byte HIT (with reporter_id=vic00010) from a brand-new UDP socket -> victim DOES rebind
         vic_new = self.make_client("vic00010", "PICO-Red", "PICO")
-        vic_new_addr = vic_new.sock.getsockname()
+        atk_new.send_hit("vic00010", seq=401, damage=1, attacker_slot=atk_slot, reporter_id="atk00010")
         vic_new.send_hit("vic00010", seq=402, damage=1, attacker_slot=atk_slot, reporter_id="vic00010")
+        vic.expect_no_type(srv.MSG_HIT, duration=0.2)
 
-        hit_pkt2 = vic_new.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt2)[3], 402)
         with self.server.lock:
-            self.assertEqual(self.server.rooms["8901"].players["vic00010"].addr, vic_new_addr)
-            self.assertEqual(self.server.addr_room.get(vic_new_addr), ("8901", "vic00010"))
+            self.assertEqual(self.server.rooms["8901"].players["vic00010"].petals, 4)
+            self.assertEqual(self.server.rooms["8901"].players["vic00010"].addr, vic_addr)
+            self.assertEqual(self.server.rooms["8901"].players["atk00010"].addr, atk_addr)
+            self.assertNotIn(atk_new.sock.getsockname(), self.server.addr_room)
+            self.assertNotIn(vic_new.sock.getsockname(), self.server.addr_room)
 
-    # 27. Regression: Legacy 18-byte 0x03 HIT Guards Against Bot Rebind, Invalid Slot, and Cross-IP Hijack
+    # 27. Regression: Legacy 18-byte 0x03 HIT Targeting Bots / Invalid Slot / Cross-IP Is Completely Ignored
     def test_hit_18b_legacy_guards_bot_invalid_slot_and_cross_ip(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "8902",
@@ -1496,45 +1634,29 @@ class TestArenaServerV2(unittest.TestCase):
         p1.drain()
         vic.drain()
 
-        def recv_hit_seq(client: UdpTestClient, expected_seq: int, timeout: float = 1.5) -> bytes:
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                pkt = client.recv_type(srv.MSG_HIT, timeout=max(0.1, deadline - time.monotonic()))
-                if srv.HIT_STRUCT.unpack(pkt)[3] == expected_seq:
-                    return pkt
-            raise AssertionError(f"Timed out waiting for MSG_HIT seq={expected_seq}")
-
         stranger = self.make_client("stranger", "Stranger", "PC")
-        # 1) Legacy 18B targeting a bot (from both known and unknown ports) must NOT rebind bot.addr
-        vic.send_hit(bot_id, seq=500, damage=1, attacker_slot=vic_slot)
-        recv_hit_seq(p1, 500)
-        stranger.send_hit(bot_id, seq=501, damage=1, attacker_slot=vic_slot)
-        time.sleep(0.05)
-        with self.server.lock:
-            bot_p = self.server.rooms["8902"].players[bot_id]
-            self.assertTrue(bot_p.is_bot)
-            self.assertIsNone(bot_p.addr)
-            self.assertNotIn(stranger.sock.getsockname(), self.server.addr_room)
-
-        # 2) Legacy 18B with invalid attacker_slot=255 must NOT rebind real victim
         vic_addr = vic.sock.getsockname()
-        stranger.send_hit("vic00011", seq=502, damage=1, attacker_slot=255)
-        recv_hit_seq(p1, 502)
-        with self.server.lock:
-            self.assertEqual(self.server.rooms["8902"].players["vic00011"].addr, vic_addr)
-            self.assertNotIn(stranger.sock.getsockname(), self.server.addr_room)
 
-        # 3) Legacy 18B cross-IP spoof (victim on 10.0.0.99, packet from 127.0.0.1) must NOT rebind victim
+        # 1) Legacy 18B targeting bot & invalid slot & cross-IP spoof are all ignored
+        vic.send_hit(bot_id, seq=500, damage=1, attacker_slot=vic_slot)
+        stranger.send_hit(bot_id, seq=501, damage=1, attacker_slot=vic_slot)
+        stranger.send_hit("vic00011", seq=502, damage=1, attacker_slot=255)
         foreign_addr = ("10.0.0.99", 45678)
         with self.server.lock:
             vic_p = self.server.rooms["8902"].players["vic00011"]
             self.server._rebind_player_addr(self.server.rooms["8902"], vic_p, foreign_addr)
         stranger.send_hit("vic00011", seq=503, damage=1, attacker_slot=p1_slot)
-        recv_hit_seq(p1, 503)
+        time.sleep(0.15)
+
         with self.server.lock:
+            bot_p = self.server.rooms["8902"].players[bot_id]
+            self.assertTrue(bot_p.is_bot)
+            self.assertIsNone(bot_p.addr)
+            self.assertEqual(self.server.rooms["8902"].players["vic00011"].petals, 4)
             self.assertEqual(self.server.rooms["8902"].players["vic00011"].addr, foreign_addr)
             self.assertEqual(self.server.addr_room.get(foreign_addr), ("8902", "vic00011"))
             self.assertNotIn(stranger.sock.getsockname(), self.server.addr_room)
+            self.assertNotIn(vic_addr, self.server.addr_room)
 
     # 28. Regression: Director Kick Sends MSG_KICKED (0x22) and Blocks Non-Manual Rejoin During Cooldown
     def test_director_kick_sends_msg_kicked_and_blocks_auto_rejoin_until_manual(self) -> None:
@@ -1602,9 +1724,16 @@ class TestArenaServerV2(unittest.TestCase):
             body_bytes += chunk
         return (hdr_bytes + b"\r\n\r\n" + body_bytes).decode("latin1")
 
-    # 29. Tier 5 S1: Join room normalizes punctuation and preserves membership
+    # 29. Tier 5 S1: Join room normalizes punctuation and preserves membership (+ RoomError for missing room)
     def test_s1_join_room_normalizes_punctuation_and_preserves_room_membership(self) -> None:
+        st_create, _, _ = self.http_req("POST", "/api/rooms", {"code": "ROOM-12345"})
+        self.assertEqual(st_create, 201)
+
         c1 = self.make_client("s1p1", "P1")
+        c1.join("NOPE99")
+        err_msg = c1.recv_json(srv.MSG_ROOM_STATE)
+        self.assertIn("房间不存在", err_msg.get("error", ""))
+
         c1.join("ROOM-12345")
         c1.recv_json(srv.MSG_ROOM_STATE)
 
@@ -1654,7 +1783,7 @@ class TestArenaServerV2(unittest.TestCase):
         with self.server._fpv_lock:
             self.assertNotIn("ghost999", self.server._fpv_slots)
 
-    # 31. Tier 5 S3: UDP HIT rejects same-team friendly fire
+    # 31. Tier 5 S3: Server-authoritative orbs and spoofed HIT reject same-team friendly fire
     def test_s3_udp_hit_rejects_same_team_friendly_fire(self) -> None:
         c1 = self.make_client("ffblue1", "Blue1")
         c2 = self.make_client("ffblue2", "Blue2")
@@ -1666,13 +1795,17 @@ class TestArenaServerV2(unittest.TestCase):
         players_by_id = {p["id"]: p for p in st["players"]}
         self.assertEqual(players_by_id["ffblue1"]["team"], srv.TEAM_BLUE)
         self.assertEqual(players_by_id["ffblue2"]["team"], srv.TEAM_BLUE)
+        c1.send_pose(1, (0.0, 1.6, -0.5), (0.0, 0.0, 0.0, 1.0))
+        c2.send_pose(1, (0.0, 1.6, 0.8), (0.0, 0.0, 0.0, 1.0))
 
         st_start, _, _ = self.http_req("POST", "/api/rooms/4829/start", {"countdown": 0})
         self.assertEqual(st_start, 200)
         b1_slot = players_by_id["ffblue1"]["slot"]
 
+        # Fire directly through teammate AND send spoofed MSG_HIT
+        c1.send_fire(seq=1, origin=(0.0, 1.26, -0.2), direction=(0.0, 0.0, 1.0), charged=1, team=srv.TEAM_BLUE)
         c2.send_hit("ffblue2", seq=1, damage=4, attacker_slot=b1_slot)
-        time.sleep(0.12)
+        c1.expect_no_type(srv.MSG_HIT, duration=0.25)
 
         _, _, raw = self.http_req("GET", "/api/state?code=4829")
         snap = json.loads(raw.decode("utf-8"))
@@ -1772,11 +1905,11 @@ class TestArenaServerV2(unittest.TestCase):
         finally:
             conn.close()
 
-    # 35. Tier 5 S4 Regression: Rejoin resets fire & hit seq dedup alongside pose seq
+    # 35. Tier 5 S4 Regression: Rejoin resets fire seq dedup and server-authoritative orb hits continue cleanly
     def test_s4_rejoin_resets_fire_and_hit_seq_dedup(self) -> None:
         st, _, _ = self.http_req("POST", "/api/rooms", {
             "code": "8904",
-            "rules": {"maxPetals": 4, "shieldHp": 3, "duration": 80, "orbSpeed": 16, "winKo": 5},
+            "rules": {"maxPetals": 4, "shieldHp": 3, "duration": 80, "orbSpeed": 18, "winKo": 5},
         })
         self.assertEqual(st, 201)
 
@@ -1785,22 +1918,25 @@ class TestArenaServerV2(unittest.TestCase):
         c1.join("8904", team=srv.TEAM_BLUE)
         c1.recv_json(srv.MSG_ROOM_STATE)
         c2.join("8904", team=srv.TEAM_RED)
-        rs_init = c2.recv_json(srv.MSG_ROOM_STATE)
-        c1_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "rejoinf1")
+        c2.recv_json(srv.MSG_ROOM_STATE)
+        c1.send_pose(1, (0.0, 1.6, -0.5), (0.0, 0.0, 0.0, 1.0))
+        c2.send_pose(1, (0.0, 1.6, 2.0), (0.0, 1.0, 0.0, 0.0))
+        self.wait_state("8904", lambda s: any(p["id"] == "listen02" and abs(p["headPos"][2] - 2.0) < 0.05 for p in s["players"]))
 
         st_start, _, _ = self.http_req("POST", "/api/rooms/8904/start", {"countdown": 0})
         self.assertEqual(st_start, 200)
         c1.drain()
         c2.drain()
 
-        c1.send_fire(seq=1, origin=(0.0, 1.4, -0.5), direction=(0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        c1.send_fire(seq=1, origin=(0.0, 1.26, -0.2), direction=(0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
         fire_pkt1 = c2.recv_type(srv.MSG_FIRE)
-        self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt1)[3], 1)
+        orb1_id = srv.FIRE_STRUCT.unpack(fire_pkt1)[3]
+        self.assertGreater(orb1_id, 0)
 
-        c1.send_hit("listen02", seq=1, damage=1, attacker_slot=c1_slot, reporter_id="rejoinf1")
         hit_pkt1 = c2.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt1)[3], 1)
-        rs1 = c2.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt1)[3], orb1_id)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt1)[4], 1)
+        rs1 = self.wait_state("8904", lambda s: next(p["petals"] for p in s["players"] if p["id"] == "listen02") == 3)
         self.assertEqual(next(p["petals"] for p in rs1["players"] if p["id"] == "listen02"), 3)
 
         # Rejoin from a new UDP socket with the same client_id (client nextSeqId resets to 1)
@@ -1809,16 +1945,17 @@ class TestArenaServerV2(unittest.TestCase):
         c1_re.recv_json(srv.MSG_ROOM_STATE)
         c2.drain()
 
-        c1_re.send_fire(seq=1, origin=(0.0, 1.4, -0.5), direction=(0.0, 0.0, 1.0), charged=1, team=srv.TEAM_BLUE)
+        c1_re.send_fire(seq=1, origin=(0.0, 1.26, -0.2), direction=(0.0, 0.0, 1.0), charged=1, team=srv.TEAM_BLUE)
         fire_pkt2 = c2.recv_type(srv.MSG_FIRE)
-        self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt2)[3], 1)
+        orb2_id = srv.FIRE_STRUCT.unpack(fire_pkt2)[3]
+        self.assertGreater(orb2_id, orb1_id)
         self.assertEqual(srv.FIRE_STRUCT.unpack(fire_pkt2)[10], 1)
 
-        c1_re.send_hit("listen02", seq=1, damage=1, attacker_slot=c1_slot, reporter_id="rejoinf1")
         hit_pkt2 = c2.recv_type(srv.MSG_HIT)
-        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt2)[3], 1)
-        rs2 = c2.recv_json(srv.MSG_ROOM_STATE)
-        self.assertEqual(next(p["petals"] for p in rs2["players"] if p["id"] == "listen02"), 2)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt2)[3], orb2_id)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit_pkt2)[4], 2)
+        rs2 = self.wait_state("8904", lambda s: next(p["petals"] for p in s["players"] if p["id"] == "listen02") == 1)
+        self.assertEqual(next(p["petals"] for p in rs2["players"] if p["id"] == "listen02"), 1)
 
     # 36. Tier 5 S5 Regression: Stacked Transfer-Encoding returns 501 + Connection: close, oversized trailers return 413
     def test_s5_stacked_transfer_encoding_returns_501(self) -> None:
@@ -2135,6 +2272,1091 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(st_gone, 404)
         st_punct, _, _ = self.http_req("GET", "/api/state?code=---")
         self.assertEqual(st_punct, 404)
+
+    # 42. room_codes.py Reservation, Expiry Pruning & SQLite Connection Closing
+    def test_room_codes_reservation_and_sqlite_closing(self) -> None:
+        self.assertIsNotNone(room_codes, "room_codes.py must be importable in Server/")
+        assert room_codes is not None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "codes.sqlite3")
+            closed_flags: List[bool] = []
+            orig_connect = sqlite3.connect
+
+            class _TrackedConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def __enter__(self):
+                    return self._inner.__enter__()
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+                def close(self) -> None:
+                    closed_flags.append(True)
+                    self._inner.close()
+
+            with patch.object(room_codes.sqlite3, "connect", side_effect=lambda *a, **kw: _TrackedConn(orig_connect(*a, **kw))):
+                code1 = room_codes.reserve_code(db_path)
+                code2 = room_codes.reserve_code(db_path)
+
+            self.assertIsNotNone(code1)
+            self.assertIsNotNone(code2)
+            assert code1 is not None and code2 is not None
+            self.assertRegex(code1, r"^\d{4}$")
+            self.assertRegex(code2, r"^\d{4}$")
+            self.assertNotEqual(code1, code2)
+            self.assertEqual(len(closed_flags), 2, "Every reserve_code() call must close its SQLite connection")
+
+            # Expired leases are pruned and reusable
+            with closing(orig_connect(db_path)) as db, db:
+                db.execute("UPDATE rooms SET expires = 1 WHERE code = ?", (int(code1),))
+            code3 = room_codes.reserve_code(db_path)
+            self.assertIsNotNone(code3)
+            with closing(orig_connect(db_path)) as db:
+                rows = {row[0] for row in db.execute("SELECT code FROM rooms")}
+            self.assertIn(int(code2), rows)
+            self.assertIn(int(code3), rows)
+
+    # 43. Cloud Room Code HTTP Integration (PICOARENA_ROOM_CODE_URL / PICOARENA_ROOM_CODE_TOKEN)
+    def test_cloud_room_code_http_integration(self) -> None:
+        # Validation: missing token or non-HTTPS non-localhost URL rejected
+        with patch.dict(os.environ, {"PICOARENA_ROOM_CODE_URL": "http://127.0.0.1:8766/v1/room-codes", "PICOARENA_ROOM_CODE_TOKEN": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                srv.ArenaServer(host="127.0.0.1", http_port=0, udp_port=0, default_room=None, quiet=True)
+        with patch.dict(os.environ, {"PICOARENA_ROOM_CODE_URL": "http://example.com/v1/room-codes", "PICOARENA_ROOM_CODE_TOKEN": "tok" * 10}, clear=False):
+            with self.assertRaises(ValueError):
+                srv.ArenaServer(host="127.0.0.1", http_port=0, udp_port=0, default_room=None, quiet=True)
+
+        expected_token = "secret_cloud_room_token_123456"
+        issued = iter(["7391", "8426"])
+        seen_auth: List[str] = []
+        fail_next = {"flag": False}
+
+        class _MockCloudHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                seen_auth.append(self.headers.get("Authorization", ""))
+                if fail_next["flag"] or self.headers.get("Authorization") != f"Bearer {expected_token}":
+                    body = json.dumps({"error": "unavailable"}).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                code = next(issued)
+                body = json.dumps({"code": code, "leaseSeconds": 86400}).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        cloud_httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MockCloudHandler)
+        cloud_port = cloud_httpd.server_address[1]
+        cloud_thread = threading.Thread(target=cloud_httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        cloud_thread.start()
+        cloud_srv: Optional[srv.ArenaServer] = None
+        try:
+            env = {
+                "PICOARENA_ROOM_CODE_URL": f"http://127.0.0.1:{cloud_port}/v1/room-codes",
+                "PICOARENA_ROOM_CODE_TOKEN": expected_token,
+            }
+            with patch.dict(os.environ, env, clear=False):
+                cloud_srv = srv.ArenaServer(
+                    host="127.0.0.1",
+                    http_port=0,
+                    udp_port=0,
+                    discovery_port=get_free_udp_port(),
+                    default_room=None,
+                    quiet=True,
+                )
+            cloud_srv.broadcast_addrs = ["127.0.0.1"]
+            cloud_srv.start()
+
+            def req(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", cloud_srv.http_port, timeout=3.0)
+                try:
+                    hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                    raw_b = json.dumps(body).encode("utf-8") if body is not None else None
+                    conn.request(method, path, body=raw_b, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            st_info, info = req("GET", "/api/info")
+            self.assertEqual(st_info, 200)
+            self.assertTrue(info["cloudRoomCodes"])
+
+            # Custom room code rejected when cloud room codes are enabled
+            st_custom, _ = req("POST", "/api/rooms", {"code": "1234"})
+            self.assertEqual(st_custom, 400)
+
+            # Auto code reserves from cloud HTTP endpoint with Bearer token
+            st_ok, created = req("POST", "/api/rooms", {})
+            self.assertEqual(st_ok, 201)
+            self.assertEqual(created["code"], "7391")
+            self.assertEqual(seen_auth[-1], f"Bearer {expected_token}")
+
+            # Direct _generate_room_code() also calls cloud service
+            self.assertEqual(cloud_srv._generate_room_code(), "8426")
+
+            # Cloud service outage returns 503
+            fail_next["flag"] = True
+            st_err, err_data = req("POST", "/api/rooms", {})
+            self.assertEqual(st_err, 503)
+            self.assertIn("error", err_data)
+        finally:
+            if cloud_srv is not None:
+                cloud_srv.stop()
+            cloud_httpd.shutdown()
+            cloud_httpd.server_close()
+            cloud_thread.join(timeout=1.5)
+
+    # 44. Server-Authoritative Oriented Shield Plane Block (damage=0) vs Outer Edge Body Hit (damage=1)
+    def test_oriented_shield_plane_block_and_outer_edge_hit(self) -> None:
+        identity = [0.0, 0.0, 0.0, 1.0]
+        sideways = [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)]
+        self.assertAlmostEqual(
+            srv.ArenaServer._shield_hit([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], identity, 2.0),
+            1.0,
+        )
+        self.assertIsNone(
+            srv.ArenaServer._shield_hit([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], sideways, 2.0)
+        )
+
+        code = "9123"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        blue = self.make_client("blue9123", "Blue", "PC", session_key=uuid.uuid4().hex)
+        red = self.make_client("red09123", "Red", "PC", session_key=uuid.uuid4().hex)
+        blue.join(code, srv.TEAM_BLUE)
+        red.join(code, srv.TEAM_RED)
+        self.wait_state(code, lambda s: len(s["players"]) == 2)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        self.wait_state(code, lambda s: s["state"] == "PLAYING")
+        blue.send_pose(1, (0.0, 1.6, 0.0), (0.0, 0.0, 0.0, 1.0))
+        red.send_pose(
+            1,
+            (0.0, 1.6, 3.0),
+            (0.0, 0.0, 0.0, 1.0),
+            shield_active=1,
+            shield_pos=(0.0, 1.26, 2.2),
+            shield_rot=(0.0, 0.0, 0.0, 1.0),
+        )
+        self.wait_state(code, lambda s: any(p["id"] == "red09123" and p["shieldActive"] for p in s["players"]))
+        blue.drain()
+        red.drain()
+
+        # Center shot hits shield plane -> damage == 0, petals untouched
+        blue.send_fire(1, (0.0, 1.26, 0.5), (0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        block = srv.HIT_STRUCT.unpack(blue.recv_type(srv.MSG_HIT))
+        self.assertEqual(block[4], 0)
+        self.assertEqual(block[2], b"red09123")
+        snap_after_block = self.wait_state(code, lambda s: True)
+        self.assertEqual(next(p["petals"] for p in snap_after_block["players"] if p["id"] == "red09123"), 4)
+
+        # The visible outer shield face must block, including where it extends past the old radius.
+        blue.send_fire(2, (0.5, 1.26, 0.5), (0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        self.assertEqual(srv.HIT_STRUCT.unpack(blue.recv_type(srv.MSG_HIT))[4], 0)
+        snap_edge = self.wait_state(code, lambda s: any(i["kind"] == "shield" and i["pos"][0] == 0.5 for i in s["impacts"]))
+        self.assertEqual(next(p["petals"] for p in snap_edge["players"] if p["id"] == "red09123"), 4)
+
+        # Move the shield aside. The shot passes outside its face and hits the chest.
+        red.send_pose(
+            2, (0.0, 1.6, 3.0), tuple(identity), shield_active=1,
+            shield_pos=(-0.22, 1.26, 2.2), shield_rot=tuple(identity),
+        )
+        self.wait_state(code, lambda s: any(p["id"] == "red09123" and p["shieldPos"][0] == -0.22 for p in s["players"]))
+        blue.send_fire(3, (0.36, 1.26, 0.5), (0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        self.assertEqual(srv.HIT_STRUCT.unpack(blue.recv_type(srv.MSG_HIT))[4], 1)
+        snap_chest = self.wait_state(code, lambda s: next(p["petals"] for p in s["players"] if p["id"] == "red09123") == 3)
+        chest_impact = next(i["pos"] for i in snap_chest["impacts"] if i["kind"] == "hit")
+        self.assertAlmostEqual(chest_impact[0], 0.36)
+        self.assertLess(chest_impact[2], 3.0)
+
+        # A shot above the chest volume still collides with the head.
+        red.send_pose(3, (0.0, 1.6, 3.0), tuple(identity))
+        self.wait_state(code, lambda s: any(p["id"] == "red09123" and not p["shieldActive"] for p in s["players"]))
+        blue.send_fire(4, (0.15, 1.9, 0.5), (0.0, 0.0, 1.0), charged=0, team=srv.TEAM_BLUE)
+        self.assertEqual(srv.HIT_STRUCT.unpack(blue.recv_type(srv.MSG_HIT))[4], 1)
+        snap_head = self.wait_state(code, lambda s: next(p["petals"] for p in s["players"] if p["id"] == "red09123") == 2)
+        self.assertTrue(any(i["kind"] == "hit" and i["pos"][1] == 1.9 for i in snap_head["impacts"]))
+
+    # 45. MSG_TRACKING (0x15) Shared Anchor Publish/Locate, Auto-PAUSE Clock Freeze & Resume Shift
+    def test_msg_tracking_0x15_shared_anchor_pause_and_resume(self) -> None:
+        self.assertEqual(srv.MSG_CLIENT_ANNOUNCE, 0x14)
+        self.assertEqual(srv.MSG_TRACKING, 0x15)
+
+        code = "7281"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        blue_key = uuid.uuid4().hex
+        red_key = uuid.uuid4().hex
+        blue = self.make_client("pico0001", "蓝方头显", "PICO", session_key=blue_key)
+        red = self.make_client("pico0002", "红方头显", "PICO", session_key=red_key)
+        anchor = str(uuid.uuid4())
+
+        for i, client in enumerate((blue, red)):
+            client.join(code, i)
+            client.recv_json(srv.MSG_ROOM_STATE)
+            client.send_pose(1, (0.0, 1.6, float(i)), (0.0, 0.0, 0.0, 1.0))
+
+        # Second PICO cannot publish anchor (only first non-bot PICO can)
+        red.tracking(str(uuid.uuid4()), True, publish=True)
+        time.sleep(0.08)
+        self.assertEqual(self.wait_state(code, lambda s: True)["anchorId"], "")
+
+        # First PICO publishes shared anchor -> room.anchorId set
+        blue.tracking(anchor, True, publish=True)
+        st_pub = self.wait_state(code, lambda s: s["anchorId"] == anchor)
+        self.assertEqual(st_pub["anchorOwnerId"], "pico0001")
+        self.assertTrue(next(p["located"] for p in st_pub["players"] if p["id"] == "pico0001"))
+        self.assertFalse(next(p["located"] for p in st_pub["players"] if p["id"] == "pico0002"))
+
+        # Wrong anchor UUID on red keeps red unlocated and blocks /start with 409
+        red.tracking(str(uuid.uuid4()), True)
+        time.sleep(0.05)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
+
+        # Matching anchor UUID on red marks red located -> /start returns 200
+        red.tracking(anchor, True)
+        self.wait_state(code, lambda s: s["canStart"])
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        self.wait_state(code, lambda s: s["state"] == "PLAYING")
+
+        # Set a pending invuln_until & respawn_at to verify pause-duration shift on resume
+        with self.server.lock:
+            room = self.server.rooms[code]
+            base_now = time.monotonic()
+            room.players["pico0001"].invuln_until = base_now + 2.0
+            room.players["pico0002"].alive = False
+            room.players["pico0002"].respawn_at = base_now + 5.0
+            orig_invuln = room.players["pico0001"].invuln_until
+            orig_respawn = room.players["pico0002"].respawn_at
+
+        # Red loses tracking -> match enters PAUSED and freezes timeLeft
+        red.tracking("", False)
+        paused = self.wait_state(code, lambda s: s["state"] == "PAUSED")
+        self.assertTrue(paused["paused"])
+        self.assertFalse(next(p["located"] for p in paused["players"] if p["id"] == "pico0002"))
+        time.sleep(0.22)
+        still_paused = self.wait_state(code, lambda s: s["state"] == "PAUSED")
+        self.assertEqual(still_paused["timeLeft"], paused["timeLeft"])
+
+        # Reconnect red from a new UDP port with matching sessionKey + re-locate -> resumes PLAYING!
+        rejoined = self.make_client(red.client_id, red.name, "PICO", session_key=red_key)
+        rejoined.join(code)
+        rejoined.recv_json(srv.MSG_ROOM_STATE)
+        blue.tracking(anchor, True)
+        blue.send_pose(2, (0.0, 1.6, 0.0), (0.0, 0.0, 0.0, 1.0))
+        rejoined.tracking(anchor, True)
+        rejoined.send_pose(2, (0.0, 1.6, 1.0), (0.0, 0.0, 0.0, 1.0))
+        resumed = self.wait_state(code, lambda s: s["state"] == "PLAYING")
+        self.assertFalse(resumed["paused"])
+        self.assertTrue(next(p["located"] for p in resumed["players"] if p["id"] == "pico0002"))
+        self.assertLessEqual(resumed["timeLeft"], paused["timeLeft"])
+        with self.server.lock:
+            self.assertGreater(self.server.rooms[code].players["pico0001"].invuln_until, orig_invuln + 0.15)
+            self.assertGreater(self.server.rooms[code].players["pico0002"].respawn_at, orig_respawn + 0.15)
+
+    # 46. sessionKey Hijack Protection & RoomError for Started/Missing Rooms
+    def test_session_key_hijack_protection_and_room_error(self) -> None:
+        code = "7399"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        legit_key = uuid.uuid4().hex
+        legit = self.make_client("sec00001", "LegitPICO", "PICO", session_key=legit_key)
+        legit.join(code, team=srv.TEAM_BLUE)
+        legit.recv_json(srv.MSG_ROOM_STATE)
+        legit_addr = legit.sock.getsockname()
+
+        # Hijacker with wrong sessionKey is silently rejected
+        hijack_wrong = self.make_client("sec00001", "EvilName", "PC", session_key=uuid.uuid4().hex)
+        hijack_wrong.join(code, team=srv.TEAM_RED)
+        hijack_wrong.expect_no_type(srv.MSG_ROOM_STATE, duration=0.2)
+
+        # Hijacker omitting sessionKey is also rejected
+        hijack_empty = self.make_client("sec00001", "EvilEmpty", "PC", session_key=None)
+        hijack_empty.join(code, team=srv.TEAM_RED)
+        hijack_empty.expect_no_type(srv.MSG_ROOM_STATE, duration=0.2)
+
+        # Spoofed switch_team / leave / tracking from hijacker socket are rejected
+        hijack_wrong.switch_team(srv.TEAM_RED)
+        hijack_wrong.tracking(str(uuid.uuid4()), True, publish=True)
+        hijack_wrong.leave()
+        time.sleep(0.1)
+
+        with self.server.lock:
+            p = self.server.rooms[code].players["sec00001"]
+            self.assertEqual(p.name, "LegitPICO")
+            self.assertEqual(p.team, srv.TEAM_BLUE)
+            self.assertEqual(p.addr, legit_addr)
+            self.assertEqual(self.server.rooms[code].anchor_id, "")
+
+        # Matching sessionKey from a new socket succeeds
+        reconn = self.make_client("sec00001", "LegitPICO", "PICO", session_key=legit_key)
+        reconn.join(code, team=srv.TEAM_BLUE)
+        rs = reconn.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(rs["code"], code)
+        with self.server.lock:
+            self.assertEqual(self.server.rooms[code].players["sec00001"].addr, reconn.sock.getsockname())
+
+        # Start match -> new outsider joining already-started room gets RoomError
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        late = self.make_client("late0001", "LatePC", "PC", session_key=uuid.uuid4().hex)
+        late.join(code)
+        late_err = late.recv_json(srv.MSG_ROOM_STATE)
+        self.assertIn("已开始", late_err.get("error", ""))
+
+    # 47. Windows LAN Discovery (os.name == "nt") Fallback & Per-Adapter Beacon Broadcast
+    def test_windows_discovery_broadcast_and_lan_fallback(self) -> None:
+        with patch.object(srv.os, "name", "nt"):
+            with patch.object(srv.socket, "gethostbyname_ex", return_value=("HOST", [], ["127.0.0.1", "169.254.1.9", "192.168.50.12", "10.0.0.8"])):
+                lan_ips, _ = srv.discover_lan_interfaces()
+        self.assertIn("192.168.50.12", lan_ips)
+        self.assertIn("10.0.0.8", lan_ips)
+        self.assertNotIn("169.254.1.9", lan_ips)
+        self.assertLess(lan_ips.index("192.168.50.12"), lan_ips.index("10.0.0.8"))
+
+        win_srv = srv.ArenaServer(host="0.0.0.0", default_room=None, quiet=True)
+        win_srv.lan_ips = ["192.168.44.131", "192.168.43.142"]
+        win_srv.broadcast_addrs = ["255.255.255.255"]
+        with patch.object(srv.os, "name", "nt"):
+            with patch.object(srv.socket, "socket") as socket_factory:
+                win_srv._send_discovery_beacon()
+        sender = socket_factory.return_value.__enter__.return_value
+        self.assertEqual(sender.bind.call_args_list, [call(("192.168.44.131", 0)), call(("192.168.43.142", 0))])
+        self.assertEqual(
+            sender.sendto.call_args_list,
+            [call(win_srv.build_discovery_beacon(), ("255.255.255.255", win_srv.discovery_port))] * 2,
+        )
+
+    # 48. Desktop-Only & Bot-Only Rooms Never Falsely Stall in PAUSED
+    def test_desktop_and_bot_only_rooms_do_not_pause(self) -> None:
+        code = "7455"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code, "demoCount": 1})[0], 201)
+        pc = self.make_client("desk7455", "DesktopPC", "PC", session_key=uuid.uuid4().hex)
+        pc.join(code, team=srv.TEAM_BLUE)
+        pc.recv_json(srv.MSG_ROOM_STATE)
+
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        # Simulate PC going quiet past TRACKING_TIMEOUT_SEC (2.5s) -> room with no PICO still stays PLAYING
+        with self.server.lock:
+            room = self.server.rooms[code]
+            room.players["desk7455"].last_seen = time.monotonic() - (srv.TRACKING_TIMEOUT_SEC + 1.0)
+            self.server._tick_room(room, 0.033, time.monotonic())
+            self.assertEqual(room.state, srv.STATE_PLAYING)
+        snap = self.wait_state(code, lambda s: s["state"] == "PLAYING")
+        self.assertFalse(snap["paused"])
+
+    # 49. Protocol V3: 0x05 PING / 0x06 PONG RTT + 0x04 POSE_BATCH Snapshot Delivery
+    def test_v3_pose_batch_and_rtt_ping_pong(self) -> None:
+        code = "7501"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        c1 = self.make_client("v3p00001", "V3-Blue", "PICO")
+        c2 = self.make_client("v3p00002", "V3-Red", "PICO")
+        c1.send_ctrl(srv.MSG_JOIN_ROOM, {"id": c1.client_id, "name": c1.name, "device": "PICO", "code": code, "team": 0, "proto": 3})
+        c2.send_ctrl(srv.MSG_JOIN_ROOM, {"id": c2.client_id, "name": c2.name, "device": "PICO", "code": code, "team": 1, "proto": 3})
+        c1.recv_json(srv.MSG_ROOM_STATE)
+        c2.recv_json(srv.MSG_ROOM_STATE)
+
+        # PING -> PONG with RTT reporting & default fpv_demand == 0
+        c1.sock.sendto(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, 123456, 7, 18), c1.server_addr)
+        pong = c1.recv_type(srv.MSG_PONG, timeout=1.0)
+        self.assertEqual(len(pong), srv.PONG_STRUCT.size)
+        mtype, echoed_ms, pseq, srv_ms, demand, tfps = srv.PONG_STRUCT.unpack(pong)
+        self.assertEqual(mtype, srv.MSG_PONG)
+        self.assertEqual(echoed_ms, 123456)
+        self.assertEqual(pseq, 7)
+        self.assertGreaterEqual(srv_ms, 0)
+        self.assertEqual(demand, 0)
+        self.assertEqual(tfps, 0)
+
+        # Verify rttMs surfaced in spectator state
+        st, _, raw = self.http_req("GET", f"/api/state?code={code}")
+        self.assertEqual(st, 200)
+        p1_dto = next(p for p in json.loads(raw.decode("utf-8"))["players"] if p["id"] == c1.client_id)
+        self.assertAlmostEqual(p1_dto["rttMs"], 18.0, places=1)
+
+        # Send pose from c1 -> c2 receives batched 0x04 POSE_BATCH instead of raw 0x01 POSE
+        c1.send_pose(seq=10, head_pos=(0.75, 1.55, -0.5), head_rot=(0.0, 0.0, 0.0, 1.0))
+        batch_pkt = c2.recv_type(srv.MSG_POSE_BATCH, timeout=1.0)
+        b_type, b_srv_ms, b_count = srv.POSE_BATCH_HEADER_STRUCT.unpack_from(batch_pkt, 0)
+        self.assertEqual(b_type, srv.MSG_POSE_BATCH)
+        self.assertEqual(b_count, 1)
+        self.assertEqual(len(batch_pkt), srv.POSE_BATCH_HEADER_STRUCT.size + srv.POSE_ENTRY_STRUCT.size)
+        entry = srv.POSE_ENTRY_STRUCT.unpack_from(batch_pkt, srv.POSE_BATCH_HEADER_STRUCT.size)
+        self.assertEqual(srv.normalize_client_id(entry[1]), c1.client_id)
+        self.assertEqual(entry[2], 10)
+        self.assertAlmostEqual(entry[3], 0.75, places=3)
+
+    # 50. Protocol V3: Timestamped 44B FIRE + Staggered Redundant Delivery for FIRE/HIT
+    def test_v3_timestamped_fire_and_staggered_hit_redundancy(self) -> None:
+        code = "7502"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        c1 = self.make_client("v3f00001", "V3-Atk", "PC")
+        c2 = self.make_client("v3f00002", "V3-Vic", "PC")
+        c1.send_ctrl(srv.MSG_JOIN_ROOM, {"id": c1.client_id, "name": c1.name, "device": "PC", "code": code, "team": 0, "proto": 3})
+        c2.send_ctrl(srv.MSG_JOIN_ROOM, {"id": c2.client_id, "name": c2.name, "device": "PC", "code": code, "team": 1, "proto": 3})
+        c1.recv_json(srv.MSG_ROOM_STATE)
+        c2.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+
+        c2.send_pose(seq=1, head_pos=(0.0, 1.5, 2.0), head_rot=(0.0, 1.0, 0.0, 0.0))
+        time.sleep(0.03)
+        c1.send_fire(seq=1, origin=(0.0, 1.5, 0.0), direction=(0.0, 0.0, 1.0), charged=False, team=0)
+
+        # V3 peer receives 44-byte FIRE (40B base + 4B uint32 server_ms) AND staggered redundant retry ~16ms later
+        fire1 = c2.recv_type(srv.MSG_FIRE, timeout=1.0)
+        fire2 = c2.recv_type(srv.MSG_FIRE, timeout=1.0)
+        self.assertEqual(len(fire1), srv.FIRE_STRUCT.size + srv.FIRE_TS_STRUCT.size)
+        self.assertEqual(fire1, fire2)
+
+        # Authoritative hit also delivers staggered retry to V3 clients
+        hit1 = c2.recv_type(srv.MSG_HIT, timeout=1.0)
+        hit2 = c2.recv_type(srv.MSG_HIT, timeout=1.0)
+        self.assertEqual(hit1, hit2)
+        self.assertEqual(srv.HIT_STRUCT.unpack(hit1)[4], 1)
+
+    # 51. On-Demand FPV Watch Push (0x23 FPV_CTRL) & ETag/If-None-Match 304 Not Modified
+    def test_on_demand_fpv_watch_and_etag_304(self) -> None:
+        cid = "fpvdem01"
+        cli = self.make_client(cid, "PICO-Demand", "PICO")
+        cli.send_ctrl(
+            srv.MSG_CLIENT_ANNOUNCE,
+            {"id": cid, "name": "PICO-Demand", "device": "PICO", "proto": 3, "appState": "Playing"},
+        )
+        ctrl0 = cli.recv_type(srv.MSG_FPV_CTRL, timeout=1.0)
+        self.assertEqual(srv.FPV_CTRL_STRUCT.unpack(ctrl0), (srv.MSG_FPV_CTRL, 0, 0))
+
+        # Director starts watching -> immediate UDP push wakes headset at level 2 (10fps)
+        st, _, raw = self.http_req("POST", "/api/fpv-watch", {"ids": [cid], "level": 2, "exclusive": True})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["watching"][cid], 2)
+        ctrl1 = cli.recv_type(srv.MSG_FPV_CTRL, timeout=1.0)
+        self.assertEqual(srv.FPV_CTRL_STRUCT.unpack(ctrl1), (srv.MSG_FPV_CTRL, 2, 10))
+
+        # Director stops watching -> immediate UDP push turns headset FPV off (level 0)
+        st_off, _, _ = self.http_req("POST", "/api/fpv-watch", {"ids": [], "level": 0, "exclusive": True})
+        self.assertEqual(st_off, 200)
+        ctrl2 = cli.recv_type(srv.MSG_FPV_CTRL, timeout=1.0)
+        self.assertEqual(srv.FPV_CTRL_STRUCT.unpack(ctrl2), (srv.MSG_FPV_CTRL, 0, 0))
+
+        # Upload JPEG -> GET returns ETag -> second GET with If-None-Match returns 304 empty body
+        jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        st_up, _, _ = self.http_req_raw("POST", f"/api/fpv/{cid}", jpg, {"Content-Type": "image/jpeg"})
+        self.assertEqual(st_up, 200)
+        st_g1, hdrs1, body1 = self.http_req_raw("GET", f"/api/fpv/{cid}.jpg")
+        self.assertEqual(st_g1, 200)
+        self.assertEqual(body1, jpg)
+        etag = hdrs1.get("etag")
+        self.assertTrue(etag)
+        st_g2, _, body2 = self.http_req_raw("GET", f"/api/fpv/{cid}.jpg", headers={"If-None-Match": etag})
+        self.assertEqual(st_g2, 304)
+        self.assertEqual(body2, b"")
+
+    # 52. Lag-Compensated Hit Detection Rewinds Moving Target by Shooter Half-RTT
+    def test_lag_compensated_hit_on_moving_target(self) -> None:
+        code = "7504"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        atk = self.make_client("lc_atk01", "Atk", "PC")
+        vic = self.make_client("lc_vic01", "Vic", "PC")
+        atk.join(code, team=0)
+        vic.join(code, team=1)
+        atk.recv_json(srv.MSG_ROOM_STATE)
+        vic.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+
+        # Combined one-way delays can rewind up to 400ms.
+        with self.server.lock:
+            room = self.server.rooms[code]
+            p_atk = room.players["lc_atk01"]
+            p_vic = room.players["lc_vic01"]
+            p_atk.rtt_ms = 800.0
+            now = time.monotonic()
+            p_vic.head_pos = [0.0, 1.5, 2.0]
+            p_vic.pose_history.clear()
+            p_vic.record_pose_history(now - .42)
+            p_vic.record_pose_history(now - .40)
+            p_vic.head_pos = [2.2, 1.5, 2.0]
+            p_vic.record_pose_history(now - .10)
+            p_vic.record_pose_history(now)
+            orb = room.spawn_orb(p_atk, [0.0, 1.5, 1.6], [0.0, 0.0, 1.0], False, srv.TEAM_BLUE, lag_comp_sec=0.4)
+            hit_changed = self.server._tick_orbs(room, 0.04, now)
+            self.assertTrue(hit_changed, "Lag-compensated orb should register hit at target's 400ms-ago position")
+            self.assertEqual(p_vic.petals, room.rules.max_petals - 1)
+            self.assertIsNotNone(orb)
+
+    def test_waiting_bot_team_slots_and_real_anchor_gate(self) -> None:
+        code = "7622"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        pico = self.make_client("pico7622", "Pico", "PICO")
+        pico.join(code, team=0)
+        pico.recv_json(srv.MSG_ROOM_STATE)
+        base = f"/api/rooms/{code}"
+        st, _, raw = self.http_req("POST", base + "/bots", {"action": "fill"})
+        self.assertEqual(st, 200)
+        snap = json.loads(raw)
+        self.assertEqual(snap["spawned"], 5)
+        self.assertFalse(snap["canStart"])
+        self.assertEqual(sum(p["located"] for p in snap["players"] if p["isBot"]), 5)
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
+        st, _, raw = self.http_req("POST", base + "/bots", {"action": "remove", "team": 1})
+        self.assertEqual(st, 200)
+        self.assertEqual([p["team"] for p in json.loads(raw)["players"]].count(1), 2)
+        self.assertEqual(self.http_req("POST", base + "/bots", {"action": "add", "team": 0})[0], 200)
+        self.assertEqual(self.http_req("POST", base + "/bots", {"action": "add", "team": True})[0], 400)
+        st, _, raw = self.http_req("POST", base + "/bots", {"action": "clear"})
+        self.assertEqual(st, 200)
+        self.assertEqual([p["id"] for p in json.loads(raw)["players"]], ["pico7622"])
+
+    def test_bot_shield_and_overdrive_use_match_authority(self) -> None:
+        from unittest.mock import patch
+
+        room = srv.ArenaRoom("AI22")
+        now = time.monotonic()
+        blue = room.spawn_demo_bot(now, team=srv.TEAM_BLUE)
+        red = room.spawn_demo_bot(now, team=srv.TEAM_RED)
+        room.start_match(countdown=0)
+        room.combat_v4 = True
+        blue.bot_next_fire = red.bot_next_fire = now + 5
+        red.head_pos = [0, 1.60, 3.20]
+        red.bot_home_x, red.bot_home_z = 0, 3.20
+        room.spawn_orb(blue, [0, 1.24, 2.35], [0, 0, 1], False, srv.TEAM_BLUE)
+        with patch.object(srv.random, "random", return_value=0.0):
+            self.server._tick_demo_bots(room, .01, now, [])
+        self.assertTrue(red.shield_active)
+        self.assertEqual(red.shield_raised_at, now)
+        self.server._tick_orbs(room, .02, now + .02, [])
+        self.assertEqual(red.parries, 1)
+        self.assertEqual(red.shield_hp, red.max_shield_hp)
+        self.assertEqual(red.energy, 30)
+        red.energy = 100
+        self.server._tick_demo_bots(room, .01, now + .03, [])
+        self.assertEqual(red.energy, 0)
+        self.assertAlmostEqual(red.overdrive_until - (now + .03), 6.0)
+        self.assertTrue(any(e["kind"] == "overdrive" and e["actorId"] == red.client_id for e in room.events))
+
+    def test_golden_point_expiry_preserves_draw_and_respawn_cap(self) -> None:
+        room = srv.ArenaRoom("OT22", srv.RoomRules())
+        blue = room.spawn_demo_bot(time.monotonic(), team=srv.TEAM_BLUE)
+        red = room.spawn_demo_bot(time.monotonic(), team=srv.TEAM_RED)
+        room.start_match(countdown=0)
+        room.combat_v4 = True
+        room.time_left = .01
+        now = time.monotonic()
+        red.alive, red.petals, red.respawn_at = False, 0, now + .3
+        self.server._tick_room(room, .02, now, [])
+        self.assertTrue(room.overtime)
+        self.assertEqual((room.time_left, blue.petals, red.petals), (20, 1, 0))
+        self.server._tick_room(room, .31, now + .31, [])
+        self.assertTrue(red.alive)
+        self.assertEqual(red.petals, 1)
+        self.assertGreater(blue.energy, 0)
+        room.time_left = .01
+        self.server._tick_room(room, .02, now + .33, [])
+        self.assertEqual((room.state, room.winner, room.decisive_ko), (srv.STATE_SUMMARY, -1, False))
+
+    # 53. Concurrency Stress: 4 Concurrent 30FPS SSE Viewers + 6-Player 60Hz UDP Stay Low Latency
+    def test_shared_sse_cache_and_low_udp_rtt_under_load(self) -> None:
+        code = "7505"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code, "demoCount": 4})[0], 201)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+
+        stop_sse = threading.Event()
+        sse_counts = [0, 0, 0, 0]
+
+        def _sse_worker(idx: int) -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3.0)
+            try:
+                conn.request("GET", f"/api/stream?code={code}")
+                resp = conn.getresponse()
+                while not stop_sse.is_set() and sse_counts[idx] < 12:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    if line.startswith(b"data: "):
+                        sse_counts[idx] += 1
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=_sse_worker, args=(i,), daemon=True) for i in range(4)]
+        for t in threads:
+            t.start()
+
+        probe = self.make_client("rtt_prb1", "Probe", "PC")
+        probe.send_ctrl(srv.MSG_JOIN_ROOM, {"id": probe.client_id, "name": "Probe", "device": "PC", "code": code, "proto": 3})
+        probe.recv_json(srv.MSG_ROOM_STATE)
+
+        rtts_ms: List[float] = []
+        for seq in range(1, 21):
+            t0 = time.monotonic()
+            probe.sock.sendto(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, seq * 10, seq, 0), probe.server_addr)
+            probe.recv_type(srv.MSG_PONG, timeout=1.0)
+            rtts_ms.append((time.monotonic() - t0) * 1000.0)
+            time.sleep(0.01)
+
+        stop_sse.set()
+        for t in threads:
+            t.join(timeout=2.0)
+
+        rtts_ms.sort()
+        p95_ms = rtts_ms[int(len(rtts_ms) * 0.95) - 1]
+        self.assertLess(p95_ms, 25.0, f"UDP p95 RTT under 4 concurrent SSE viewers too high: {p95_ms:.2f}ms")
+        self.assertTrue(all(c >= 5 for c in sse_counts), f"All 4 SSE viewers should stream smoothly: {sse_counts}")
+
+    # 54. PICO 4 Ultra Enterprise Wi-Fi 7 Telemetry + Host NIC Diagnostics
+    def test_wifi_telemetry_and_server_net_diagnostics(self) -> None:
+        cli = self.make_client("pico7w01", "PICO-4UE-1", "PICO")
+        cli.send_ctrl(
+            srv.MSG_CLIENT_ANNOUNCE,
+            {
+                "id": cli.client_id,
+                "name": "PICO-4UE-1",
+                "device": "PICO",
+                "appState": "Playing",
+                "proto": 3,
+                "rttMs": 2.4,
+                "wifiFreqMhz": 6175,
+                "wifiRssi": -48,
+                "wifiLinkMbps": 2400,
+                "wifiStd": 8,
+            },
+        )
+        time.sleep(0.08)
+
+        st_dev, _, raw_dev = self.http_req("GET", "/api/devices")
+        self.assertEqual(st_dev, 200)
+        devs = json.loads(raw_dev.decode("utf-8"))["devices"]
+        me = next((d for d in devs if d["id"] == cli.client_id), None)
+        self.assertIsNotNone(me)
+        self.assertEqual(me["wifiFreqMhz"], 6175)
+        self.assertEqual(me["wifiBand"], "6GHz")
+        self.assertEqual(me["wifiRssi"], -48)
+        self.assertEqual(me["wifiLinkMbps"], 2400)
+        self.assertEqual(me["wifiStd"], 8)
+        self.assertEqual(me["wifiStdLabel"], "Wi-Fi 7")
+        self.assertAlmostEqual(me["rttMs"], 2.4, places=1)
+
+        st_info, _, raw_info = self.http_req("GET", "/api/info")
+        self.assertEqual(st_info, 200)
+        info = json.loads(raw_info.decode("utf-8"))
+        self.assertIn("serverNet", info)
+        self.assertIn("media", info)
+        self.assertIn("isWireless", info["serverNet"])
+        self.assertIn("ready", info["media"])
+
+    # 55. Fallback ffmpeg Cast Bridge Is Strictly On-Demand (Zero Idle Wi-Fi Pull)
+    def test_fallback_cast_worker_is_strictly_on_demand(self) -> None:
+        cid = "picoidl1"
+        st, _, raw = self.http_req(
+            "POST",
+            f"/api/fpv/{cid}/cast",
+            {"castUrl": "http://192.168.10.21:8080/cast", "rtmpUrl": "rtmp://192.168.10.21:1935/live/vr"},
+        )
+        self.assertEqual(st, 200)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertFalse(body["mediaMtxReady"])
+        # Because nobody is watching FPV, fallback ffmpeg worker must NOT be spawned
+        with self.server._cast_lock:
+            self.assertNotIn(cid, self.server._cast_workers)
+
+    # 56. Embedded MediaMTX Zero-Transcoding Integration: Dynamic Path + Sideline + Live RTMP->WHEP
+    def test_mediamtx_end_to_end_path_sync_and_whep_proxy(self) -> None:
+        mtx_bin = srv._MediaMtxManager.find_binary()
+        if not mtx_bin:
+            self.skipTest("MediaMTX binary not installed")
+
+        mtx_srv = srv.ArenaServer(
+            host="127.0.0.1",
+            http_port=0,
+            udp_port=0,
+            discovery_port=0,
+            default_room="7601",
+            quiet=True,
+            enable_mediamtx=True,
+            mediamtx_ephemeral_ports=True,
+        )
+        mtx_srv.broadcast_addrs = ["127.0.0.1"]
+        pub_proc: Optional[subprocess.Popen[bytes]] = None
+        try:
+            mtx_srv.start()
+            self.assertIsNotNone(mtx_srv._mediamtx)
+            assert mtx_srv._mediamtx is not None
+            self.assertTrue(mtx_srv._mediamtx.is_running())
+
+            def req(method: str, path: str, body: Any = None, content_type: str = "application/json") -> Tuple[int, Dict[str, str], bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", mtx_srv.http_port, timeout=8.0)
+                try:
+                    hdrs: Dict[str, str] = {}
+                    raw_b: Optional[bytes] = None
+                    if body is not None:
+                        hdrs["Content-Type"] = content_type
+                        raw_b = body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode("utf-8")
+                    conn.request(method, path, body=raw_b, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+                finally:
+                    conn.close()
+
+            st_i, _, raw_i = req("GET", "/api/info")
+            self.assertEqual(st_i, 200)
+            info = json.loads(raw_i.decode("utf-8"))
+            self.assertTrue(info["media"]["ready"])
+            rtmp_port = info["media"]["rtmpPort"]
+            self.assertGreater(rtmp_port, 0)
+
+            # Sideline external camera source validation & registration
+            st_bad, _, _ = req("POST", "/api/sideline/source", {"url": "file:///etc/passwd"})
+            self.assertEqual(st_bad, 400)
+            st_side, _, raw_side = req("POST", "/api/sideline/source", {"url": f"rtmp://127.0.0.1:{rtmp_port}/extcam"})
+            self.assertEqual(st_side, 200)
+            self.assertEqual(json.loads(raw_side.decode("utf-8"))["whepUrl"], "/api/whep/sideline")
+
+            # Register a PICO Enterprise headset RTMP stream -> zero-transcoding MediaMTX path (no ffmpeg worker!)
+            cid = "picoent1"
+            src_rtmp = f"rtmp://127.0.0.1:{rtmp_port}/pico_src_1"
+            st_c, _, raw_c = req("POST", f"/api/fpv/{cid}/cast", {"castUrl": "http://127.0.0.1:8080/c", "rtmpUrl": src_rtmp})
+            self.assertEqual(st_c, 200)
+            cdata = json.loads(raw_c.decode("utf-8"))
+            self.assertTrue(cdata["mediaMtxReady"])
+            self.assertEqual(cdata["whepUrl"], f"/api/whep/{cid}")
+            with mtx_srv._cast_lock:
+                self.assertEqual(len(mtx_srv._cast_workers), 0, "MediaMTX mode must not spawn ffmpeg workers")
+
+            # Live end-to-end zero-transcoding verification if ffmpeg with libopenh264 is available
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                pub_proc = subprocess.Popen(
+                    [
+                        ffmpeg_bin,
+                        "-nostdin",
+                        "-loglevel", "error",
+                        "-re",
+                        "-f", "lavfi",
+                        "-i", "testsrc=size=320x180:rate=15",
+                        "-t", "15",
+                        "-pix_fmt", "yuv420p",
+                        "-vcodec", "libopenh264",
+                        "-b:v", "400k",
+                        "-g", "15",
+                        "-an",
+                        "-f", "flv",
+                        src_rtmp,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                # Wait until synthetic RTMP publisher is online in MediaMTX before triggering on-demand WHEP pull
+                pub_ready = False
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    st_p, raw_p = mtx_srv._mediamtx._api_json("GET", "/v3/paths/get/pico_src_1")
+                    if st_p == 200 and b'"ready":true' in raw_p.replace(b" ", b""):
+                        pub_ready = True
+                        break
+                    time.sleep(0.15)
+                self.assertTrue(pub_ready, "Synthetic RTMP publisher failed to come online in MediaMTX")
+                # Minimal valid WebRTC recvonly H.264 SDP Offer for WHEP handshake
+                sdp_offer = (
+                    "v=0\r\n"
+                    "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n"
+                    "s=-\r\n"
+                    "t=0 0\r\n"
+                    "a=group:BUNDLE 0\r\n"
+                    "a=msid-semantic: WMS\r\n"
+                    "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+                    "c=IN IP4 0.0.0.0\r\n"
+                    "a=rtcp:9 IN IP4 0.0.0.0\r\n"
+                    "a=ice-ufrag:pico\r\n"
+                    "a=ice-pwd:picoarenalocaltestpassword1234\r\n"
+                    "a=ice-options:trickle\r\n"
+                    "a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n"
+                    "a=setup:actpass\r\n"
+                    "a=mid:0\r\n"
+                    "a=recvonly\r\n"
+                    "a=rtcp-mux\r\n"
+                    "a=rtpmap:96 H264/90000\r\n"
+                    "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n"
+                ).encode("utf-8")
+                st_w, hdrs_w, body_w = req("POST", f"/api/whep/{cid}", sdp_offer, content_type="application/sdp")
+                self.assertEqual(st_w, 201, f"WHEP handshake failed: status={st_w}, body={body_w[:200]!r}")
+                answer_text = body_w.decode("utf-8", errors="ignore")
+                self.assertIn("v=0", answer_text)
+                self.assertIn("H264", answer_text)
+                loc = hdrs_w.get("location", "")
+                self.assertTrue(loc.startswith(f"/api/whep-session/fpv_{cid}/"), f"Unexpected Location: {loc}")
+                st_del, _, _ = req("DELETE", loc)
+                self.assertIn(st_del, (200, 204))
+        finally:
+            if pub_proc is not None:
+                try:
+                    pub_proc.terminate()
+                    pub_proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        pub_proc.kill()
+                    except Exception:
+                        pass
+            mtx_srv.stop()
+
+    # 57. Offline Enterprise ArUco Marker Anchor (marker:<id>) + Printable Board Route
+    def test_offline_marker_anchor_and_printable_board(self) -> None:
+        st_b, hdrs_b, body_b = self.http_req_raw("GET", "/marker-print")
+        self.assertEqual(st_b, 200)
+        self.assertIn("text/html", hdrs_b.get("content-type", ""))
+        board_html = body_b.decode("utf-8")
+        self.assertIn("DICT_4X4_50", board_html)
+        self.assertNotIn("https://cdn", board_html)
+
+        code = "7620"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        p1 = self.make_client("picoent_a", "PICO-A", "PICO")
+        p2 = self.make_client("picoent_b", "PICO-B", "PICO")
+        p1.join(code, team=0)
+        p2.join(code, team=1)
+        p1.recv_json(srv.MSG_ROOM_STATE)
+        p2.recv_json(srv.MSG_ROOM_STATE)
+
+        # Invalid marker IDs rejected
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": -1})[0], 400)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"anchorId": "not-valid-anchor"})[0], 400)
+
+        # Referee binds room to offline marker #0 via REST -> both headsets receive anchorId='marker:0'
+        st_set, _, raw_set = self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": 0})
+        self.assertEqual(st_set, 200)
+        self.assertEqual(json.loads(raw_set.decode("utf-8"))["anchorId"], "marker:0")
+
+        # Cannot start match before both PICO headsets lock onto marker:0
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 409)
+
+        # Both headsets scan physical marker #0 and report located=True -> match can start
+        p1.tracking("marker:0", True, publish=False)
+        p2.tracking("marker:0", True, publish=False)
+        st_ready = self.wait_state(code, lambda s: bool(s["canStart"]))
+        self.assertTrue(all(p["located"] for p in st_ready["players"]))
+
+        # Clear anchor -> second PICO scanning marker:3 auto-publishes room anchor without cloud UUID
+        st_clr, _, raw_clr = self.http_req("POST", f"/api/rooms/{code}/anchor", {"anchorId": ""})
+        self.assertEqual(st_clr, 200)
+        self.assertEqual(json.loads(raw_clr.decode("utf-8"))["anchorId"], "")
+        p2.tracking("marker:3", True, publish=True)
+        st_m3 = self.wait_state(code, lambda s: s["anchorId"] == "marker:3")
+        self.assertEqual(st_m3["anchorId"], "marker:3")
+        p1.tracking("marker:3", True, publish=False)
+        self.wait_state(code, lambda s: bool(s["canStart"]))
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        # Anchor cannot be mutated while PLAYING
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": 1})[0], 409)
+
+    def test_lbe_origin_room_requires_both_headsets_to_report_the_origin(self) -> None:
+        code = "7621"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        blue = self.make_client("lbe_blue", "LBE Blue")
+        red = self.make_client("lbe_red", "LBE Red")
+        blue.join(code, team=0)
+        red.join(code, team=1)
+        self.wait_state(code, lambda s: len(s["players"]) == 2)
+
+        path = f"/api/rooms/{code}/anchor"
+        self.assertEqual(self.http_req("POST", path, {"anchorId": "lbe:other"})[0], 400)
+        status, _, body = self.http_req("POST", path, {"anchorId": " LBE:ORIGIN "})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["anchorId"], "lbe:origin")
+        self.assertEqual(self.http_req("POST", path, {"mode": "lbe"})[0], 200)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/offset", {
+            "id": "lbe_blue", "axis": "x", "step": 1,
+        })[0], 409)
+
+        blue.tracking("LBE:ORIGIN", True)
+        red.tracking("marker:0", True)
+        waiting = self.wait_state(code, lambda s: any(p["located"] for p in s["players"]))
+        self.assertEqual({p["id"]: p["located"] for p in waiting["players"]}, {
+            "lbe_blue": True,
+            "lbe_red": False,
+        })
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 409)
+
+        red.tracking("lbe:origin", True)
+        self.wait_state(code, lambda s: s["canStart"])
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        self.assertEqual(self.http_req("POST", path, {"anchorId": ""})[0], 409)
+
+    # 58. Offline YOLO11n-seg Vendor Assets, MIME Types, Traversal Guard & /api/info Status
+    def test_yolo_vendor_assets_and_info_status(self) -> None:
+        st, _, raw = self.http_req("GET", "/api/info")
+        self.assertEqual(st, 200)
+        info = json.loads(raw.decode("utf-8"))
+        yolo = info.get("yolo") or {}
+        self.assertTrue(yolo.get("ready"), f"Expected yolo.ready=True, got {yolo}")
+        self.assertEqual(yolo.get("inputWidth"), 512)
+        self.assertEqual(yolo.get("inputHeight"), 288)
+
+        st_js, hdrs_js, body_js = self.http_req_raw("GET", "/yolo_seg_camera.js")
+        self.assertEqual(st_js, 200)
+        self.assertIn("javascript", hdrs_js.get("content-type", ""))
+        self.assertIn(b"YoloSegCameraEngine", body_js)
+
+        for path, expect_mime, min_size in [
+            ("/vendor/yolo/ort.all.min.js", "javascript", 100_000),
+            ("/vendor/yolo/ort-wasm-simd-threaded.jsep.mjs", "javascript", 10_000),
+            ("/vendor/yolo/ort-wasm-simd-threaded.jsep.wasm", "application/wasm", 1_000_000),
+            ("/vendor/yolo/yolo11n-seg.onnx", "application/octet-stream", 1_000_000),
+        ]:
+            st_a, hdrs_a, body_a = self.http_req_raw("GET", path)
+            self.assertEqual(st_a, 200, f"Failed GET {path}")
+            self.assertIn(expect_mime, hdrs_a.get("content-type", ""), f"Bad MIME for {path}")
+            self.assertGreater(len(body_a), min_size, f"Unexpectedly small asset {path}")
+
+        # Path traversal & unknown asset names must be rejected cleanly
+        self.assertEqual(self.http_req_raw("GET", "/vendor/yolo/not-allowed.txt")[0], 404)
+        self.assertEqual(self.http_req_raw("GET", "/vendor/yolo/..%2Farena_server.py")[0], 404)
+
+    # 59. Markerless YOLO-Seg 6DoF + FOV + Capture-Latency Calibration API & Unity Bidirectional Sync
+    def test_sideline_yolo_markerless_calibration_api_roundtrip(self) -> None:
+        import random
+        import camera_calibrator as cc
+
+        backup = self.server.get_sideline_calibration()
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.server.sideline_calib_path = Path(temp_dir.name) / "sideline_calibration.json"
+        try:
+            self.assertEqual(self.http_req("POST", "/api/sideline/calibration", {"clear": True})[0], 200)
+
+            rng = random.Random(101)
+            w, h = 1280, 720
+            gt_pos = (4.25, 1.95, 1.15)
+            gt_pitch, gt_yaw, gt_roll, gt_fov = 11.5, -92.0, 1.5, 58.0
+            gt_delay_ms = 120.0
+            gt_crown = 0.12
+            rx, ry, rz = cc.euler_to_basis(gt_pitch, gt_yaw, gt_roll)
+            fy = 0.5 / math.tan(math.radians(gt_fov) * 0.5)
+            fx = fy / (w / h)
+
+            pose_track = []
+            for i in range(420):
+                t_ms = i * (1000.0 / 60.0)
+                t_s = t_ms / 1000.0
+                x = 1.55 * math.cos(t_s * 0.85)
+                z = 1.25 + 2.20 * math.sin(t_s * 0.68)
+                y = 1.62 + 0.10 * math.sin(t_s * 1.4)
+                pose_track.append({"tMs": round(t_ms, 2), "headPos": [x, y, z]})
+
+            observations = []
+            for i in range(84):
+                t_vid_ms = 220.0 + i * (1000.0 / 12.0)
+                t_s = (t_vid_ms - gt_delay_ms) / 1000.0
+                x = 1.55 * math.cos(t_s * 0.85)
+                z = 1.25 + 2.20 * math.sin(t_s * 0.68)
+                y = 1.62 + 0.10 * math.sin(t_s * 1.4)
+                cp = cc.project_pinhole((x, y + gt_crown, z), gt_pos, rx, ry, rz, fx, fy)
+                fp = cc.project_pinhole((x, 0.0, z), gt_pos, rx, ry, rz, fx, fy)
+                if not cp or not fp:
+                    continue
+                cu = cp[0] + rng.gauss(0, 3.0 / w)
+                cv = cp[1] + rng.gauss(0, 3.0 / h)
+                if i % 11 == 0:
+                    cv -= 55.0 / h  # raised-hand outlier
+                fu = fp[0] + rng.gauss(0, 5.0 / w)
+                fv = fp[1] + rng.gauss(0, 4.0 / h)
+                observations.append({"tMs": round(t_vid_ms, 2), "crown": [cu, cv], "foot": [fu, fv], "conf": 0.91})
+
+            st, _, raw = self.http_req("POST", "/api/sideline/calibrate", {
+                "poseTrack": pose_track,
+                "observations": observations,
+                "width": w,
+                "height": h,
+                "roomCode": "4829",
+                "anchorId": "lbe:origin",
+                "save": True,
+            })
+            self.assertEqual(st, 200)
+            res = json.loads(raw.decode("utf-8"))
+            self.assertTrue(res.get("ok"), f"Calibration failed: {res}")
+            u = res["unity"]
+            pos_err = math.dist(gt_pos, (u["posX"], u["posY"], u["posZ"]))
+            self.assertLess(pos_err, 0.20, f"Position error too large: {pos_err}m ({u})")
+            self.assertLess(abs(u["fov"] - gt_fov), 2.5, f"FOV mismatch: {u}")
+            self.assertLessEqual(abs(res["delayMs"] - gt_delay_ms), 25, f"Delay mismatch: {res['delayMs']}")
+            self.assertLess(res["rmsPx"], 10.0)
+            self.assertEqual(len(res["matrix"]), 3)
+
+            # GET /api/sideline/calibration serves persisted result to OBS & Unity SidelineAR
+            st_g, _, raw_g = self.http_req("GET", "/api/sideline/calibration")
+            self.assertEqual(st_g, 200)
+            got = json.loads(raw_g.decode("utf-8"))["calibration"]
+            self.assertIsNotNone(got)
+            self.assertEqual(got["method"], "yolo-seg-markerless")
+            self.assertEqual(got["anchorId"], "lbe:origin")
+            self.assertAlmostEqual(got["unity"]["fov"], u["fov"], places=2)
+            self.assertEqual(self.server._load_sideline_calibration(), got)
+
+            # Reverse sync: Unity posts 6DoF+FOV only -> server synthesizes matching 3x4 dashboard matrix
+            st_u, _, raw_u = self.http_req("POST", "/api/sideline/calibration", {
+                "method": "unity-sideline-ar",
+                "width": 1920,
+                "height": 1080,
+                "unity": {"posX": -4.0, "posY": 1.8, "posZ": 1.25, "pitch": 10.0, "yaw": 90.0, "roll": 0.0, "fov": 60.0},
+            })
+            self.assertEqual(st_u, 200)
+            cal_u = json.loads(raw_u.decode("utf-8"))["calibration"]
+            self.assertEqual(len(cal_u["matrix"]), 3)
+            self.assertEqual(len(cal_u["matrix"][0]), 4)
+        finally:
+            if backup is not None:
+                self.server._save_sideline_calibration(backup)
+            else:
+                self.server._clear_sideline_calibration()
+
+    # 60. Browser yolo_seg_camera.js Multi-Player Silhouette Matching Unit Test
+    def test_yolo_seg_camera_js_matching(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        js_path = Path(__file__).resolve().parent / "yolo_seg_camera.js"
+        script = f"""
+        global.window = global;
+        require({json.dumps(str(js_path))});
+        const E = global.YoloSegCameraEngine;
+        if (!E) throw new Error("YoloSegCameraEngine missing");
+        const makeMask = (cx, cy) => {{
+          const data = new Uint8ClampedArray(128 * 72 * 4);
+          for (let y = cy - 10; y <= cy + 10; y++) {{
+            for (let x = cx - 6; x <= cx + 6; x++) {{
+              if (x >= 0 && x < 128 && y >= 0 && y < 72) {{
+                data[(y * 128 + x) * 4 + 3] = 255;
+              }}
+            }}
+          }}
+          return data;
+        }};
+        const persons = [
+          {{ conf: 0.92, bboxNorm: [0.15, 0.25, 0.30, 0.80], centerNorm: [0.225, 0.52], maskSrcRect: [0, 0, 128, 72], maskImgData: makeMask(29, 37) }},
+          {{ conf: 0.89, bboxNorm: [0.68, 0.20, 0.84, 0.82], centerNorm: [0.76, 0.51], maskSrcRect: [0, 0, 128, 72], maskImgData: makeMask(97, 36) }},
+        ];
+        const players = [
+          {{ id: "blue1", chestUv: [0.23, 0.50], headUv: [0.23, 0.32] }},
+          {{ id: "red1", chestUv: [0.75, 0.52], headUv: [0.76, 0.30] }},
+          {{ id: "offscreen", chestUv: [0.50, 0.50], headUv: [0.50, 0.30] }},
+        ];
+        const m = E.matchPersonsToPlayers(persons, players);
+        if (m.get("blue1") !== persons[0]) throw new Error("blue1 mismatch");
+        if (m.get("red1") !== persons[1]) throw new Error("red1 mismatch");
+        if (m.has("offscreen")) throw new Error("offscreen should not match");
+        console.log("JS_MATCH_OK");
+        """
+        proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("JS_MATCH_OK", proc.stdout)
 
 
 if __name__ == "__main__":

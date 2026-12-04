@@ -19,6 +19,7 @@ Exact V2 Wire Protocol (Little-Endian):
     0x12 SWITCH_TEAM    (C->S)
     0x13 LIST_ROOMS     (C->S)
     0x14 CLIENT_ANNOUNCE (C->S, pre-room & in-room LAN device telemetry)
+    0x15 TRACKING       (C->S, shared spatial anchor & tracking status)
     0x20 ROOM_STATE     (S->C, on change + 2 Hz heartbeat)
     0x21 ROOM_LIST      (S->C, reply to 0x13)
     0x22 KICKED         (S->C, Director kick notification)
@@ -26,31 +27,54 @@ Exact V2 Wire Protocol (Little-Endian):
   Real-Time Gameplay Packets (UDP :47910, compact binary):
     0x01 POSE (76 bytes): <BB8si3f4fB3f4fBi
     0x02 FIRE (40 bytes): <BB8si3f3fBB
-    0x03 HIT  (18 bytes): <BB8sii
+    0x03 HIT  (18 bytes, S->C authoritative): <BB8sii
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
-import fcntl
+import hmac
 import json
 import math
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+try:
+    import camera_calibrator as _camera_calibrator
+except Exception:
+    _camera_calibrator = None  # type: ignore[assignment]
+
+YOLO_VENDOR_MIME = {
+    "ort.all.min.js": "application/javascript; charset=utf-8",
+    "ort-wasm-simd-threaded.jsep.mjs": "application/javascript; charset=utf-8",
+    "ort-wasm-simd-threaded.jsep.wasm": "application/wasm",
+    "yolo11n-seg.onnx": "application/octet-stream",
+}
+YOLO_MODEL_INPUT_W = 512
+YOLO_MODEL_INPUT_H = 288
 
 # ---------------------------------------------------------------------------
 # Protocol Constants & Binary Structs (Little-Endian)
@@ -59,20 +83,38 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_UDP_PORT = 47910
 DEFAULT_DISCOVERY_PORT = 47911
+DEFAULT_MEDIAMTX_API_PORT = 9997
+DEFAULT_MEDIAMTX_WEBRTC_PORT = 8889
+DEFAULT_MEDIAMTX_WEBRTC_UDP_PORT = 8189
+DEFAULT_MEDIAMTX_RTMP_PORT = 1935
+DEFAULT_MEDIAMTX_RTSP_PORT = 8554
+DEFAULT_MEDIAMTX_SRT_PORT = 8890
 
 MSG_POSE = 0x01
 MSG_FIRE = 0x02
 MSG_HIT = 0x03
+MSG_POSE_BATCH = 0x04
+MSG_PING = 0x05
+MSG_PONG = 0x06
+MSG_POSE_BATCH_V4 = 0x07
+MSG_FIRE_REJECT = 0x08
 
 MSG_JOIN_ROOM = 0x10
 MSG_LEAVE_ROOM = 0x11
 MSG_SWITCH_TEAM = 0x12
 MSG_LIST_ROOMS = 0x13
 MSG_CLIENT_ANNOUNCE = 0x14
+MSG_TRACKING = 0x15
+MSG_OVERDRIVE = 0x16
 
 MSG_ROOM_STATE = 0x20
 MSG_ROOM_LIST = 0x21
 MSG_KICKED = 0x22
+MSG_FPV_CTRL = 0x23
+MSG_DIRECTOR_JOIN = 0x24
+
+DIRECTOR_JOIN_TIMEOUT_SEC = 12.0
+DIRECTOR_JOIN_READY_STATES = frozenset({"Title", "ModeSelect", "OnlineRoomBrowse"})
 
 # Exact byte-verified structs:
 # 0x01 POSE: byte type, byte slot, 8s clientId, int32 seq,
@@ -81,14 +123,62 @@ MSG_KICKED = 0x22
 POSE_STRUCT = struct.Struct("<BB8si3f4fB3f4fBi")
 assert POSE_STRUCT.size == 76, f"POSE_STRUCT size mismatch: {POSE_STRUCT.size}"
 
+# 0x04 POSE_BATCH (V3 S->C): header <BIB (type, server_ms, count) + count * POSE_ENTRY_STRUCT (75B)
+POSE_BATCH_HEADER_STRUCT = struct.Struct("<BIB")
+POSE_ENTRY_STRUCT = struct.Struct("<B8si3f4fB3f4fBi")
+assert POSE_ENTRY_STRUCT.size == 75, f"POSE_ENTRY_STRUCT size mismatch: {POSE_ENTRY_STRUCT.size}"
+
 # 0x02 FIRE: byte type, byte slot, 8s clientId, int32 seq,
 #            3f origin, 3f dir, byte charged, byte team
 FIRE_STRUCT = struct.Struct("<BB8si3f3fBB")
 assert FIRE_STRUCT.size == 40, f"FIRE_STRUCT size mismatch: {FIRE_STRUCT.size}"
+FIRE_TS_STRUCT = struct.Struct("<I")
 
 # 0x03 HIT: byte type, byte attackerSlot, 8s victimId, int32 seq, int32 damage
 HIT_STRUCT = struct.Struct("<BB8sii")
 assert HIT_STRUCT.size == 18, f"HIT_STRUCT size mismatch: {HIT_STRUCT.size}"
+
+# 0x05 PING (C->S): <BII (9B) or <BIIH (11B with client measured rtt_ms)
+PING_STRUCT = struct.Struct("<BII")
+PING_RTT_STRUCT = struct.Struct("<BIIH")
+# 0x06 PONG (S->C): <BIIIBB (15B: type, client_ms, seq, server_ms, fpv_demand, target_fps)
+PONG_STRUCT = struct.Struct("<BIIIBB")
+# 0x23 FPV_CTRL (S->C): <BBB (3B: type, demand_level 0..2, target_fps)
+FPV_CTRL_STRUCT = struct.Struct("<BBB")
+
+PROTO_V2 = 2
+PROTO_V3 = 3
+PROTO_V4 = 4
+
+# V4 extensions append to legacy player pose / FIRE / HIT fields.
+HAND_STRUCT = struct.Struct("<7hBBBB")  # cm position, signed normalized quaternion, charge, fire pulse, build, tracked
+FIRE_V4_STRUCT = struct.Struct("<iff")  # originating client sequence, authoritative speed and radius
+HIT_V4_STRUCT = struct.Struct("<BBI3f")  # event kind, shield HP, shield revision and contact point
+FIRE_REJECT_STRUCT = struct.Struct("<Bi")
+HIT_BODY, HIT_BLOCK, HIT_PARRY, HIT_SHATTER, HIT_PROTECTED = range(5)
+
+SHIELD_RECHARGE_SEC = 4.0
+CROSSFIRE_SEC = 1.2
+CROSSFIRE_MAX_DOT = math.cos(math.radians(30.0))
+SHIELD_OVERLOAD_SEC = 1.8
+SHIELD_OVERLOAD_INTERVAL = 1.4
+GUARDIAN_RANGE = 2.2
+OVERDRIVE_SEC = 6.0
+OVERDRIVE_INTERVAL = 0.65
+OVERTIME_SEC = 20.0
+OVERTIME_ENERGY_PER_SEC = 12.0
+PARRY_WINDOW_SEC = 0.38
+HIT_PROTECTION_SEC = 0.35
+SHIELDED_SHOT_MULTIPLIER = 1.8
+ORB_TTL_SEC = 2.6
+CHARGED_SPEED_MULTIPLIER = 0.88
+# Rapid, Titan, Aegis, and the room's standardized profile.
+BUILD_PROFILES = (
+    (25.0, 0.14, 0.058, 0.135),
+    (15.5, 0.34, 0.098, 0.195),
+    (19.5, 0.23, 0.058, 0.135),
+    (19.5, 0.23, 0.058, 0.135),
+)
 
 MAX_PLAYERS_PER_ROOM = 6
 MAX_PLAYERS_PER_TEAM = 3
@@ -98,23 +188,44 @@ TEAM_RED = 1
 STATE_WAITING = "WAITING"
 STATE_COUNTDOWN = "COUNTDOWN"
 STATE_PLAYING = "PLAYING"
+STATE_PAUSED = "PAUSED"
 STATE_SUMMARY = "SUMMARY"
 
 DEFAULT_COUNTDOWN_SEC = 3.0
 RESPAWN_DELAY_SEC = 2.0
 SPAWN_INVULN_SEC = 1.5
+# Match the shield face and the head/chest volumes in the Unity client.
+SHIELD_BLOCK_RADIUS_M = 0.54
+CHEST_RADIUS_M = 0.48
+HEAD_RADIUS_M = 0.32
+NORMAL_ORB_RADIUS_M = 0.058
+CHARGED_ORB_RADIUS_M = 0.135
 PLAYER_TIMEOUT_SEC = 18.0
 SUMMARY_PLAYER_TIMEOUT_SEC = 45.0
+TRACKING_TIMEOUT_SEC = 2.5
 KICK_COOLDOWN_SEC = 10.0
 DEVICE_TIMEOUT_SEC = 10.0
 MAX_FPV_BYTES = 256 * 1024
 FPV_TTL_SEC = 60.0
+FPV_DEMAND_TTL_SEC = 5.0
 FPV_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+MARKER_ANCHOR_RE = re.compile(r"^marker:([0-9]{1,4})$", re.IGNORECASE)
+MEDIAMTX_PATH_RE = re.compile(r"^(sideline|fpv_[A-Za-z0-9_-]{1,32})$")
+MEDIAMTX_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+MAX_SDP_BYTES = 65536
 HTTP_BODY_TIMEOUT_SEC = 10.0
 HEARTBEAT_INTERVAL_SEC = 0.5   # 2 Hz ROOM_STATE heartbeat
 BEACON_INTERVAL_SEC = 1.0      # 1 Hz Discovery beacon
-TICK_RATE_HZ = 30.0
-SSE_INTERVAL_SEC = 1.0 / 30.0  # 30 fps Spectator stream
+PRUNE_INTERVAL_SEC = 1.0       # 1 Hz device/FPV pruning (off critical path)
+TICK_RATE_HZ = 60.0            # 60 Hz authoritative combat & V3 batched pose snapshot tick
+SSE_INTERVAL_SEC = 1.0 / 30.0  # 30 fps Spectator stream (shared cached snapshot)
+POSE_BATCH_REFRESH_SEC = 0.25  # Periodic full V3 pose refresh even when stationary
+STAGGERED_RETRY_SEC = 0.016    # 1-tick staggered redundant UDP delivery for V3 FIRE/HIT
+LAG_COMP_MAX_SEC = 0.4
+POSE_HISTORY_SEC = LAG_COMP_MAX_SEC + 2.0 / TICK_RATE_HZ
+POSE_HISTORY_MAXLEN = 32
+UDP_SOCKET_BUF_BYTES = 1024 * 1024
+UDP_DSCP_EF_TOS = 0xB8         # DSCP EF (46) -> WMM AC_VO low-latency Wi-Fi queue
 
 # HADO Court bounds (matching Unity PracticeStage.CreateRoom left-handed Y-up)
 COURT_MIN_X = -3.45
@@ -260,7 +371,7 @@ def quat_rotate_vec(q: List[float], v: Tuple[float, float, float]) -> List[float
 
 
 def discover_lan_interfaces() -> Tuple[List[str], List[str]]:
-    """Return (lan_ips, broadcast_addrs) using Linux stdlib sockets/ioctl with safe fallbacks."""
+    """Return (lan_ips, broadcast_addrs) using cross-platform stdlib sockets/ioctl with safe fallbacks."""
     lan_ips: List[str] = []
     bcasts: List[str] = ["255.255.255.255"]
 
@@ -277,10 +388,21 @@ def discover_lan_interfaces() -> Tuple[List[str], List[str]]:
     except OSError:
         pass
 
+    if os.name == "nt":
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if ip not in lan_ips and not ip.startswith(("127.", "169.254.")):
+                    lan_ips.append(ip)
+        except OSError:
+            pass
+
     # Linux ioctl interface enumeration for broadcast addresses
     SIOCGIFADDR = 0x8915
     SIOCGIFBRDADDR = 0x8919
+    interface_ips = set()
     try:
+        import fcntl
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             for _, ifname in socket.if_nameindex():
@@ -290,6 +412,7 @@ def discover_lan_interfaces() -> Tuple[List[str], List[str]]:
                 try:
                     addr_res = fcntl.ioctl(sock.fileno(), SIOCGIFADDR, ifreq)
                     ip = socket.inet_ntoa(addr_res[20:24])
+                    interface_ips.add(ip)
                     if ip and not ip.startswith("127.") and ip not in lan_ips:
                         lan_ips.append(ip)
                 except OSError:
@@ -305,6 +428,9 @@ def discover_lan_interfaces() -> Tuple[List[str], List[str]]:
             sock.close()
     except Exception:
         pass
+
+    if os.name == "posix" and interface_ips:
+        lan_ips = [ip for ip in lan_ips if ip in interface_ips]
 
     if "127.0.0.1" not in bcasts:
         bcasts.append("127.0.0.1")
@@ -328,6 +454,153 @@ def discover_lan_interfaces() -> Tuple[List[str], List[str]]:
     return lan_ips, bcasts
 
 
+def _classify_wifi_band(freq_mhz: int) -> str:
+    if freq_mhz >= 5925:
+        return "6GHz"
+    if freq_mhz >= 4900:
+        return "5GHz"
+    if freq_mhz >= 2400:
+        return "2.4GHz"
+    return ""
+
+
+def _classify_wifi_std(std: int) -> str:
+    if std == 8:
+        return "Wi-Fi 7"
+    if std == 6:
+        return "Wi-Fi 6"
+    if std == 5:
+        return "Wi-Fi 5"
+    if std == 4:
+        return "Wi-Fi 4"
+    return ""
+
+
+LBE_ORIGIN_ANCHOR_ID = "lbe:origin"
+
+
+def normalize_anchor_id(raw: Any) -> Optional[str]:
+    """Accept empty string, enterprise LBE origin ('lbe:origin'), offline ArUco marker IDs ('marker:<0..9999>'), or cloud UUID anchors."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.lower() == LBE_ORIGIN_ANCHOR_ID:
+        return LBE_ORIGIN_ANCHOR_ID
+    m = MARKER_ANCHOR_RE.match(text)
+    if m:
+        return f"marker:{int(m.group(1))}"
+    try:
+        return str(uuid.UUID(text))
+    except ValueError:
+        return None
+
+
+def inspect_server_network(lan_ips: List[str]) -> Dict[str, Any]:
+    """Detect whether the host referee PC is on wired Ethernet or Wi-Fi (LBE double-hop hazard)."""
+    primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
+    iface_name = ""
+    is_wireless = False
+    link_mbps = 0
+
+    if os.name == "posix" and Path("/sys/class/net").is_dir():
+        try:
+            import fcntl
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for entry in sorted(os.listdir("/sys/class/net")):
+                    if entry == "lo":
+                        continue
+                    try:
+                        ifreq = struct.pack("256s", entry.encode("utf-8")[:15])
+                        ip_bytes = fcntl.ioctl(sock.fileno(), 0x8915, ifreq)[20:24]  # SIOCGIFADDR
+                        if socket.inet_ntoa(ip_bytes) == primary_ip:
+                            iface_name = entry
+                            break
+                    except OSError:
+                        continue
+            finally:
+                sock.close()
+        except Exception:
+            pass
+
+        if iface_name:
+            net_dir = Path("/sys/class/net") / iface_name
+            is_wireless = (net_dir / "wireless").is_dir() or iface_name.lower().startswith(("wl", "wifi"))
+            speed_file = net_dir / "speed"
+            if speed_file.is_file():
+                try:
+                    raw_speed = int(speed_file.read_text(encoding="utf-8").strip())
+                    if raw_speed > 0:
+                        link_mbps = raw_speed
+                except Exception:
+                    pass
+
+    warning = ""
+    if is_wireless:
+        warning = "裁判服务器正通过 Wi-Fi 联网，会导致空口双跳与抖动，请改用有线网线直连路由器/AP"
+    elif link_mbps > 0 and link_mbps < 1000:
+        warning = f"服务器网口协商速率仅 {link_mbps} Mbps，建议检查网线或升级千兆/2.5G 交换机"
+
+    return {
+        "interface": iface_name or ("lan" if primary_ip != "127.0.0.1" else "loopback"),
+        "ip": primary_ip,
+        "isWireless": bool(is_wireless),
+        "linkMbps": int(link_mbps),
+        "warning": warning,
+    }
+
+
+def _allocate_local_port(preferred: int, kind: int = socket.SOCK_STREAM, allow_fallback: bool = True) -> int:
+    """Return preferred port if bindable on 0.0.0.0, else allocate a free ephemeral port."""
+    if preferred > 0:
+        sock = socket.socket(socket.AF_INET, kind)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", preferred))
+            return preferred
+        except OSError:
+            if not allow_fallback:
+                raise
+        finally:
+            sock.close()
+    sock = socket.socket(socket.AF_INET, kind)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def _allocate_rtp_rtcp_pair(preferred_even: int = 8000, allow_fallback: bool = True) -> Tuple[int, int]:
+    """Allocate an RFC 3550 (even RTP, odd RTCP = RTP + 1) UDP port pair."""
+    candidates: List[int] = []
+    if preferred_even > 0 and preferred_even % 2 == 0:
+        candidates.append(preferred_even)
+    if allow_fallback or preferred_even <= 0:
+        base = random.randrange(20000, 58000, 2)
+        candidates.extend(base + i * 2 for i in range(64))
+    for rtp_p in candidates:
+        rtcp_p = rtp_p + 1
+        s1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s1.bind(("0.0.0.0", rtp_p))
+            s2.bind(("0.0.0.0", rtcp_p))
+            return rtp_p, rtcp_p
+        except OSError:
+            continue
+        finally:
+            s1.close()
+            s2.close()
+    raise OSError("Unable to allocate an even/odd UDP RTP/RTCP port pair")
+
+
 # ---------------------------------------------------------------------------
 # Data Models
 # ---------------------------------------------------------------------------
@@ -339,6 +612,8 @@ class RoomRules:
     duration: int = 80
     orb_speed: float = 16.0
     win_ko: int = 5
+    standard_mode: bool = False
+    overtime_enabled: bool = True
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]], base: Optional["RoomRules"] = None) -> "RoomRules":
@@ -375,6 +650,8 @@ class RoomRules:
             duration=_int("duration", ref.duration, 30, 180),
             orb_speed=_flt("orbSpeed", ref.orb_speed, 8.0, 24.0),
             win_ko=_int("winKo", ref.win_ko, 3, 15),
+            standard_mode=d.get("standardMode") if isinstance(d.get("standardMode"), bool) else ref.standard_mode,
+            overtime_enabled=d["overtimeEnabled"] if isinstance(d.get("overtimeEnabled"), bool) else ref.overtime_enabled,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -384,7 +661,21 @@ class RoomRules:
             "duration": self.duration,
             "orbSpeed": self.orb_speed,
             "winKo": self.win_ko,
+            "overtimeEnabled": self.overtime_enabled,
+            "overtimeDuration": OVERTIME_SEC,
+            **({"standardMode": True} if self.standard_mode else {}),
         }
+
+
+@dataclass
+class CombatPose:
+    time: float
+    head: List[float]
+    chest: List[float]
+    shield_active: bool
+    shield_pos: List[float]
+    shield_rot: List[float]
+    shield_raised_at: float
 
 
 @dataclass
@@ -403,6 +694,28 @@ class PlayerState:
     respawn_at: float = 0.0
     invuln_until: float = 0.0
     hit_flash_until: float = 0.0
+    damage_protected_until: float = 0.0
+    shield_hp: int = 3
+    shield_revision: int = 0
+    max_shield_hp: int = 3
+    shield_broken_until: float = 0.0
+    shield_raised_at: float = -math.inf
+    shield_hold: bool = False
+    build: int = 0
+    effective_build: int = 0
+    last_fire_at: float = -math.inf
+    hand_wire: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 32767, 0, 0, 0, 0)
+    fire_pulse: int = 0
+    energy: float = 0.0
+    overdrive_until: float = 0.0
+    overload_until: float = 0.0
+    last_strike: Optional[Tuple[str, float, float, float]] = None
+    hits: int = 0
+    breaks: int = 0
+    parries: int = 0
+    saves: int = 0
+    calibration: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    calibration_revision: int = 0
 
     head_pos: List[float] = field(default_factory=lambda: [0.0, 1.60, 0.0])
     head_rot: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 1.0])
@@ -413,6 +726,15 @@ class PlayerState:
     last_pose_seq: int = -1
     last_pose_at: float = 0.0
     last_pose_gap_ms: float = 0.0
+    proto_version: int = PROTO_V2
+    rtt_ms: float = 0.0
+    pose_dirty: bool = True
+    pose_history: Deque[CombatPose] = field(
+        default_factory=lambda: collections.deque(maxlen=POSE_HISTORY_MAXLEN)
+    )
+    tracking: bool = False
+    anchor_id: str = ""
+    session_key: str = ""
     last_seen: float = field(default_factory=time.monotonic)
     bot_seq: int = 1
     bot_fire_seq: int = 1
@@ -422,8 +744,120 @@ class PlayerState:
     bot_shield_cd_until: float = 0.0
     bot_home_x: float = 0.0
     bot_home_z: float = 0.0
+    bot_charge: float = 0.0
+    bot_heavy_next: bool = False
+    bot_threat_id: int = -1
 
-    def to_protocol_dict(self) -> Dict[str, Any]:
+    def set_shield(self, requested: bool, now: float) -> None:
+        # Only a real up-edge opens a parry window. Holding through recharge still raises the shield.
+        active = requested and self.alive and self.shield_hp > 0
+        if active and not self.shield_active:
+            self.shield_raised_at = now if not self.shield_hold else -math.inf
+        self.shield_hold = requested
+        self.shield_active = active
+
+    def reset_defense(self, capacity: int) -> None:
+        self.max_shield_hp = self.shield_hp = capacity
+        self.shield_revision += 1
+        self.shield_broken_until = 0.0
+        self.shield_active = self.shield_hold = False
+        self.shield_raised_at = -math.inf
+        self.damage_protected_until = 0.0
+        self.last_fire_at = -math.inf
+        self.overload_until = 0.0
+        self.bot_charge = 0.0
+        self.bot_threat_id = -1
+        self.bot_shield_until = self.bot_shield_cd_until = 0.0
+        self.last_strike = None
+        self.pose_history.clear()
+        self.pose_dirty = True
+
+    def combat_snapshot(self, now: float) -> Dict[str, Any]:
+        return {
+            "shieldHp": self.shield_hp,
+            "shieldRevision": self.shield_revision,
+            "maxShieldHp": self.max_shield_hp,
+            "shieldRechargeIn": round(max(0.0, self.shield_broken_until - now), 3),
+            "build": self.effective_build,
+            "damageProtectionIn": round(max(0.0, self.damage_protected_until - now), 3),
+            "energy": int(self.energy),
+            "overdriveIn": round(max(0.0, self.overdrive_until - now), 3),
+            "overloadIn": round(max(0.0, self.overload_until - now), 3),
+            "hits": self.hits, "breaks": self.breaks, "parries": self.parries, "saves": self.saves,
+            "offsetX": self.calibration[0], "offsetZ": self.calibration[1], "offsetYaw": self.calibration[2],
+            "offsetRevision": self.calibration_revision,
+        }
+
+    def gain_energy(self, amount: float) -> None:
+        self.energy = min(100.0, self.energy + amount)
+
+    def normal_interval(self, now: float) -> float:
+        interval = BUILD_PROFILES[self.effective_build][1]
+        if self.shield_active:
+            interval *= SHIELDED_SHOT_MULTIPLIER
+        if now < self.overload_until:
+            interval *= SHIELD_OVERLOAD_INTERVAL
+        if now < self.overdrive_until:
+            interval *= OVERDRIVE_INTERVAL
+        return interval
+
+    def can_fire(self, now: float, charged: bool) -> bool:
+        wrong_half = self.device == "PICO" and (
+            self.head_pos[2] > COURT_MID_Z if self.team == TEAM_BLUE else self.head_pos[2] < COURT_MID_Z)
+        return (self.alive and not wrong_half and
+                (not self.shield_active if charged else now - self.last_fire_at >= self.normal_interval(now) - .010))
+
+    def combat_pose(self, now: float) -> CombatPose:
+        x, y, z = self.head_pos
+        return CombatPose(now, list(self.head_pos), [x, max(0.55, y - 0.36), z],
+                          self.shield_active, list(self.shield_pos), list(self.shield_rot), self.shield_raised_at)
+
+    def record_pose_history(self, now: float) -> None:
+        self.pose_history.append(self.combat_pose(now))
+        while self.pose_history[0].time < now - POSE_HISTORY_SEC:
+            self.pose_history.popleft()
+
+    def sample_pose_at(self, target_time: float, now: float) -> CombatPose:
+        hist = self.pose_history
+        if not hist or hist[-1].time < now - POSE_HISTORY_SEC:
+            return self.combat_pose(now)
+        if target_time >= hist[-1].time:
+            return hist[-1]
+        if target_time <= hist[0].time:
+            return hist[0]
+        prev = hist[0]
+        for cur in hist:
+            if cur.time == target_time:
+                return cur
+            if cur.time > target_time:
+                alpha = (target_time - prev.time) / (cur.time - prev.time)
+                def lerp(a: List[float], b: List[float]) -> List[float]:
+                    return [x + (y - x) * alpha for x, y in zip(a, b)]
+                dot = sum(a * b for a, b in zip(prev.shield_rot, cur.shield_rot))
+                rotation = lerp(prev.shield_rot, [-x for x in cur.shield_rot] if dot < 0.0 else cur.shield_rot)
+                return CombatPose(target_time, lerp(prev.head, cur.head), lerp(prev.chest, cur.chest),
+                                  prev.shield_active, lerp(prev.shield_pos, cur.shield_pos),
+                                  sanitize_quat(tuple(rotation)), prev.shield_raised_at)
+            prev = cur
+        return self.combat_pose(now)
+
+    def is_online(self, now: float) -> bool:
+        return self.is_bot or (now - self.last_seen) <= TRACKING_TIMEOUT_SEC
+
+    def is_located(self, room_anchor: str, now: float) -> bool:
+        if self.is_bot:
+            return True
+        if not self.is_online(now):
+            return False
+        if self.device != "PICO":
+            return True
+        if not room_anchor:
+            return True
+        pose_ok = self.last_pose_at <= 0.0 or (now - self.last_pose_at) <= TRACKING_TIMEOUT_SEC
+        return pose_ok and self.tracking and self.anchor_id == room_anchor
+
+    def to_protocol_dict(self, room_anchor: str = "", now: Optional[float] = None) -> Dict[str, Any]:
+        ts = time.monotonic() if now is None else now
         return {
             "id": self.client_id,
             "name": self.name,
@@ -433,6 +867,10 @@ class PlayerState:
             "petals": self.petals,
             "ko": self.ko,
             "alive": self.alive,
+            "online": self.is_online(ts),
+            "located": self.is_located(room_anchor, ts),
+            "isBot": self.is_bot,
+            **self.combat_snapshot(ts),
         }
 
     def to_spectator_dict(
@@ -441,6 +879,7 @@ class PlayerState:
         max_petals: int,
         has_fpv: bool = False,
         fpv_updated_ms: float = 0.0,
+        room_anchor: str = "",
     ) -> Dict[str, Any]:
         flash = 0.0
         if now < self.hit_flash_until:
@@ -470,6 +909,9 @@ class PlayerState:
             "maxPetals": max_petals,
             "ko": self.ko,
             "alive": self.alive,
+            "online": self.is_online(now),
+            "located": self.is_located(room_anchor, now),
+            "anchorId": self.anchor_id,
             "respawnIn": respawn_in,
             "invuln": invuln_in > 0.0,
             "invulnIn": invuln_in,
@@ -477,11 +919,19 @@ class PlayerState:
             "hitFlash": flash,
             "lastPoseGapMs": pose_gap_ms,
             "lastSeenMs": last_seen_ms,
+            "rttMs": round(self.rtt_ms, 1),
             "freshness": freshness,
             "hasFpv": bool(has_fpv),
             "fpvUpdatedMs": fpv_updated_ms,
             "headPos": [round(c, 3) for c in self.head_pos],
             "headRot": [round(c, 4) for c in self.head_rot],
+            **self.combat_snapshot(now),
+            "chestPos": [round(self.head_pos[0], 3), round(max(0.55, self.head_pos[1] - 0.36), 3), round(self.head_pos[2], 3)],
+            "rightHandPos": [point / 100.0 for point in self.hand_wire[:3]],
+            "rightHandRot": sanitize_quat(tuple(point / 32767.0 for point in self.hand_wire[3:7])),
+            "rightHandTracked": bool(self.hand_wire[10]),
+            "chargeRatio": self.hand_wire[7] if self.alive and not self.shield_active else 0,
+            "firePulse": self.fire_pulse,
             "shieldActive": self.shield_active,
             "shieldPos": [round(c, 3) for c in self.shield_pos],
             "shieldRot": [round(c, 4) for c in self.shield_rot],
@@ -505,8 +955,27 @@ class DeviceInfo:
     mode: str
     role: str
     last_seen: float = field(default_factory=time.monotonic)
+    udp_addr: Optional[Tuple[str, int]] = None
+    rtt_ms: float = 0.0
+    wifi_freq_mhz: int = 0
+    wifi_rssi: int = 0
+    wifi_link_mbps: int = 0
+    wifi_std: int = 0
+    director_join_token: str = ""
+    director_join_ready: bool = False
 
-    def to_dict(self, now: float, has_fpv: bool, fpv_updated_ms: float) -> Dict[str, Any]:
+    def to_dict(
+        self,
+        now: float,
+        has_fpv: bool,
+        fpv_updated_ms: float,
+        cast_url: str = "",
+        rtmp_url: str = "",
+        fpv_source: str = "",
+        cast_bridge_active: bool = False,
+        whep_url: str = "",
+        cast_mode: str = "",
+    ) -> Dict[str, Any]:
         return {
             "id": self.client_id,
             "ip": self.ip,
@@ -523,9 +992,39 @@ class DeviceInfo:
             "mode": self.mode,
             "role": self.role,
             "lastSeenMs": round(max(0.0, (now - self.last_seen) * 1000.0), 1),
-            "hasFpv": bool(has_fpv),
+            "rttMs": round(self.rtt_ms, 1),
+            "wifiFreqMhz": int(self.wifi_freq_mhz),
+            "wifiBand": _classify_wifi_band(self.wifi_freq_mhz),
+            "wifiRssi": int(self.wifi_rssi),
+            "wifiLinkMbps": int(self.wifi_link_mbps),
+            "wifiStd": int(self.wifi_std),
+            "wifiStdLabel": _classify_wifi_std(self.wifi_std),
+            "hasFpv": bool(has_fpv or whep_url),
             "fpvUpdatedMs": fpv_updated_ms,
+            "fpvSource": fpv_source or ("webrtc" if whep_url else ""),
+            "castUrl": cast_url,
+            "rtmpUrl": rtmp_url,
+            "castBridgeActive": bool(cast_bridge_active),
+            "whepUrl": whep_url,
+            "castMode": cast_mode,
+            "directorJoinSupported": bool(self.director_join_token),
+            "directorJoinReady": self.director_join_ready,
         }
+
+
+@dataclass
+class DirectorJoin:
+    request_id: str
+    room: str
+    room_ref: "ArenaRoom"
+    team: Optional[int]
+    device_token: str
+    deadline: float
+    status: str = "pending"
+    error: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"room": self.room, "team": self.team, "status": self.status, "error": self.error}
 
 
 @dataclass
@@ -535,6 +1034,445 @@ class FpvSlot:
     seq: int = 0
     updated_at: float = 0.0
     retired: bool = False
+    source: str = "unity"
+    cast_updated_at: float = 0.0
+
+
+class _PicoCastBridgeWorker:
+    """Pulls a PICO Cast RTMP/RTSP stream via ffmpeg and feeds JPEG frames into ArenaServer."""
+
+    def __init__(self, server: "ArenaServer", cid: str, stream_url: str) -> None:
+        self._server = server
+        self.cid = cid
+        self.stream_url = stream_url
+        self._stop = threading.Event()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._proc_lock = threading.Lock()
+        self.last_frame_at: float = 0.0
+        self._thread = threading.Thread(
+            target=self._run, name=f"picocast-bridge-{cid}", daemon=True
+        )
+        self._thread.start()
+
+    def is_live(self, now: float) -> bool:
+        return self.last_frame_at > 0.0 and (now - self.last_frame_at) <= 3.5
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _run(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return
+        while not self._stop.is_set():
+            cmd = [
+                ffmpeg_bin,
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-avioflags",
+                "direct",
+                "-probesize",
+                "32768",
+                "-analyzeduration",
+                "0",
+                "-i",
+                self.stream_url,
+                "-vf",
+                "scale=640:360:force_original_aspect_ratio=decrease",
+                "-r",
+                "12",
+                "-q:v",
+                "6",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-",
+            ]
+            proc: Optional[subprocess.Popen[bytes]] = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+                with self._proc_lock:
+                    if self._stop.is_set():
+                        proc.terminate()
+                        return
+                    self._proc = proc
+                assert proc.stdout is not None
+                buf = bytearray()
+                while not self._stop.is_set():
+                    chunk = proc.stdout.read(16384)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            if len(buf) > 2:
+                                del buf[:-2]
+                            break
+                        if soi > 0:
+                            del buf[:soi]
+                        eoi = buf.find(b"\xff\xd9", 2)
+                        if eoi < 0:
+                            if len(buf) > MAX_FPV_BYTES * 2:
+                                buf.clear()
+                            break
+                        jpg = bytes(buf[: eoi + 2])
+                        del buf[: eoi + 2]
+                        if 4 <= len(jpg) <= MAX_FPV_BYTES:
+                            self.last_frame_at = time.monotonic()
+                            self._server._store_fpv_frame(self.cid, jpg, source="cast")
+            except Exception:
+                pass
+            finally:
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._proc = None
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            if self._stop.wait(2.0):
+                break
+
+
+class _MediaMtxManager:
+    """Manages an embedded MediaMTX process for zero-transcoding RTMP/RTSP/SRT -> WebRTC (WHEP)."""
+
+    def __init__(
+        self,
+        log_fn: Callable[[str], None],
+        lan_ips: List[str],
+        binary_path: Optional[str] = None,
+        api_port: int = DEFAULT_MEDIAMTX_API_PORT,
+        webrtc_port: int = DEFAULT_MEDIAMTX_WEBRTC_PORT,
+        webrtc_udp_port: int = DEFAULT_MEDIAMTX_WEBRTC_UDP_PORT,
+        rtmp_port: int = DEFAULT_MEDIAMTX_RTMP_PORT,
+        rtsp_port: int = DEFAULT_MEDIAMTX_RTSP_PORT,
+        srt_port: int = DEFAULT_MEDIAMTX_SRT_PORT,
+        allow_port_fallback: bool = True,
+    ) -> None:
+        self._log = log_fn
+        self._lan_ips = list(lan_ips)
+        self._explicit_binary = binary_path or ""
+        self._req_api_port = api_port
+        self._req_webrtc_port = webrtc_port
+        self._req_webrtc_udp_port = webrtc_udp_port
+        self._req_rtmp_port = rtmp_port
+        self._req_rtsp_port = rtsp_port
+        self._req_srt_port = srt_port
+        self._allow_port_fallback = allow_port_fallback
+
+        self.api_port = 0
+        self.webrtc_port = 0
+        self.webrtc_udp_port = 0
+        self.webrtc_tcp_port = 0
+        self.rtmp_port = 0
+        self.rtsp_port = 0
+        self.rtp_port = 0
+        self.rtcp_port = 0
+        self.srt_port = 0
+        self.version = ""
+        self.binary = ""
+        self.ready = False
+
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        self._paths: Dict[str, str] = {}
+        self._sideline_source = ""
+        # Always bypass system HTTP proxy when calling local MediaMTX API/WHEP endpoints
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @classmethod
+    def find_binary(cls, explicit_path: str = "") -> str:
+        candidates: List[str] = []
+        if explicit_path:
+            candidates.append(explicit_path)
+        env_bin = os.getenv("PICOARENA_MEDIAMTX_BIN", "").strip()
+        if env_bin:
+            candidates.append(env_bin)
+        exe_name = "mediamtx.exe" if os.name == "nt" else "mediamtx"
+        here = Path(__file__).resolve().parent
+        candidates.append(str(here / "bin" / exe_name))
+        candidates.append(str(here.parent / "Server" / "bin" / exe_name))
+        for cand in candidates:
+            if cand and Path(cand).is_file():
+                return str(Path(cand).resolve())
+        found = shutil.which("mediamtx")
+        return found or ""
+
+    def start(self) -> bool:
+        bin_path = self.find_binary(self._explicit_binary)
+        if not bin_path:
+            self._log("MediaMTX binary not found (run Server/install_mediamtx.sh to enable zero-transcoding WebRTC)")
+            return False
+
+        self.binary = bin_path
+        try:
+            ver_out = subprocess.check_output([bin_path, "--version"], timeout=3.0, stderr=subprocess.STDOUT)
+            self.version = ver_out.decode("utf-8", errors="ignore").strip()[:32]
+        except Exception:
+            self.version = "unknown"
+
+        try:
+            self.api_port = _allocate_local_port(self._req_api_port, socket.SOCK_STREAM, self._allow_port_fallback)
+            self.webrtc_port = _allocate_local_port(self._req_webrtc_port, socket.SOCK_STREAM, self._allow_port_fallback)
+            self.webrtc_udp_port = _allocate_local_port(self._req_webrtc_udp_port, socket.SOCK_DGRAM, self._allow_port_fallback)
+            self.webrtc_tcp_port = _allocate_local_port(self._req_webrtc_udp_port, socket.SOCK_STREAM, self._allow_port_fallback)
+            self.rtmp_port = _allocate_local_port(self._req_rtmp_port, socket.SOCK_STREAM, self._allow_port_fallback)
+            self.rtsp_port = _allocate_local_port(self._req_rtsp_port, socket.SOCK_STREAM, self._allow_port_fallback)
+            pref_rtp = 0 if self._req_rtsp_port == 0 else 8000
+            self.rtp_port, self.rtcp_port = _allocate_rtp_rtcp_pair(pref_rtp, self._allow_port_fallback)
+            self.srt_port = _allocate_local_port(self._req_srt_port, socket.SOCK_DGRAM, self._allow_port_fallback)
+        except OSError as exc:
+            self._log(f"MediaMTX port allocation failed: {exc}")
+            return False
+
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="picoarena-mtx-")
+        cfg_path = Path(self._tmpdir.name) / "mediamtx.yml"
+        extra_hosts = [ip for ip in self._lan_ips if ip and ip != "127.0.0.1"][:4]
+        hosts_yaml = ", ".join(f'"{ip}"' for ip in extra_hosts)
+        cfg_text = (
+            "logLevel: warn\n"
+            "api: yes\n"
+            f"apiAddress: 127.0.0.1:{self.api_port}\n"
+            "rtsp: yes\n"
+            f"rtspAddress: :{self.rtsp_port}\n"
+            "rtspTransports: [udp, tcp]\n"
+            f"rtpAddress: :{self.rtp_port}\n"
+            f"rtcpAddress: :{self.rtcp_port}\n"
+            "rtmp: yes\n"
+            f"rtmpAddress: :{self.rtmp_port}\n"
+            "hls: no\n"
+            "moq: no\n"
+            "srt: yes\n"
+            f"srtAddress: :{self.srt_port}\n"
+            "webrtc: yes\n"
+            f"webrtcAddress: :{self.webrtc_port}\n"
+            "webrtcAllowOrigins: ['*']\n"
+            f"webrtcLocalUDPAddress: :{self.webrtc_udp_port}\n"
+            f"webrtcLocalTCPAddress: :{self.webrtc_tcp_port}\n"
+            f"webrtcAdditionalHosts: [{hosts_yaml}]\n"
+            "webrtcICEServers2: []\n"
+            "paths:\n"
+            "  all_others:\n"
+        )
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+
+        try:
+            proc = subprocess.Popen(
+                [bin_path, str(cfg_path)],
+                cwd=self._tmpdir.name,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._proc = proc
+        except Exception as exc:
+            self._log(f"MediaMTX failed to start: {exc}")
+            self.stop()
+            return False
+
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                self._log(f"MediaMTX exited early with code {proc.returncode}")
+                self.stop()
+                return False
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}/v3/paths/list", method="GET")
+                with self._opener.open(req, timeout=0.6) as resp:
+                    if resp.status == 200:
+                        self.ready = True
+                        return True
+            except Exception:
+                time.sleep(0.1)
+
+        self._log("MediaMTX API timed out during startup")
+        self.stop()
+        return False
+
+    def is_running(self) -> bool:
+        proc = self._proc
+        return bool(self.ready and proc is not None and proc.poll() is None)
+
+    def _api_json(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Tuple[int, bytes]:
+        url = f"http://127.0.0.1:{self.api_port}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=2.5) as resp:
+                return int(resp.status), resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read()
+            except Exception:
+                err_body = b""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            return int(exc.code), err_body
+        except Exception:
+            return 0, b""
+
+    def upsert_pull_path(
+        self,
+        path_name: str,
+        source_url: str,
+        on_demand: bool = True,
+        close_after: str = "8s",
+    ) -> bool:
+        if not self.is_running() or not MEDIAMTX_PATH_RE.match(path_name):
+            return False
+        with self._lock:
+            if self._paths.get(path_name) == source_url:
+                return True
+        cfg = {
+            "source": source_url,
+            "sourceOnDemand": bool(on_demand),
+            "sourceOnDemandStartTimeout": "10s",
+            "sourceOnDemandCloseAfter": close_after,
+        }
+        status, _ = self._api_json("PATCH", f"/v3/config/paths/patch/{path_name}", cfg)
+        if status == 404:
+            status, _ = self._api_json("POST", f"/v3/config/paths/add/{path_name}", cfg)
+        if 200 <= status < 300:
+            with self._lock:
+                self._paths[path_name] = source_url
+                if path_name == "sideline":
+                    self._sideline_source = source_url
+            return True
+        return False
+
+    def remove_path(self, path_name: str) -> None:
+        if not MEDIAMTX_PATH_RE.match(path_name):
+            return
+        with self._lock:
+            had = self._paths.pop(path_name, None) is not None
+            if path_name == "sideline":
+                self._sideline_source = ""
+        if had and self.is_running():
+            self._api_json("DELETE", f"/v3/config/paths/delete/{path_name}")
+
+    def has_path(self, path_name: str) -> bool:
+        if not self.is_running():
+            return False
+        with self._lock:
+            return path_name in self._paths
+
+    def proxy_whep(
+        self,
+        method: str,
+        upstream_path: str,
+        body: bytes = b"",
+        content_type: str = "",
+        if_match: str = "",
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        if not self.is_running():
+            return int(HTTPStatus.SERVICE_UNAVAILABLE), {}, b"MediaMTX unavailable"
+        url = f"http://127.0.0.1:{self.webrtc_port}{upstream_path}"
+        headers: Dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if if_match:
+            headers["If-Match"] = if_match
+        req = urllib.request.Request(
+            url,
+            data=(body if method in ("POST", "PATCH", "PUT") else None),
+            headers=headers,
+            method=method,
+        )
+        try:
+            with self._opener.open(req, timeout=8.0) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return int(resp.status), resp_headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read()
+            except Exception:
+                err_body = b""
+            resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return int(exc.code), resp_headers, err_body
+        except Exception as exc:
+            return int(HTTPStatus.BAD_GATEWAY), {}, str(exc).encode("utf-8", errors="ignore")
+
+    def get_status(self) -> Dict[str, Any]:
+        running = self.is_running()
+        with self._lock:
+            path_count = len(self._paths)
+            sideline_src = self._sideline_source
+        return {
+            "ready": running,
+            "engine": "mediamtx" if running else "fallback",
+            "version": self.version if running else "",
+            "webrtcPort": self.webrtc_port if running else 0,
+            "webrtcUdpPort": self.webrtc_udp_port if running else 0,
+            "rtmpPort": self.rtmp_port if running else 0,
+            "rtspPort": self.rtsp_port if running else 0,
+            "srtPort": self.srt_port if running else 0,
+            "managedPaths": path_count if running else 0,
+            "sidelineSource": sideline_src if running else "",
+            "sidelineWhepUrl": "/api/whep/sideline" if running else "",
+        }
+
+    def stop(self) -> None:
+        self.ready = False
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        with self._lock:
+            self._paths.clear()
+            self._sideline_source = ""
+        if self._tmpdir is not None:
+            try:
+                self._tmpdir.cleanup()
+            except Exception:
+                pass
+            self._tmpdir = None
 
 
 @dataclass
@@ -548,8 +1486,11 @@ class EnergyOrb:
     direction: List[float]
     speed: float
     from_bot: bool = False
+    lag_comp_sec: float = 0.0
     age: float = 0.0
-    ttl: float = 2.6
+    ttl: float = ORB_TTL_SEC
+    radius: float = NORMAL_ORB_RADIUS_M
+    damage: int = 1
     trail: Deque[List[float]] = field(default_factory=lambda: collections.deque(maxlen=12))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -561,6 +1502,7 @@ class EnergyOrb:
             "dir": [round(c, 3) for c in self.direction],
             "trail": [[round(c, 3) for c in pt] for pt in self.trail],
             "age": round(self.age, 3),
+            "radius": self.radius,
         }
 
 
@@ -585,29 +1527,36 @@ class ImpactEffect:
 
 
 def default_spawn_pose(team: int, slot: int) -> Tuple[List[float], List[float]]:
-    """Return sensible initial (head_pos, head_rot) for a slot on Blue or Red half-court."""
-    lane_idx = slot % 3
-    lane_xs = [-1.45, 0.0, 1.45]
-    x = lane_xs[lane_idx]
-    if team == TEAM_BLUE:
-        z = -0.65 if lane_idx == 1 else -0.25
-        rot = quat_from_yaw_pitch(0.0, 0.0)
-    else:
-        z = 3.55 if lane_idx == 1 else 3.15
-        rot = quat_from_yaw_pitch(math.pi, 0.0)
-    return [x, 1.62, z], rot
+    """Return the slot's head pose, matching OnlineSpawnPosition in ArenaPractice."""
+    lane = slot % 3
+    x = (0.0, -1.45, 1.45)[lane]
+    depth = 2.2 if lane == 0 else 1.8
+    z = COURT_MID_Z + (depth if team == TEAM_RED else -depth)
+    yaw = math.pi if team == TEAM_RED else 0.0
+    return [x, 1.62, z], quat_from_yaw_pitch(yaw, 0.0)
 
 
 class ArenaRoom:
     def __init__(self, code: str, rules: Optional[RoomRules] = None) -> None:
         self.code = code
         self.rules = rules or RoomRules()
+        self.combat_v4 = False
+        self.bot_training = False
         self.state = STATE_WAITING
+        self.anchor_id = ""
+        self.paused_from = STATE_WAITING
+        self.paused_at = 0.0
         self.countdown = 0.0
         self.time_left = float(self.rules.duration)
         self.blue_score = 0
         self.red_score = 0
         self.winner = -1
+        self.overtime = False
+        self.decisive_ko = False
+        self.decisive_orb: Optional[Dict[str, Any]] = None
+        self.tactical_events: Deque[Dict[str, Any]] = collections.deque(maxlen=8)
+        self._event_serial = 0
+        self._snapshot_serial = 0
 
         self.players: Dict[str, PlayerState] = {}
         self.orbs: List[EnergyOrb] = []
@@ -623,13 +1572,97 @@ class ArenaRoom:
         self._seen_hit_set: set[Tuple[str, str, int]] = set()
         self.kicked_until: Dict[str, float] = {}
         self.created_at = time.monotonic()
+        self.last_batch_refresh_at: float = 0.0
 
-    def push_event(self, text: str, kind: str = "info") -> None:
-        self.events.append({
-            "t": round(time.time(), 2),
-            "kind": kind,
-            "text": text,
+    def configure_build(self, player: PlayerState, reset: bool = False) -> None:
+        player.effective_build = 3 if self.rules.standard_mode else player.build
+        capacity = min(6, self.rules.shield_hp + (2 if self.combat_v4 and player.effective_build == 2 else 0))
+        if reset:
+            player.reset_defense(capacity)
+        else:
+            if player.max_shield_hp != capacity:
+                player.shield_revision += 1
+            player.max_shield_hp = capacity
+            player.shield_hp = min(player.shield_hp, capacity)
+
+    def has_pico_players(self) -> bool:
+        return any((not p.is_bot) and p.device == "PICO" for p in self.players.values())
+
+    def anchor_owner_id(self) -> str:
+        return next(
+            (p.client_id for p in self.players.values() if p.device == "PICO" and not p.is_bot),
+            "",
+        )
+
+    def ready_to_play(self, now: float) -> bool:
+        if self.bot_training and self.has_pico_players() and not self.anchor_id:
+            return False
+        if not self.players:
+            return True
+        return all(p.is_located(self.anchor_id, now) for p in self.players.values())
+
+    def push_event(self, text: str, kind: str = "info", *, actor: Optional[PlayerState] = None,
+                   team: Optional[int] = None) -> None:
+        event = {"t": round(time.time(), 2), "kind": kind, "text": text}
+        if actor is not None:
+            event["actorId"] = actor.client_id
+            event["team"] = actor.team
+        elif team is not None:
+            event["team"] = team
+        self.events.append(event)
+
+    @property
+    def max_petals(self) -> int:
+        return 1 if self.overtime else self.rules.max_petals
+
+    def tactical(self, kind: str, actor: PlayerState, target: Optional[PlayerState], pos: List[float], now: float) -> None:
+        self._event_serial += 1
+        self.tactical_events.append({
+            "serial": self._event_serial, "kind": kind, "actor": actor.client_id, "target": target.client_id if target else "",
+            "team": actor.team, "pos": [round(c, 3) for c in pos],
         })
+        label = {"crossfire": "交叉破击", "guardian": "掩护格挡", "overdrive": "OVERDRIVE",
+                 "shieldBreak": "破盾", "parry": "完美弹反"}[kind]
+        self.push_event(f"{actor.name} · {label}" + (f" · {target.name}" if target else ""), kind, actor=actor)
+        if kind in ("crossfire", "guardian", "overdrive"):
+            self.add_impact(pos, kind, actor.team)
+
+    def crossfire(self, attacker: Optional[PlayerState], victim: PlayerState, direction: List[float],
+                  pos: List[float], now: float) -> int:
+        if attacker is None or attacker.team == victim.team:
+            return 0
+        length = math.hypot(direction[0], direction[2])
+        if length < 1e-5:
+            victim.last_strike = None
+            return 0
+        x, z = direction[0] / length, direction[2] / length
+        prior = victim.last_strike
+        victim.last_strike = (attacker.client_id, now, x, z)
+        if prior is None or prior[0] == attacker.client_id or now - prior[1] > CROSSFIRE_SEC:
+            return 0
+        teammate = self.players.get(prior[0])
+        if teammate is None or teammate.team != attacker.team or x * prior[2] + z * prior[3] > CROSSFIRE_MAX_DOT + 1e-7:
+            return 0
+        attacker.gain_energy(15)
+        teammate.gain_energy(15)
+        self.tactical("crossfire", attacker, victim, pos, now)
+        return 1
+
+    def begin_overtime(self) -> None:
+        self.overtime = True
+        self.time_left = OVERTIME_SEC
+        self.orbs.clear()
+        for p in self.players.values():
+            if p.alive:
+                p.petals = 1
+            p.last_strike = None
+        self.push_event("GOLDEN POINT · 20 秒决胜加时", "match")
+
+    def mvp_id(self) -> str:
+        if self.state != STATE_SUMMARY or not self.players:
+            return ""
+        ranks = sorted(self.players.values(), key=lambda p: (-p.ko, -p.hits, -p.breaks, -p.parries - p.saves, p.slot))
+        return ranks[0].client_id
 
     def team_counts(self) -> Tuple[int, int]:
         blue = sum(1 for p in self.players.values() if p.team == TEAM_BLUE)
@@ -719,6 +1752,7 @@ class ArenaRoom:
             bot_home_z=head_pos[2],
             bot_next_fire=now + random.uniform(0.6, 1.8),
         )
+        self.configure_build(player, reset=True)
         self.players[cid] = player
         team_label = "BLUE" if team == TEAM_BLUE else "RED"
         self.push_event(f"{clean_name} ({dev}) joined {team_label} [Slot {slot}]", "join")
@@ -815,6 +1849,7 @@ class ArenaRoom:
         charged: bool,
         team: int,
         from_bot: bool = False,
+        lag_comp_sec: float = 0.0,
     ) -> EnergyOrb:
         dx, dy, dz = direction
         mag = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -822,7 +1857,15 @@ class ArenaRoom:
             norm_dir = [0.0, 0.0, 1.0 if team == TEAM_BLUE else -1.0]
         else:
             norm_dir = [dx / mag, dy / mag, dz / mag]
-        speed = self.rules.orb_speed * (1.15 if charged else 0.75)
+        if self.combat_v4:
+            base_speed, _, normal_radius, charged_radius = BUILD_PROFILES[owner.effective_build]
+            speed = base_speed * (self.rules.orb_speed / 16.0) * (CHARGED_SPEED_MULTIPLIER if charged else 1.0)
+            radius = charged_radius if charged else normal_radius
+            damage = (2 if charged else 1) + int(owner.effective_build == 1)
+        else:
+            speed = self.rules.orb_speed * (1.15 if charged else 0.75)
+            radius = CHARGED_ORB_RADIUS_M if charged else NORMAL_ORB_RADIUS_M
+            damage = 2 if charged else 1
         orb = EnergyOrb(
             orb_id=self._next_orb_id,
             owner_id=owner.client_id,
@@ -832,7 +1875,10 @@ class ArenaRoom:
             pos=list(origin),
             direction=norm_dir,
             speed=speed,
+            radius=radius,
+            damage=damage,
             from_bot=from_bot,
+            lag_comp_sec=clamp(lag_comp_sec, 0.0, LAG_COMP_MAX_SEC),
         )
         orb.trail.append(list(origin))
         self._next_orb_id += 1
@@ -857,9 +1903,16 @@ class ArenaRoom:
 
     def start_match(self, countdown: float = DEFAULT_COUNTDOWN_SEC) -> None:
         now = time.monotonic()
+        self.combat_v4 |= any(p.proto_version >= PROTO_V4 for p in self.players.values())
         self.blue_score = 0
         self.red_score = 0
         self.winner = -1
+        self.overtime = self.decisive_ko = False
+        self.decisive_orb = None
+        self.events.clear()
+        self.tactical_events.clear()
+        self.paused_from = STATE_WAITING
+        self.paused_at = 0.0
         self.time_left = float(self.rules.duration)
         self.countdown = max(0.0, float(countdown))
         self.orbs.clear()
@@ -869,8 +1922,18 @@ class ArenaRoom:
         self._seen_hit.clear()
         self._seen_hit_set.clear()
         for p in self.players.values():
+            if p.device == "PC":
+                p.head_pos, p.head_rot = default_spawn_pose(p.team, p.slot)
+                p.shield_active = False
+                p.pose_history.clear()
+                p.pose_dirty = True
+            self.configure_build(p, reset=True)
             p.petals = self.rules.max_petals
-            p.ko = 0
+            p.ko = p.hits = p.breaks = p.parries = p.saves = 0
+            p.energy = p.overdrive_until = 0.0
+            if p.is_bot:
+                p.bot_heavy_next = bool(p.slot % 2)
+                p.bot_next_fire = now + self.countdown + .65 + .12 * (p.slot % 3)
             p.alive = True
             p.respawn_at = 0.0
             p.invuln_until = 0.0
@@ -885,16 +1948,24 @@ class ArenaRoom:
     def reset_match(self) -> None:
         now = time.monotonic()
         self.state = STATE_WAITING
+        self.paused_from = STATE_WAITING
+        self.paused_at = 0.0
         self.countdown = 0.0
         self.time_left = float(self.rules.duration)
         self.blue_score = 0
         self.red_score = 0
         self.winner = -1
+        self.overtime = self.decisive_ko = False
+        self.decisive_orb = None
+        self.events.clear()
+        self.tactical_events.clear()
         self.orbs.clear()
         self.impacts.clear()
         for p in self.players.values():
+            self.configure_build(p, reset=True)
             p.petals = self.rules.max_petals
-            p.ko = 0
+            p.ko = p.hits = p.breaks = p.parries = p.saves = 0
+            p.energy = p.overdrive_until = 0.0
             p.alive = True
             p.respawn_at = 0.0
             p.invuln_until = 0.0
@@ -908,9 +1979,11 @@ class ArenaRoom:
             self.time_left = float(self.rules.duration)
             for p in self.players.values():
                 p.petals = self.rules.max_petals
+                self.configure_build(p, reset=True)
         else:
             for p in self.players.values():
-                p.petals = min(p.petals, self.rules.max_petals)
+                p.petals = min(p.petals, self.max_petals)
+                self.configure_build(p)
         self.push_event(
             f"Rules updated: {new_rules.max_petals}P / {new_rules.shield_hp}SH / {new_rules.duration}s / {new_rules.orb_speed}m/s / {new_rules.win_ko}KO",
             "info",
@@ -922,24 +1995,32 @@ class ArenaRoom:
         victim: PlayerState,
         damage: int,
         now: float,
+        hit_pos: List[float],
     ) -> bool:
-        """Apply damage to victim; returns True if hit took effect."""
+        """Apply damage at the projectile contact; return True if it took effect."""
         if self.state != STATE_PLAYING:
             return False
         if not victim.alive:
             return False
-        if now < victim.invuln_until:
+        if now < max(victim.invuln_until, victim.damage_protected_until):
             return False
 
         dmg = int(clamp(damage, 1, 8))
         victim.petals = max(0, victim.petals - dmg)
         victim.hit_flash_until = now + 0.35
+        if self.combat_v4:
+            victim.damage_protected_until = now + HIT_PROTECTION_SEC
 
-        hit_pos = [victim.head_pos[0], max(0.7, victim.head_pos[1] - 0.32), victim.head_pos[2]]
         attacker_team = attacker.team if attacker is not None else (1 - victim.team)
+
+        if attacker is not None and self.combat_v4:
+            attacker.hits += 1
+            attacker.gain_energy(18)
 
         if victim.petals <= 0:
             victim.alive = False
+            if self.combat_v4:
+                victim.set_shield(False, now)
             victim.respawn_at = now + RESPAWN_DELAY_SEC
             if attacker is not None:
                 attacker.ko += 1
@@ -950,9 +2031,10 @@ class ArenaRoom:
             self.add_impact(hit_pos, "ko", attacker_team, ttl=0.85)
             atk_name = attacker.name if attacker else ("BLUE" if attacker_team == TEAM_BLUE else "RED")
             side_tag = "BLUE" if attacker_team == TEAM_BLUE else "RED"
-            self.push_event(f"{atk_name} K.O. {victim.name}! (+1 {side_tag})", "ko")
+            self.push_event(f"{atk_name} K.O. {victim.name}! (+1 {side_tag})", "ko", actor=attacker, team=attacker_team)
 
-            if self.blue_score >= self.rules.win_ko or self.red_score >= self.rules.win_ko:
+            if self.overtime or self.blue_score >= self.rules.win_ko or self.red_score >= self.rules.win_ko:
+                self.decisive_ko = True
                 self.finish_match()
         else:
             self.add_impact(hit_pos, "hit", attacker_team, ttl=0.45)
@@ -971,15 +2053,22 @@ class ArenaRoom:
             self.winner = -1
             self.push_event(f"MATCH OVER — DRAW {self.blue_score}:{self.red_score}!", "match")
 
+    def activate_overdrive(self, player: PlayerState, now: float) -> bool:
+        if (not self.combat_v4 or self.state != STATE_PLAYING or not player.alive or
+                player.energy < 100 or now < player.overdrive_until):
+            return False
+        player.energy = 0.0
+        player.overdrive_until = now + OVERDRIVE_SEC
+        self.tactical("overdrive", player, None, player.head_pos, now)
+        return True
+
     def spawn_demo_bot(self, now: float, team: Optional[int] = None) -> Optional[PlayerState]:
         if len(self.players) >= MAX_PLAYERS_PER_ROOM:
             return None
         blue, red = self.team_counts()
         chosen_team = team if team in (TEAM_BLUE, TEAM_RED) else (TEAM_BLUE if blue <= red else TEAM_RED)
         if self.find_free_slot(chosen_team) is None:
-            chosen_team = 1 - chosen_team
-            if self.find_free_slot(chosen_team) is None:
-                return None
+            return None
 
         idx = self._bot_counter
         self._bot_counter += 1
@@ -987,31 +2076,45 @@ class ArenaRoom:
         while cid in self.players:
             idx += 1
             cid = f"b{random.randint(1000000, 9999999)}"[:8]
-        device = "PICO" if chosen_team == TEAM_BLUE else "PC"
         side_name = "BLUE" if chosen_team == TEAM_BLUE else "RED"
-        name = f"DEMO-{side_name}-{idx}"
-        return self.add_or_update_player(cid, name, device, chosen_team, None, now, is_bot=True)
+        return self.add_or_update_player(cid, f"AI-{side_name}-{idx}", "PICO", chosen_team, None, now, is_bot=True)
 
-    def clear_demo_bots(self) -> int:
-        bot_ids = [cid for cid, p in self.players.items() if p.is_bot]
+    def clear_demo_bots(self, team: Optional[int] = None, count: int = MAX_PLAYERS_PER_ROOM) -> int:
+        bots = sorted((p for p in self.players.values() if p.is_bot and (team is None or p.team == team)),
+                      key=lambda p: p.slot, reverse=True)
+        bot_ids = [p.client_id for p in bots[:count]]
         for cid in bot_ids:
             self.players.pop(cid, None)
+        if not any(p.is_bot for p in self.players.values()):
+            self.bot_training = False
         if bot_ids:
             self.push_event(f"Cleared {len(bot_ids)} demo bot(s)", "info")
         return len(bot_ids)
 
     def to_protocol_room_state(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        self._snapshot_serial += 1
         ordered = sorted(self.players.values(), key=lambda p: p.slot)
         return {
             "code": self.code,
+            "stateSerial": self._snapshot_serial,
             "state": self.state,
             "countdown": round(self.countdown, 2),
             "timeLeft": round(self.time_left, 2),
             "rules": self.rules.to_dict(),
+            "combatVersion": PROTO_V4 if self.combat_v4 else PROTO_V3,
             "blueScore": self.blue_score,
             "redScore": self.red_score,
             "winner": self.winner,
-            "players": [p.to_protocol_dict() for p in ordered],
+            "overtime": self.overtime,
+            "maxPetals": self.max_petals,
+            "decisiveKo": self.decisive_ko,
+            "mvpId": self.mvp_id(),
+            "anchorId": self.anchor_id,
+            "anchorOwnerId": self.anchor_owner_id(),
+            "canStart": self.ready_to_play(now),
+            "players": [p.to_protocol_dict(self.anchor_id, now) for p in ordered],
+            "tactics": list(self.tactical_events),
         }
 
     def to_room_list_entry(self) -> Dict[str, Any]:
@@ -1034,20 +2137,36 @@ class ArenaRoom:
         for p in ordered:
             has_fpv, fpv_ms = fpv_meta_fn(p.client_id, now) if fpv_meta_fn is not None else (False, 0.0)
             players_out.append(
-                p.to_spectator_dict(now, self.rules.max_petals, has_fpv=has_fpv, fpv_updated_ms=fpv_ms)
+                p.to_spectator_dict(
+                    now,
+                    self.max_petals,
+                    has_fpv=has_fpv,
+                    fpv_updated_ms=fpv_ms,
+                    room_anchor=self.anchor_id,
+                )
             )
         return {
             "code": self.code,
             "state": self.state,
+            "paused": self.state == STATE_PAUSED,
             "countdown": round(self.countdown, 2),
             "timeLeft": round(self.time_left, 2),
             "rules": self.rules.to_dict(),
+            "combatVersion": PROTO_V4 if self.combat_v4 else PROTO_V3,
             "blueScore": self.blue_score,
             "redScore": self.red_score,
             "winner": self.winner,
+            "overtime": self.overtime,
+            "maxPetals": self.max_petals,
+            "decisiveKo": self.decisive_ko,
+            "mvpId": self.mvp_id(),
+            "anchorId": self.anchor_id,
+            "anchorOwnerId": self.anchor_owner_id(),
+            "canStart": self.ready_to_play(now),
             "serverTime": round(time.time(), 3),
             "players": players_out,
             "orbs": [o.to_dict() for o in self.orbs],
+            "decisiveOrb": self.decisive_orb,
             "impacts": [e.to_dict() for e in self.impacts],
             "events": list(self.events),
         }
@@ -1071,6 +2190,9 @@ class ArenaServer:
         dashboard_path: Optional[Path] = None,
         quiet: bool = False,
         allow_port_fallback: bool = True,
+        enable_mediamtx: Optional[bool] = None,
+        mediamtx_bin: Optional[str] = None,
+        mediamtx_ephemeral_ports: bool = False,
     ) -> None:
         self.host = host
         self.http_port = http_port
@@ -1078,20 +2200,54 @@ class ArenaServer:
         self.discovery_port = discovery_port
         self.quiet = quiet
         self.allow_port_fallback = allow_port_fallback
+        # Auto-enable MediaMTX for real runtime servers (http_port != 0); ephemeral unit tests opt-in explicitly
+        self.enable_mediamtx = (http_port != 0) if enable_mediamtx is None else bool(enable_mediamtx)
+        self.mediamtx_bin = mediamtx_bin or ""
+        self.mediamtx_ephemeral_ports = bool(mediamtx_ephemeral_ports)
+        self.room_code_url = os.getenv("PICOARENA_ROOM_CODE_URL", "").strip()
+        self.room_code_token = os.getenv("PICOARENA_ROOM_CODE_TOKEN", "")
+        if self.room_code_url and not self.room_code_token:
+            raise ValueError("设置云端发号地址后必须设置 PICOARENA_ROOM_CODE_TOKEN")
+        parsed_url = urllib.parse.urlsplit(self.room_code_url)
+        if self.room_code_url and parsed_url.scheme != "https" and parsed_url.hostname not in ("127.0.0.1", "localhost"):
+            raise ValueError("云端发号服务必须使用 HTTPS")
         self.dashboard_path = dashboard_path or (Path(__file__).resolve().parent / "dashboard.html")
+        self.marker_board_path = self.dashboard_path.parent / "marker_board.html"
+        self.yolo_script_path = self.dashboard_path.parent / "yolo_seg_camera.js"
+        self.yolo_vendor_dir = self.dashboard_path.parent / "vendor" / "yolo"
+        self.sideline_calib_path = self.dashboard_path.parent / "sideline_calibration.json"
+        self._sideline_calib_lock = threading.Lock()
+        self._sideline_calibration: Optional[Dict[str, Any]] = self._load_sideline_calibration()
 
         self.lock = threading.RLock()
         self.rooms: Dict[str, ArenaRoom] = {}
         self.client_room: Dict[str, str] = {}   # normalized clientId -> room code
         self.addr_room: Dict[Tuple[str, int], Tuple[str, str]] = {}  # addr -> (room_code, client_id)
         self.devices: Dict[str, DeviceInfo] = {}  # normalized clientId -> DeviceInfo
+        self.director_joins: Dict[str, DirectorJoin] = {}
 
         self._fpv_lock = threading.Lock()
         self._fpv_created_cond = threading.Condition(self._fpv_lock)
         self._fpv_slots: Dict[str, FpvSlot] = {}
+        self._fpv_demand_lock = threading.Lock()
+        self._fpv_mjpeg_viewers: Dict[str, int] = {}
+        self._fpv_watch_until: Dict[str, Tuple[float, int]] = {}  # norm_cid -> (expires_at, level 1..2)
+        self._cast_lock = threading.Lock()
+        self._cast_info: Dict[str, Dict[str, Any]] = {}
+        self._cast_workers: Dict[str, _PicoCastBridgeWorker] = {}
+        self._mediamtx: Optional[_MediaMtxManager] = None
+
+        # Shared SSE serialization cache (builds JSON once per 30Hz interval outside self.lock)
+        self._sse_cache_lock = threading.Lock()
+        self._sse_cache: Dict[str, Tuple[float, bytes]] = {}
+        self._delayed_sends: List[Tuple[float, bytes, Tuple[str, int]]] = []
+        self._win_bcast_socks: Dict[str, socket.socket] = {}
+        self._win_timer_active: bool = False
 
         self.started_at = time.monotonic()
         self.lan_ips, self.broadcast_addrs = discover_lan_interfaces()
+        self._server_net_info: Dict[str, Any] = inspect_server_network(self.lan_ips)
+        self._server_net_checked_at: float = self.started_at
 
         self._stop_event = threading.Event()
         self._udp_sock: Optional[socket.socket] = None
@@ -1101,6 +2257,90 @@ class ArenaServer:
         if default_room:
             self.create_room(code=default_room)
 
+    def _get_media_status(self) -> Dict[str, Any]:
+        mtx = self._mediamtx
+        if mtx is not None:
+            return mtx.get_status()
+        return {
+            "ready": False,
+            "engine": "fallback",
+            "version": "",
+            "webrtcPort": 0,
+            "webrtcUdpPort": 0,
+            "rtmpPort": 0,
+            "rtspPort": 0,
+            "srtPort": 0,
+            "managedPaths": 0,
+            "sidelineSource": "",
+            "sidelineWhepUrl": "",
+        }
+
+    def _get_yolo_status(self) -> Dict[str, Any]:
+        vdir = self.yolo_vendor_dir
+        required = list(YOLO_VENDOR_MIME.keys())
+        present = [name for name in required if (vdir / name).is_file()]
+        script_ok = self.yolo_script_path.is_file()
+        ready = len(present) == len(required) and script_ok and (_camera_calibrator is not None)
+        return {
+            "ready": ready,
+            "model": "yolo11n-seg.onnx",
+            "modelUrl": "/vendor/yolo/yolo11n-seg.onnx",
+            "ortUrl": "/vendor/yolo/ort.all.min.js",
+            "wasmPaths": "/vendor/yolo/",
+            "inputWidth": YOLO_MODEL_INPUT_W,
+            "inputHeight": YOLO_MODEL_INPUT_H,
+            "missing": [name for name in required if name not in present],
+        }
+
+    def _load_sideline_calibration(self) -> Optional[Dict[str, Any]]:
+        try:
+            if not self.sideline_calib_path.is_file():
+                return None
+            raw = json.loads(self.sideline_calib_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("matrix"), list) and len(raw["matrix"]) == 3:
+                return raw
+        except Exception:
+            return None
+        return None
+
+    def get_sideline_calibration(self) -> Optional[Dict[str, Any]]:
+        with self._sideline_calib_lock:
+            return dict(self._sideline_calibration) if self._sideline_calibration is not None else None
+
+    def _save_sideline_calibration(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(data)
+        payload["updatedAt"] = round(time.time(), 3)
+        with self._sideline_calib_lock:
+            self._sideline_calibration = payload
+            try:
+                tmp_path = self.sideline_calib_path.with_suffix(".json.tmp")
+                tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp_path, self.sideline_calib_path)
+            except OSError:
+                pass
+            return dict(self._sideline_calibration)
+
+    def _clear_sideline_calibration(self) -> None:
+        with self._sideline_calib_lock:
+            self._sideline_calibration = None
+            try:
+                if self.sideline_calib_path.is_file():
+                    self.sideline_calib_path.unlink()
+            except OSError:
+                pass
+
+    def _get_server_net_info(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        if force_refresh or (now - self._server_net_checked_at) >= 15.0:
+            lan_ips, _ = discover_lan_interfaces()
+            self._server_net_info = inspect_server_network(lan_ips)
+            self._server_net_checked_at = now
+        return dict(self._server_net_info)
+
+    def server_time_ms(self, now: Optional[float] = None) -> int:
+        ts = time.monotonic() if now is None else now
+        return int(max(0.0, (ts - self.started_at) * 1000.0)) & 0xFFFFFFFF
+
     def log(self, msg: str) -> None:
         if not self.quiet:
             ts = time.strftime("%H:%M:%S")
@@ -1108,7 +2348,7 @@ class ArenaServer:
 
     # ---- FPV & LAN Device Helpers ----
 
-    def _store_fpv_frame(self, cid: str, raw: bytes) -> int:
+    def _store_fpv_frame(self, cid: str, raw: bytes, source: str = "unity") -> int:
         now = time.monotonic()
         with self._fpv_lock:
             slot = self._fpv_slots.get(cid)
@@ -1119,18 +2359,127 @@ class ArenaServer:
                     seq=1,
                     updated_at=now,
                     retired=False,
+                    source=source,
+                    cast_updated_at=now if source == "cast" else 0.0,
                 )
                 self._fpv_slots[cid] = slot
                 seq = slot.seq
             else:
                 with slot.cond:
+                    # Do not let software Unity frames overwrite an active hardware PICOCast MR stream
+                    if source == "unity" and slot.source == "cast" and (now - slot.cast_updated_at) <= 3.0:
+                        return slot.seq
                     slot.frame = raw
                     slot.seq += 1
                     slot.updated_at = now
+                    slot.source = source
+                    if source == "cast":
+                        slot.cast_updated_at = now
                     seq = slot.seq
                     slot.cond.notify_all()
             self._fpv_created_cond.notify_all()
             return seq
+
+    @staticmethod
+    def _sanitize_cast_url(raw: Any, allowed_schemes: Tuple[str, ...]) -> str:
+        if not isinstance(raw, str):
+            return ""
+        url = raw.strip()
+        if not url or len(url) > 512:
+            return ""
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc:
+            return ""
+        return url
+
+    @staticmethod
+    def _mtx_path_for_client(cid: str) -> str:
+        norm = normalize_client_id(cid)
+        return f"fpv_{norm}" if norm else ""
+
+    def _sync_fallback_cast_worker(self, cid: str, now: Optional[float] = None) -> bool:
+        """Start or stop fallback ffmpeg MJPEG bridge strictly on-demand when MediaMTX is unavailable."""
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return False
+        ts = time.monotonic() if now is None else now
+        mtx = self._mediamtx
+        mtx_active = bool(mtx is not None and mtx.is_running() and mtx.has_path(self._mtx_path_for_client(norm_cid)))
+        demand_lvl, _ = self._get_fpv_demand(norm_cid, ts)
+        want_ffmpeg = (not mtx_active) and (demand_lvl > 0) and bool(shutil.which("ffmpeg"))
+
+        old_worker: Optional[_PicoCastBridgeWorker] = None
+        bridge_live = False
+        with self._cast_lock:
+            info = self._cast_info.get(norm_cid)
+            clean_rtmp = ""
+            if info and (ts - float(info.get("updatedAt", 0.0))) <= FPV_TTL_SEC:
+                clean_rtmp = str(info.get("rtmpUrl", ""))
+            existing = self._cast_workers.get(norm_cid)
+            if want_ffmpeg and clean_rtmp:
+                if existing is None or existing.stream_url != clean_rtmp:
+                    old_worker = existing
+                    existing = _PicoCastBridgeWorker(self, norm_cid, clean_rtmp)
+                    self._cast_workers[norm_cid] = existing
+                bridge_live = existing.is_live(ts)
+            elif existing is not None:
+                old_worker = self._cast_workers.pop(norm_cid, None)
+
+        if old_worker is not None:
+            old_worker.stop()
+        return bridge_live
+
+    def _register_cast_urls(self, cid: str, cast_url: str, rtmp_url: str) -> Tuple[str, str, bool, bool]:
+        norm_cid = normalize_client_id(cid)
+        clean_cast = self._sanitize_cast_url(cast_url, ("http", "https"))
+        clean_rtmp = self._sanitize_cast_url(rtmp_url, ("rtmp", "rtmps", "rtsp", "rtsps", "srt"))
+        now = time.monotonic()
+        mtx_registered = False
+
+        mtx = self._mediamtx
+        mtx_path = self._mtx_path_for_client(norm_cid)
+        if mtx is not None and mtx.is_running() and mtx_path:
+            if clean_rtmp:
+                mtx_registered = mtx.upsert_pull_path(mtx_path, clean_rtmp, on_demand=True, close_after="8s")
+            else:
+                mtx.remove_path(mtx_path)
+
+        with self._cast_lock:
+            self._cast_info[norm_cid] = {
+                "castUrl": clean_cast,
+                "rtmpUrl": clean_rtmp,
+                "updatedAt": now,
+            }
+
+        bridge_active = self._sync_fallback_cast_worker(norm_cid, now)
+        return clean_cast, clean_rtmp, (bridge_active or mtx_registered), mtx_registered
+
+    def _get_cast_meta(self, cid: str, now: float) -> Tuple[str, str, bool, str]:
+        norm_cid = normalize_client_id(cid)
+        with self._cast_lock:
+            info = self._cast_info.get(norm_cid)
+            if not info or (now - float(info.get("updatedAt", 0.0))) > FPV_TTL_SEC:
+                return "", "", False, ""
+            worker = self._cast_workers.get(norm_cid)
+            bridge_active = bool(worker and worker.is_live(now))
+            cast_url = str(info.get("castUrl", ""))
+            rtmp_url = str(info.get("rtmpUrl", ""))
+        whep_url = ""
+        mtx = self._mediamtx
+        if rtmp_url and mtx is not None and mtx.is_running():
+            mtx_path = self._mtx_path_for_client(norm_cid)
+            if mtx.has_path(mtx_path):
+                whep_url = f"/api/whep/{norm_cid}"
+                bridge_active = True
+        return cast_url, rtmp_url, bridge_active, whep_url
+
+    def _get_fpv_source(self, cid: str, now: float) -> str:
+        with self._fpv_lock:
+            slot = self._get_fpv_slot_unlocked(cid, now)
+            if slot is None:
+                return ""
+            with slot.cond:
+                return slot.source
 
     def _matching_fpv_slots_unlocked(self, cid: str) -> List[FpvSlot]:
         norm_cid = normalize_client_id(cid)
@@ -1187,19 +2536,110 @@ class ArenaServer:
         updated_ms = round(max(0.0, (now - best_updated_at) * 1000.0), 1)
         return True, updated_ms
 
+    def _get_fpv_demand(self, cid: str, now: Optional[float] = None) -> Tuple[int, int]:
+        """Return (demand_level, target_fps): 0=off, 1=wall/low (5fps), 2=active watch (10fps)."""
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return 0, 0
+        ts = time.monotonic() if now is None else now
+        with self._fpv_demand_lock:
+            mjpeg_count = self._fpv_mjpeg_viewers.get(norm_cid, 0)
+            if mjpeg_count > 0:
+                return 2, 10
+            watch = self._fpv_watch_until.get(norm_cid)
+            if watch is not None:
+                exp, lvl = watch
+                if ts <= exp:
+                    return (2, 10) if lvl >= 2 else (1, 5)
+                self._fpv_watch_until.pop(norm_cid, None)
+        return 0, 0
+
+    def _find_client_udp_addr(self, cid: str) -> Optional[Tuple[str, int]]:
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return None
+        with self.lock:
+            rc = self.client_room.get(norm_cid)
+            if rc:
+                room = self.rooms.get(rc)
+                if room is not None:
+                    p = room.players.get(norm_cid)
+                    if p is not None and not p.is_bot and p.addr is not None:
+                        return p.addr
+            dev = self.devices.get(norm_cid)
+            if dev is not None and dev.udp_addr is not None:
+                return dev.udp_addr
+        return None
+
+    def _push_fpv_ctrl(self, cid: str, now: Optional[float] = None) -> None:
+        addr = self._find_client_udp_addr(cid)
+        if addr is None:
+            return
+        level, fps = self._get_fpv_demand(cid, now)
+        self._send_udp(FPV_CTRL_STRUCT.pack(MSG_FPV_CTRL, level, fps), addr)
+
+    def _register_fpv_watch(self, cid: str, level: int = 2, ttl_sec: float = FPV_DEMAND_TTL_SEC) -> Tuple[int, int]:
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return 0, 0
+        now = time.monotonic()
+        clamped_lvl = 2 if level >= 2 else (1 if level == 1 else 0)
+        with self._fpv_demand_lock:
+            if clamped_lvl <= 0:
+                self._fpv_watch_until.pop(norm_cid, None)
+            else:
+                prev = self._fpv_watch_until.get(norm_cid)
+                eff_lvl = max(clamped_lvl, prev[1]) if (prev is not None and now <= prev[0]) else clamped_lvl
+                self._fpv_watch_until[norm_cid] = (now + max(1.0, ttl_sec), eff_lvl)
+        self._push_fpv_ctrl(norm_cid, now)
+        self._sync_fallback_cast_worker(norm_cid, now)
+        return self._get_fpv_demand(norm_cid, now)
+
+    def _enter_fpv_mjpeg_viewer(self, cid: str) -> None:
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return
+        with self._fpv_demand_lock:
+            self._fpv_mjpeg_viewers[norm_cid] = self._fpv_mjpeg_viewers.get(norm_cid, 0) + 1
+        self._push_fpv_ctrl(norm_cid)
+        self._sync_fallback_cast_worker(norm_cid)
+
+    def _leave_fpv_mjpeg_viewer(self, cid: str) -> None:
+        norm_cid = normalize_client_id(cid)
+        if not norm_cid:
+            return
+        with self._fpv_demand_lock:
+            cur = self._fpv_mjpeg_viewers.get(norm_cid, 0) - 1
+            if cur <= 0:
+                self._fpv_mjpeg_viewers.pop(norm_cid, None)
+            else:
+                self._fpv_mjpeg_viewers[norm_cid] = cur
+        self._push_fpv_ctrl(norm_cid)
+        self._sync_fallback_cast_worker(norm_cid)
+
     def _sync_device_room_code(self, cid: str, room_code: str) -> None:
         dev = self.devices.get(cid)
         if dev is not None:
             dev.room_code = room_code
 
+    def _collect_expired_devices_unlocked(self, now: float) -> None:
+        stale = [
+            cid for cid, d in self.devices.items()
+            if (now - d.last_seen) > DEVICE_TIMEOUT_SEC
+        ]
+        for cid in stale:
+            self.devices.pop(cid, None)
+        for cid, assignment in list(self.director_joins.items()):
+            if cid not in self.devices or now > assignment.deadline + 30.0:
+                self.director_joins.pop(cid, None)
+            elif assignment.status == "pending" and now >= assignment.deadline:
+                assignment.status = "failed"
+                assignment.error = "设备未在时限内加入，请确认头显在线并重试"
+
     def prune_devices(self, now: float) -> None:
+        """Prune stale devices/FPV/cast entries without EVER stopping subprocesses under self.lock."""
         with self.lock:
-            stale = [
-                cid for cid, d in self.devices.items()
-                if (now - d.last_seen) > DEVICE_TIMEOUT_SEC
-            ]
-            for cid in stale:
-                self.devices.pop(cid, None)
+            self._collect_expired_devices_unlocked(now)
         with self._fpv_lock:
             expired_fpv: List[str] = []
             for fcid, slot in self._fpv_slots.items():
@@ -1210,19 +2650,135 @@ class ArenaServer:
                         expired_fpv.append(fcid)
             for fcid in expired_fpv:
                 self._fpv_slots.pop(fcid, None)
+        with self._fpv_demand_lock:
+            expired_watch = [
+                wcid for wcid, (exp, _lvl) in self._fpv_watch_until.items()
+                if now > exp
+            ]
+            for wcid in expired_watch:
+                self._fpv_watch_until.pop(wcid, None)
+        for wcid in expired_watch:
+            self._push_fpv_ctrl(wcid, now)
+            self._sync_fallback_cast_worker(wcid, now)
+        stopped_workers: List[_PicoCastBridgeWorker] = []
+        expired_cast: List[str] = []
+        with self._cast_lock:
+            expired_cast = [
+                ccid for ccid, info in self._cast_info.items()
+                if (now - float(info.get("updatedAt", 0.0))) > FPV_TTL_SEC
+            ]
+            for ccid in expired_cast:
+                self._cast_info.pop(ccid, None)
+                w = self._cast_workers.pop(ccid, None)
+                if w is not None:
+                    stopped_workers.append(w)
+        # Stop expired ffmpeg bridge workers & remove expired MediaMTX paths outside all locks
+        for w in stopped_workers:
+            w.stop()
+        mtx = self._mediamtx
+        if mtx is not None and expired_cast:
+            for ccid in expired_cast:
+                mtx.remove_path(self._mtx_path_for_client(ccid))
 
-    def get_devices_snapshot(self, now: float) -> List[Dict[str, Any]]:
-        with self.lock:
+    def get_devices_snapshot(self, now: float, prune: bool = True) -> List[Dict[str, Any]]:
+        if prune:
             self.prune_devices(now)
+        with self.lock:
+            if not prune:
+                self._collect_expired_devices_unlocked(now)
             ordered = sorted(
                 self.devices.values(),
                 key=lambda d: (0 if d.role == "player" else 1, d.client_id),
             )
-            out: List[Dict[str, Any]] = []
-            for d in ordered:
-                has_fpv, fpv_ms = self._get_fpv_meta(d.client_id, now)
-                out.append(d.to_dict(now, has_fpv=has_fpv, fpv_updated_ms=fpv_ms))
-            return out
+            assignments = {cid: assignment.to_dict() for cid, assignment in self.director_joins.items()}
+        # Enrich FPV & Cast metadata completely outside self.lock to avoid lock contention with UDP loop
+        out: List[Dict[str, Any]] = []
+        for d in ordered:
+            has_fpv, fpv_ms = self._get_fpv_meta(d.client_id, now)
+            cast_url, rtmp_url, cast_bridge, whep_url = self._get_cast_meta(d.client_id, now)
+            fpv_source = self._get_fpv_source(d.client_id, now) if has_fpv else ""
+            if whep_url:
+                cast_mode = "webrtc"
+            elif fpv_source == "cast" and has_fpv:
+                cast_mode = "mjpeg"
+            elif cast_url:
+                cast_mode = "iframe"
+            elif has_fpv:
+                cast_mode = "software"
+            else:
+                cast_mode = ""
+            out.append(
+                d.to_dict(
+                    now,
+                    has_fpv=has_fpv,
+                    fpv_updated_ms=fpv_ms,
+                    cast_url=cast_url,
+                    rtmp_url=rtmp_url,
+                    fpv_source=fpv_source,
+                    cast_bridge_active=cast_bridge,
+                    whep_url=whep_url,
+                    cast_mode=cast_mode,
+                )
+            )
+            if d.client_id in assignments:
+                out[-1]["directorJoin"] = assignments[d.client_id]
+        return out
+
+    def _build_spectator_state_unlocked_fpv(self, code: Optional[str], now: float) -> Optional[Dict[str, Any]]:
+        """Snapshot room under self.lock, then enrich FPV metadata outside self.lock."""
+        with self.lock:
+            room = self.get_room(code)
+            if room is None:
+                return None
+            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+        for p in snap["players"]:
+            has_fpv, fpv_ms = self._get_fpv_meta(p["id"], now)
+            cast_url, _rtmp_url, _cast_bridge, whep_url = self._get_cast_meta(p["id"], now)
+            p["hasFpv"] = bool(has_fpv or whep_url)
+            p["fpvUpdatedMs"] = fpv_ms
+            p["whepUrl"] = whep_url
+            p["castMode"] = "webrtc" if whep_url else ("iframe" if cast_url and not has_fpv else ("mjpeg" if has_fpv else ""))
+        return snap
+
+    def _get_shared_sse_chunk(self, code: Optional[str]) -> bytes:
+        """Build & cache SSE JSON chunk once per 30Hz interval outside self.lock so N viewers don't contend."""
+        cache_key = normalize_room_code(code) if (code is not None and str(code).strip()) else ""
+        now = time.monotonic()
+        with self._sse_cache_lock:
+            cached = self._sse_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < (SSE_INTERVAL_SEC * 0.85):
+                return cached[1]
+
+        devices_list = self.get_devices_snapshot(now, prune=False)
+        media_status = self._get_media_status()
+        server_net = self._get_server_net_info()
+        snap = self._build_spectator_state_unlocked_fpv(code, now)
+        if snap is None:
+            payload = json.dumps(
+                {
+                    "error": "no_room",
+                    "devices": devices_list,
+                    "media": media_status,
+                    "serverNet": server_net,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+        else:
+            snap["devices"] = devices_list
+            snap["media"] = media_status
+            snap["serverNet"] = server_net
+            payload = json.dumps(snap, separators=(",", ":"), ensure_ascii=False)
+        chunk = f"data: {payload}\n\n".encode("utf-8")
+
+        with self._sse_cache_lock:
+            self._sse_cache[cache_key] = (now, chunk)
+            if len(self._sse_cache) > 32:
+                cutoff = now - 5.0
+                stale_keys = [k for k, (ts, _) in self._sse_cache.items() if ts < cutoff]
+                for k in stale_keys:
+                    self._sse_cache.pop(k, None)
+        return chunk
 
     def _rebind_player_addr(
         self,
@@ -1251,7 +2807,38 @@ class ArenaServer:
 
     # ---- Room Management ----
 
+    def _reserve_cloud_room_code(self) -> str:
+        request = urllib.request.Request(
+            self.room_code_url,
+            data=b"",
+            method="POST",
+            headers={"Authorization": f"Bearer {self.room_code_token}"},
+        )
+        try:
+            host = urllib.parse.urlsplit(self.room_code_url).hostname
+            if host in ("127.0.0.1", "localhost"):
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp_ctx = opener.open(request, timeout=4)
+            else:
+                resp_ctx = urllib.request.urlopen(request, timeout=4)
+            with resp_ctx as response:
+                data = json.load(response)
+                code = data["code"]
+        except urllib.error.HTTPError as error:
+            try:
+                error.close()
+            except Exception:
+                pass
+            raise RuntimeError("云端发号服务不可用") from error
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("云端发号服务不可用") from error
+        if not isinstance(code, str) or len(code) != 4 or not code.isascii() or not code.isdigit():
+            raise RuntimeError("云端发号服务返回无效房间号")
+        return code
+
     def _generate_room_code(self) -> str:
+        if self.room_code_url:
+            return self._reserve_cloud_room_code()
         for _ in range(200):
             code = f"{random.randint(1000, 9999)}"
             if code not in self.rooms:
@@ -1267,14 +2854,20 @@ class ArenaServer:
         code: Optional[str] = None,
         rules_dict: Optional[Dict[str, Any]] = None,
     ) -> ArenaRoom:
+        clean_in = normalize_room_code(code) if (code is not None and str(code).strip()) else ""
+        cloud_code = ""
+        if not clean_in and self.room_code_url:
+            cloud_code = self._reserve_cloud_room_code()
+
         with self.lock:
-            if code is not None and str(code).strip():
-                clean = normalize_room_code(code)
-                if not clean:
-                    clean = self._generate_room_code()
-                if clean in self.rooms:
-                    raise ValueError(f"Room {clean} already exists")
-                room_code = clean
+            if clean_in:
+                if clean_in in self.rooms:
+                    raise ValueError(f"Room {clean_in} already exists")
+                room_code = clean_in
+            elif cloud_code:
+                if cloud_code in self.rooms:
+                    raise ValueError(f"Room {cloud_code} already exists")
+                room_code = cloud_code
             else:
                 room_code = self._generate_room_code()
 
@@ -1328,17 +2921,43 @@ class ArenaServer:
         except OSError:
             pass
 
-    def broadcast_room_state(self, room: ArenaRoom, extra_addr: Optional[Tuple[str, int]] = None) -> None:
+    def _dispatch_udp(self, packets: List[Tuple[bytes, Tuple[str, int]]]) -> None:
+        if not packets:
+            return
+        sock = self._udp_sock
+        if sock is None:
+            return
+        for data, addr in packets:
+            try:
+                sock.sendto(data, addr)
+            except OSError:
+                pass
+
+    def _schedule_delayed_udp(self, due_at: float, data: bytes, addr: Tuple[str, int]) -> None:
+        self._delayed_sends.append((due_at, data, addr))
+        if len(self._delayed_sends) > 512:
+            self._delayed_sends = self._delayed_sends[-512:]
+
+    def _collect_room_state_packets(
+        self, room: ArenaRoom, extra_addr: Optional[Tuple[str, int]] = None
+    ) -> List[Tuple[bytes, Tuple[str, int]]]:
         payload = bytes([MSG_ROOM_STATE]) + json.dumps(
             room.to_protocol_room_state(), separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
+        out: List[Tuple[bytes, Tuple[str, int]]] = []
         sent_addrs: set[Tuple[str, int]] = set()
         for p in room.players.values():
             if not p.is_bot and p.addr is not None:
-                self._send_udp(payload, p.addr)
+                out.append((payload, p.addr))
                 sent_addrs.add(p.addr)
         if extra_addr is not None and extra_addr not in sent_addrs:
-            self._send_udp(payload, extra_addr)
+            out.append((payload, extra_addr))
+        return out
+
+    def broadcast_room_state(self, room: ArenaRoom, extra_addr: Optional[Tuple[str, int]] = None) -> None:
+        with self.lock:
+            out = self._collect_room_state_packets(room, extra_addr=extra_addr)
+        self._dispatch_udp(out)
 
     def send_room_list(self, addr: Tuple[str, int]) -> None:
         with self.lock:
@@ -1348,6 +2967,14 @@ class ArenaServer:
         ).encode("utf-8")
         self._send_udp(payload, addr)
 
+    @staticmethod
+    def _build_kicked_payload(room_code: str, client_id: str, reason: str = "kicked") -> bytes:
+        return bytes([MSG_KICKED]) + json.dumps(
+            {"code": room_code, "id": client_id, "reason": reason},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+
     def send_kicked(
         self,
         room_code: str,
@@ -1356,24 +2983,134 @@ class ArenaServer:
         reason: str = "kicked",
         repeat: int = 1,
     ) -> None:
-        payload = bytes([MSG_KICKED]) + json.dumps(
-            {"code": room_code, "id": client_id, "reason": reason},
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8")
+        payload = self._build_kicked_payload(room_code, client_id, reason)
         for _ in range(max(1, repeat)):
             self._send_udp(payload, addr)
 
-    def _relay_to_others(self, room: ArenaRoom, sender_id: str, packet: bytes) -> None:
+    def _collect_relay_to_others(
+        self,
+        room: ArenaRoom,
+        sender_id: str,
+        packet: bytes,
+        min_proto: Optional[int] = None,
+        max_proto: Optional[int] = None,
+        outbox: Optional[List[Tuple[bytes, Tuple[str, int]]]] = None,
+    ) -> List[Tuple[bytes, Tuple[str, int]]]:
+        target = outbox if outbox is not None else []
         for cid, p in room.players.items():
             if cid == sender_id or p.is_bot or p.addr is None:
                 continue
-            self._send_udp(packet, p.addr)
+            if min_proto is not None and p.proto_version < min_proto:
+                continue
+            if max_proto is not None and p.proto_version > max_proto:
+                continue
+            target.append((packet, p.addr))
+        return target
+
+    def _collect_fire_relay(
+        self, room: ArenaRoom, sender_id: str, base_pkt: bytes, now: float,
+        outbox: List[Tuple[bytes, Tuple[str, int]]], orb: Optional[EnergyOrb] = None, client_seq: int = -1,
+    ) -> None:
+        timed = base_pkt + FIRE_TS_STRUCT.pack(self.server_time_ms(now))
+        extended = timed + FIRE_V4_STRUCT.pack(client_seq, orb.speed, orb.radius) if orb is not None else timed
+        retry_at = now + STAGGERED_RETRY_SEC
+        for cid, player in room.players.items():
+            if player.is_bot or player.addr is None or (cid == sender_id and (player.proto_version < PROTO_V4 or orb is None)):
+                continue
+            packet = extended if player.proto_version >= PROTO_V4 else timed if player.proto_version >= PROTO_V3 else base_pkt
+            outbox.append((packet, player.addr))
+            if player.proto_version >= PROTO_V3:
+                self._schedule_delayed_udp(retry_at, packet, player.addr)
+
+    def _collect_hit_broadcast(
+        self, room: ArenaRoom, hit_pkt: bytes, now: float, outbox: List[Tuple[bytes, Tuple[str, int]]],
+        detail: Optional[bytes] = None,
+    ) -> None:
+        retry_at = now + STAGGERED_RETRY_SEC
+        for player in room.players.values():
+            if player.is_bot or player.addr is None:
+                continue
+            packet = hit_pkt + detail if player.proto_version >= PROTO_V4 and detail is not None else hit_pkt
+            if detail is not None and detail[0] == HIT_PROTECTED and player.proto_version < PROTO_V4:
+                continue
+            outbox.append((packet, player.addr))
+            if player.proto_version >= PROTO_V3:
+                self._schedule_delayed_udp(retry_at, packet, player.addr)
+
+    def _collect_pose_batch_packets(
+        self,
+        room: ArenaRoom,
+        now: float,
+        outbox: List[Tuple[bytes, Tuple[str, int]]],
+    ) -> None:
+        """Pack one compact 0x04 POSE_BATCH packet per V3 client per tick (5x fewer Wi-Fi PPS)."""
+        v3_recipients = [p for p in room.players.values() if not p.is_bot and p.addr is not None and p.proto_version >= PROTO_V3]
+        if not v3_recipients:
+            for p in room.players.values():
+                p.pose_dirty = False
+            return
+
+        full_refresh = (now - room.last_batch_refresh_at) >= POSE_BATCH_REFRESH_SEC
+        if full_refresh:
+            room.last_batch_refresh_at = now
+
+        packed_entries: List[Tuple[str, bytes, bytes]] = []
+        for p in room.players.values():
+            if not p.pose_dirty and not full_refresh:
+                continue
+            if not p.is_bot and p.last_pose_seq < 0 and not full_refresh:
+                continue
+            seq = p.bot_seq if p.is_bot else max(0, p.last_pose_seq)
+            entry = POSE_ENTRY_STRUCT.pack(
+                p.slot,
+                encode_client_id_8(p.client_id),
+                seq,
+                p.head_pos[0], p.head_pos[1], p.head_pos[2],
+                p.head_rot[0], p.head_rot[1], p.head_rot[2], p.head_rot[3],
+                1 if p.shield_active else 0,
+                p.shield_pos[0], p.shield_pos[1], p.shield_pos[2],
+                p.shield_rot[0], p.shield_rot[1], p.shield_rot[2], p.shield_rot[3],
+                int(clamp(p.petals, 0, 255)),
+                int(p.ko),
+            )
+            hand = p.hand_wire[:7] + (p.hand_wire[7] if not p.shield_active and p.alive else 0,
+                p.fire_pulse, p.effective_build, p.hand_wire[10])
+            packed_entries.append((p.client_id, entry, HAND_STRUCT.pack(*hand)))
+            p.pose_dirty = False
+
+        if not packed_entries:
+            return
+
+        srv_ms = self.server_time_ms(now)
+        for recip in v3_recipients:
+            extended = recip.proto_version >= PROTO_V4
+            chunks = [entry + hand if extended else entry for cid, entry, hand in packed_entries if cid != recip.client_id]
+            if not chunks:
+                continue
+            pkt = POSE_BATCH_HEADER_STRUCT.pack(MSG_POSE_BATCH_V4 if extended else MSG_POSE_BATCH, srv_ms, len(chunks)) + b"".join(chunks)
+            assert recip.addr is not None
+            outbox.append((pkt, recip.addr))
+
+    def _relay_to_others(self, room: ArenaRoom, sender_id: str, packet: bytes) -> None:
+        out = self._collect_relay_to_others(room, sender_id, packet)
+        self._dispatch_udp(out)
 
     def _broadcast_binary(self, room: ArenaRoom, packet: bytes) -> None:
-        for p in room.players.values():
-            if not p.is_bot and p.addr is not None:
-                self._send_udp(packet, p.addr)
+        out = [
+            (packet, p.addr)
+            for p in room.players.values()
+            if not p.is_bot and p.addr is not None
+        ]
+        self._dispatch_udp(out)
+
+    @staticmethod
+    def _build_room_error_payload(message: str) -> bytes:
+        return bytes([MSG_ROOM_STATE]) + json.dumps(
+            {"error": message}, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+
+    def _send_room_error(self, addr: Tuple[str, int], message: str) -> None:
+        self._send_udp(self._build_room_error_payload(message), addr)
 
     # ---- Incoming UDP Packet Handling ----
 
@@ -1387,9 +3124,20 @@ class ArenaServer:
             self._handle_pose(data, addr, now)
         elif msg_type == MSG_FIRE:
             self._handle_fire(data, addr, now)
+        elif msg_type == MSG_PING:
+            self._handle_ping(data, addr, now)
         elif msg_type == MSG_HIT:
-            self._handle_hit(data, addr, now)
-        elif msg_type in (MSG_JOIN_ROOM, MSG_LEAVE_ROOM, MSG_SWITCH_TEAM, MSG_LIST_ROOMS, MSG_CLIENT_ANNOUNCE):
+            # Server-authoritative combat: ignore spoofed client MSG_HIT packets.
+            return
+        elif msg_type in (
+            MSG_JOIN_ROOM,
+            MSG_LEAVE_ROOM,
+            MSG_SWITCH_TEAM,
+            MSG_LIST_ROOMS,
+            MSG_CLIENT_ANNOUNCE,
+            MSG_TRACKING,
+            MSG_OVERDRIVE,
+        ):
             try:
                 body = json.loads(data[1:].decode("utf-8")) if len(data) > 1 else {}
                 if not isinstance(body, dict):
@@ -1406,6 +3154,87 @@ class ArenaServer:
                 self.send_room_list(addr)
             elif msg_type == MSG_CLIENT_ANNOUNCE:
                 self._handle_client_announce(body, addr, now)
+            elif msg_type == MSG_TRACKING:
+                self._handle_tracking(body, addr, now)
+            elif msg_type == MSG_OVERDRIVE:
+                self._handle_overdrive(body, addr, now)
+
+    def _handle_overdrive(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
+        with self.lock:
+            room, player = self._resolve_sender(body.get("id"), addr)
+            if room is None or player is None or player.addr != addr or not room.activate_overdrive(player, now):
+                return
+            outbox = self._collect_room_state_packets(room)
+        self._dispatch_udp(outbox)
+
+    def _handle_ping(self, data: bytes, addr: Tuple[str, int], now: float) -> None:
+        if len(data) >= PING_RTT_STRUCT.size:
+            _, client_ms, seq, client_rtt_ms = PING_RTT_STRUCT.unpack_from(data, 0)
+        elif len(data) >= PING_STRUCT.size:
+            _, client_ms, seq = PING_STRUCT.unpack_from(data, 0)
+            client_rtt_ms = 0
+        else:
+            return
+
+        cid = ""
+        with self.lock:
+            mapped = self.addr_room.get(addr)
+            if mapped:
+                room = self.rooms.get(mapped[0])
+                if room is not None:
+                    p = room.players.get(mapped[1])
+                    if p is not None and not p.is_bot:
+                        cid = p.client_id
+                        p.last_seen = now
+                        if client_rtt_ms > 0:
+                            p.rtt_ms = clamp(float(client_rtt_ms), 0.0, 5000.0)
+            if not cid:
+                for dev in self.devices.values():
+                    if dev.udp_addr == addr:
+                        cid = dev.client_id
+                        break
+            if cid and client_rtt_ms > 0 and cid in self.devices:
+                self.devices[cid].rtt_ms = clamp(float(client_rtt_ms), 0.0, 5000.0)
+
+        demand_lvl, target_fps = self._get_fpv_demand(cid, now) if cid else (0, 0)
+        pong = PONG_STRUCT.pack(
+            MSG_PONG,
+            client_ms,
+            seq,
+            self.server_time_ms(now),
+            demand_lvl,
+            target_fps,
+        )
+        self._send_udp(pong, addr)
+
+    def queue_director_join(self, code: str, cid: str, team: Optional[int], now: float) -> DirectorJoin:
+        with self.lock:
+            room = self.rooms.get(code)
+            device = self.devices.get(cid)
+            if room is None:
+                raise LookupError("目标房间不存在")
+            if device is None or now - device.last_seen > 4.0:
+                raise LookupError("设备离线或尚未上报")
+            if device.role != "player" or not device.director_join_token:
+                raise ValueError("该设备不支持代入房，请升级选手客户端")
+            if cid in self.client_room or device.room_code:
+                raise ValueError("该设备已在房间内")
+            if not device.director_join_ready:
+                raise ValueError("设备正在使用，请先返回首页或联机大厅")
+            if room.state != STATE_WAITING:
+                raise ValueError("只能拉入等待开赛的房间")
+            if len(room.players) >= MAX_PLAYERS_PER_ROOM:
+                raise ValueError("房间已满")
+            if team is not None and room.find_free_slot(team) is None:
+                raise ValueError("所选队伍已满")
+            previous = self.director_joins.get(cid)
+            if previous and previous.status == "pending" and now < previous.deadline:
+                if previous.room_ref is room and previous.team == team:
+                    return previous
+                raise ValueError("该设备已有入房指令等待处理")
+            assignment = DirectorJoin(uuid.uuid4().hex, code, room, team, device.director_join_token, now + DIRECTOR_JOIN_TIMEOUT_SEC)
+            self.director_joins[cid] = assignment
+            return assignment
 
     def _handle_client_announce(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
         cid = normalize_client_id(body.get("id"))
@@ -1422,17 +3251,34 @@ class ArenaServer:
         petals = _safe_int(body.get("petals"), 4, 0, 99)
         max_petals = _safe_int(body.get("maxPetals"), 4, 1, 99)
         shield_hp = _safe_int(body.get("shieldHp"), 3, 0, 99)
-        max_shield_hp = _safe_int(body.get("maxShieldHp"), 3, 0, 99)
+        max_shield_hp = _safe_int(body.get("maxShieldHp"), 3, 1, 99)
         anchor_located = bool(body.get("anchorLocated", False))
         fps = round(_safe_float(body.get("fps"), 0.0, 0.0, 1000.0), 1)
+        rtt_ms = round(_safe_float(body.get("rttMs"), -1.0, -1.0, 5000.0), 1)
+        proto_ver = _safe_int(body.get("proto"), PROTO_V2, PROTO_V2, 16)
+        wifi_freq_mhz = _safe_int(body.get("wifiFreqMhz"), 0, 0, 7200)
+        wifi_rssi = _safe_int(body.get("wifiRssi"), 0, -127, 0)
+        wifi_link_mbps = _safe_int(body.get("wifiLinkMbps"), 0, 0, 100000)
+        wifi_std = _safe_int(body.get("wifiStd"), 0, 0, 16)
+        token = body.get("directorJoinToken")
+        join_token = token if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token) else ""
+        ready = bool(join_token and role == "player" and app_state in DIRECTOR_JOIN_READY_STATES
+                     and body.get("directorJoinReady") is True)
+        offer = None
 
         with self.lock:
+            prev_dev = self.devices.get(cid)
+            eff_rtt = rtt_ms if rtt_ms >= 0.0 else (prev_dev.rtt_ms if prev_dev is not None else 0.0)
             active_rc = self.client_room.get(cid)
             effective_rc = room_code_in
             if active_rc:
                 room = self.rooms.get(active_rc)
                 if room is not None and cid in room.players:
-                    room.players[cid].last_seen = now
+                    p = room.players[cid]
+                    if p.addr is None or p.addr[0] == addr[0]:
+                        p.last_seen = now
+                        if rtt_ms >= 0.0:
+                            p.rtt_ms = rtt_ms
                     effective_rc = active_rc
             self.devices[cid] = DeviceInfo(
                 client_id=cid,
@@ -1450,71 +3296,242 @@ class ArenaServer:
                 mode=mode,
                 role=role,
                 last_seen=now,
+                udp_addr=addr,
+                rtt_ms=eff_rtt,
+                wifi_freq_mhz=wifi_freq_mhz,
+                wifi_rssi=wifi_rssi,
+                wifi_link_mbps=wifi_link_mbps,
+                wifi_std=wifi_std,
+                director_join_token=join_token,
+                director_join_ready=ready,
             )
+            assignment = self.director_joins.get(cid)
+            if (assignment and assignment.status == "pending" and now < assignment.deadline
+                    and join_token == assignment.device_token and ready and not effective_rc):
+                offer = {
+                    "id": cid, "code": assignment.room, "team": -1 if assignment.team is None else assignment.team,
+                    "requestId": assignment.request_id, "token": assignment.device_token,
+                }
+
+        if offer is not None:
+            self._send_udp(bytes([MSG_DIRECTOR_JOIN]) + json.dumps(offer, separators=(",", ":")).encode(), addr)
+        if proto_ver >= PROTO_V3 and role != "director":
+            lvl, tfps = self._get_fpv_demand(cid, now)
+            self._send_udp(FPV_CTRL_STRUCT.pack(MSG_FPV_CTRL, lvl, tfps), addr)
 
     def _handle_join_room(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
         cid = normalize_client_id(body.get("id"))
         if not cid:
-            cid = f"p{random.randint(1000000, 9999999)}"
+            return
+        key = body.get("sessionKey", "")
+        if not isinstance(key, str) or not key.isascii() or len(key) > 64:
+            return
         name = str(body.get("name") or f"Player-{cid[:4]}")
         device = str(body.get("device") or "PICO")
         req_code = normalize_room_code(body.get("code"))
         raw_team = body.get("team", None)
         req_team = raw_team if (not isinstance(raw_team, bool) and raw_team in (TEAM_BLUE, TEAM_RED)) else None
+        proto_ver = _safe_int(body.get("proto"), PROTO_V2, PROTO_V2, 16)
 
+        request_id = body.get("directorJoinId")
+        if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+            return
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
         with self.lock:
-            prev_code = self.client_room.get(cid)
+            assignment = self.director_joins.get(cid) if request_id is not None else None
+            if request_id is not None:
+                dev = self.devices.get(cid)
+                if (not assignment or assignment.request_id != request_id or assignment.room != req_code
+                        or assignment.team != req_team or not dev or dev.udp_addr != addr
+                        or dev.director_join_token != assignment.device_token or dev.role != "player"):
+                    return
+                if assignment.status == "joined":
+                    # The room heartbeat will deliver the admission snapshot again if it was lost.
+                    return
+                target = self.rooms.get(assignment.room)
+                if assignment.status == "pending":
+                    if now >= assignment.deadline:
+                        assignment.error = "入房指令已过期"
+                    elif self.client_room.get(cid) or dev.room_code or dev.app_state not in DIRECTOR_JOIN_READY_STATES:
+                        assignment.error = "设备已不在可入房状态"
+                    elif target is not assignment.room_ref or target.state != STATE_WAITING:
+                        assignment.error = "房间已关闭或比赛已开始"
+                    elif len(target.players) >= MAX_PLAYERS_PER_ROOM or (
+                        req_team is not None and target.find_free_slot(req_team) is None
+                    ):
+                        assignment.error = "房间或所选队伍已满"
+                    if assignment.error:
+                        assignment.status = "failed"
+                if assignment.status == "failed":
+                    self._send_udp(self._build_room_error_payload(assignment.error), addr)
+                    return
+
             room: Optional[ArenaRoom] = None
             if req_code:
                 room = self.rooms.get(req_code)
                 if room is None:
-                    room = self.create_room(code=req_code)
+                    outbox.append((self._build_room_error_payload("房间不存在，请裁判先创建房间"), addr))
+                    room = None
             else:
-                # Join first room with capacity or create one
                 for r in self.rooms.values():
-                    if len(r.players) < MAX_PLAYERS_PER_ROOM:
+                    if r.state == STATE_WAITING and len(r.players) < MAX_PLAYERS_PER_ROOM:
                         room = r
                         break
                 if room is None:
-                    room = self.create_room()
+                    outbox.append((self._build_room_error_payload("房间不存在，请裁判先创建房间"), addr))
 
-            kicked_exp = room.kicked_until.get(cid, 0.0)
-            if now < kicked_exp:
-                if not bool(body.get("manual", False)):
-                    self.send_kicked(room.code, cid, addr, reason="kicked", repeat=1)
-                    return
-                room.kicked_until.pop(cid, None)
-            elif kicked_exp > 0.0:
-                room.kicked_until.pop(cid, None)
+            if room is not None:
+                kicked_exp = room.kicked_until.get(cid, 0.0)
+                if now < kicked_exp:
+                    if not bool(body.get("manual", False)):
+                        outbox.append((self._build_kicked_payload(room.code, cid, "kicked"), addr))
+                        room = None
+                    else:
+                        room.kicked_until.pop(cid, None)
+                elif kicked_exp > 0.0:
+                    room.kicked_until.pop(cid, None)
 
-            if cid not in room.players and len(room.players) >= MAX_PLAYERS_PER_ROOM:
-                self.broadcast_room_state(room, extra_addr=addr)
-                return
-
-            # Remove from previous room only after target room is validated/available
-            if prev_code and prev_code != room.code:
-                prev_room = self.rooms.get(prev_code)
-                if prev_room is not None:
-                    prev_p = prev_room.remove_player(cid)
-                    self._clear_player_addr(prev_code, prev_p)
-                    self.broadcast_room_state(prev_room)
-                self.client_room.pop(cid, None)
-                self._sync_device_room_code(cid, "")
-
-            player = room.add_or_update_player(cid, name, device, req_team, None, now, is_bot=False)
-            if player is not None:
-                room.clear_client_seq_history(cid)
-                self._rebind_player_addr(room, player, addr)
-                self.client_room[cid] = room.code
-                self._sync_device_room_code(cid, room.code)
-                self.log(
-                    f"JOIN room={room.code} id={cid} name={player.name} "
-                    f"dev={player.device} team={player.team} slot={player.slot} addr={addr}"
+            if room is not None:
+                new_combat = proto_ver >= PROTO_V4
+                incompatible = any(
+                    p.client_id != cid and not p.is_bot and (p.proto_version >= PROTO_V4) != new_combat
+                    for p in room.players.values()
                 )
-            self.broadcast_room_state(room, extra_addr=addr)
+                if incompatible or (room.combat_v4 and not new_combat):
+                    message = "该房间使用不同版本的战斗协议，请统一升级至 PicoArena v2.1"
+                    if assignment is not None:
+                        assignment.status, assignment.error = "failed", message
+                    outbox.append((self._build_room_error_payload(message), addr))
+                    room = None
+
+            if room is not None:
+                prev_code = self.client_room.get(cid)
+                prev_room = self.rooms.get(prev_code) if prev_code else None
+                existing_player = prev_room.players.get(cid) if prev_room is not None else None
+                if existing_player is not None:
+                    if existing_player.session_key or key:
+                        if not hmac.compare_digest(existing_player.session_key, key):
+                            return
+                    elif existing_player.addr is not None and existing_player.addr[0] != addr[0]:
+                        return
+
+                mapped = self.addr_room.get(addr)
+                if mapped and mapped[1] != cid:
+                    return
+
+                is_rejoin_same_room = (existing_player is not None and prev_room is room)
+                if not is_rejoin_same_room:
+                    if room.state != STATE_WAITING or len(room.players) >= MAX_PLAYERS_PER_ROOM:
+                        outbox.append((self._build_room_error_payload("房间已满或比赛已开始"), addr))
+                        room = None
+
+            if room is not None:
+                old_addr = existing_player.addr if existing_player is not None else None
+
+                # Remove from previous room only after target room is validated/available
+                if prev_room is not None and prev_room is not room:
+                    prev_p = prev_room.remove_player(cid)
+                    self._clear_player_addr(prev_room.code, prev_p)
+                    outbox.extend(self._collect_room_state_packets(prev_room))
+                    self.client_room.pop(cid, None)
+                    self._sync_device_room_code(cid, "")
+
+                effective_team = req_team if room.state == STATE_WAITING else None
+                player = room.add_or_update_player(cid, name, device, effective_team, None, now, is_bot=False)
+                if player is None:
+                    outbox.append((self._build_room_error_payload("房间已满"), addr))
+                else:
+                    room.clear_client_seq_history(cid)
+                    if old_addr is not None and old_addr != addr:
+                        player.tracking = False
+                    player.session_key = key
+                    player.proto_version = proto_ver
+                    if proto_ver >= PROTO_V4 and not room.combat_v4 and room.state == STATE_WAITING:
+                        room.combat_v4 = True
+                        for participant in room.players.values():
+                            room.configure_build(participant, reset=True)
+                    player.pose_dirty = True
+                    self._rebind_player_addr(room, player, addr)
+                    self.client_room[cid] = room.code
+                    self._sync_device_room_code(cid, room.code)
+                    if assignment is not None:
+                        assignment.status = "joined"
+                    self.log(
+                        f"JOIN room={room.code} id={cid} name={player.name} "
+                        f"dev={player.device} team={player.team} slot={player.slot} proto={proto_ver} addr={addr}"
+                    )
+                    outbox.extend(self._collect_room_state_packets(room, extra_addr=addr))
+
+        self._dispatch_udp(outbox)
+        if proto_ver >= PROTO_V3:
+            lvl, tfps = self._get_fpv_demand(cid, now)
+            self._send_udp(FPV_CTRL_STRUCT.pack(MSG_FPV_CTRL, lvl, tfps), addr)
+
+    def _resolve_tracking_sender(
+        self, raw_id: Any, addr: Tuple[str, int]
+    ) -> Tuple[Optional[ArenaRoom], Optional[PlayerState]]:
+        cid = normalize_client_id(raw_id)
+        mapped = self.addr_room.get(addr)
+        if mapped and (not cid or mapped[1] == cid):
+            room = self.rooms.get(mapped[0])
+            if room is not None:
+                player = room.players.get(mapped[1])
+                if player is not None and not player.is_bot:
+                    return room, player
+        if cid:
+            room_code = self.client_room.get(cid)
+            if room_code and room_code in self.rooms:
+                room = self.rooms[room_code]
+                player = room.players.get(cid)
+                if player is not None and not player.is_bot and player.addr == addr:
+                    return room, player
+        return None, None
+
+    def _handle_tracking(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
+        anchor_id = normalize_anchor_id(body.get("anchorId"))
+        if anchor_id is None:
+            return
+
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
+        with self.lock:
+            room, player = self._resolve_tracking_sender(body.get("id"), addr)
+            if room is None or player is None:
+                return
+            prev_located = player.is_located(room.anchor_id, now)
+            player.last_seen = now
+            player.tracking = body.get("located") is True
+            player.anchor_id = anchor_id
+
+            published = False
+            first_pico = next(
+                (p for p in room.players.values() if p.device == "PICO" and not p.is_bot),
+                None,
+            )
+            is_offline_marker = anchor_id.startswith("marker:")
+            can_publish = (player is first_pico) or (is_offline_marker and player.device == "PICO" and not player.is_bot)
+            if (
+                room.state == STATE_WAITING
+                and not room.anchor_id
+                and anchor_id
+                and body.get("publish") is True
+                and can_publish
+            ):
+                room.anchor_id = anchor_id
+                if anchor_id == LBE_ORIGIN_ANCHOR_ID:
+                    room.push_event("头显已启用企业版大空间直连，等待其他头显定位", "info")
+                elif is_offline_marker:
+                    room.push_event(f"离线标定码 #{anchor_id.split(':', 1)[1]} 已绑定，等待头显扫码对齐", "info")
+                else:
+                    room.push_event("场地锚点已发布，等待头显定位", "info")
+                published = True
+
+            if published or player.is_located(room.anchor_id, now) != prev_located:
+                outbox.extend(self._collect_room_state_packets(room))
+        self._dispatch_udp(outbox)
 
     def _handle_leave_room(self, body: Dict[str, Any], addr: Tuple[str, int]) -> None:
         cid = normalize_client_id(body.get("id"))
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
         with self.lock:
             room_code = self.client_room.get(cid) if cid else None
             if not room_code and addr in self.addr_room:
@@ -1522,6 +3539,10 @@ class ArenaServer:
             if not room_code or not cid:
                 return
             room = self.rooms.get(room_code)
+            if room is not None:
+                existing = room.players.get(cid)
+                if existing is not None and existing.session_key and existing.addr is not None and existing.addr != addr:
+                    return
             self.client_room.pop(cid, None)
             if self.addr_room.get(addr) == (room_code, cid):
                 self.addr_room.pop(addr, None)
@@ -1530,12 +3551,14 @@ class ArenaServer:
                 removed = room.remove_player(cid)
                 self._clear_player_addr(room_code, removed)
                 self.log(f"LEAVE room={room.code} id={cid}")
-                self.broadcast_room_state(room)
+                outbox.extend(self._collect_room_state_packets(room))
+        self._dispatch_udp(outbox)
 
     def _handle_switch_team(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
         cid = normalize_client_id(body.get("id"))
         raw_team = body.get("team", None)
         target_team = raw_team if (not isinstance(raw_team, bool) and raw_team in (TEAM_BLUE, TEAM_RED)) else None
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
         with self.lock:
             room_code = self.client_room.get(cid) if cid else None
             if not room_code and addr in self.addr_room:
@@ -1547,26 +3570,34 @@ class ArenaServer:
                 return
             p = room.players.get(cid)
             if p is not None:
+                if p.session_key and p.addr is not None and p.addr != addr:
+                    return
+                if not p.session_key and p.addr is not None and p.addr[0] != addr[0]:
+                    return
                 p.last_seen = now
                 self._rebind_player_addr(room, p, addr)
             if room.switch_team(cid, target_team):
                 self.log(f"SWITCH_TEAM room={room.code} id={cid} -> team={room.players[cid].team} slot={room.players[cid].slot}")
-                self.broadcast_room_state(room)
+                outbox.extend(self._collect_room_state_packets(room))
+        self._dispatch_udp(outbox)
 
-    def _resolve_sender(self, raw_id: bytes, addr: Tuple[str, int]) -> Tuple[Optional[ArenaRoom], Optional[PlayerState]]:
+    def _resolve_sender(self, raw_id: Any, addr: Tuple[str, int]) -> Tuple[Optional[ArenaRoom], Optional[PlayerState]]:
         cid = normalize_client_id(raw_id)
-        room_code = self.client_room.get(cid) if cid else None
-        if room_code and room_code in self.rooms:
-            room = self.rooms[room_code]
-            player = room.players.get(cid)
-            if player is not None:
-                return room, player
         mapped = self.addr_room.get(addr)
-        if mapped:
-            rc, mapped_cid = mapped
-            room = self.rooms.get(rc)
-            if room is not None and mapped_cid in room.players:
-                return room, room.players[mapped_cid]
+        if mapped and (not cid or mapped[1] == cid):
+            room = self.rooms.get(mapped[0])
+            if room is not None:
+                player = room.players.get(mapped[1])
+                if player is not None and not player.is_bot:
+                    return room, player
+        if cid:
+            room_code = self.client_room.get(cid)
+            if room_code and room_code in self.rooms:
+                room = self.rooms[room_code]
+                player = room.players.get(cid)
+                if player is not None and not player.is_bot:
+                    if not player.session_key and (player.addr is None or player.addr[0] == addr[0]):
+                        return room, player
         return None, None
 
     def _handle_pose(self, data: bytes, addr: Tuple[str, int], now: float) -> None:
@@ -1586,6 +3617,7 @@ class ArenaServer:
             _ko_in,
         ) = POSE_STRUCT.unpack_from(data, 0)
 
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
         with self.lock:
             room, player = self._resolve_sender(raw_id, addr)
             if room is None or player is None:
@@ -1611,25 +3643,48 @@ class ArenaServer:
 
             player.head_pos = hpos
             player.head_rot = hrot
-            player.shield_active = bool(s_on)
+            if room.combat_v4:
+                requested = bool(s_on)
+                if player.proto_version >= PROTO_V4 and len(data) >= POSE_STRUCT.size + HAND_STRUCT.size:
+                    hand = HAND_STRUCT.unpack_from(data, POSE_STRUCT.size)
+                    requested = bool(hand[10] & 2)
+                    player.hand_wire = hand[:7] + (hand[7] if player.alive else 0, 0, 0, hand[10] & 1)
+                    if room.state in (STATE_WAITING, STATE_COUNTDOWN) and min(2, hand[9]) != player.build:
+                        player.build = min(2, hand[9])
+                        room.configure_build(player, reset=True)
+                        outbox.extend(self._collect_room_state_packets(room))
+                player.set_shield(requested, now)
+                s_on = int(player.shield_active)
+            else:
+                player.shield_active = bool(s_on)
             player.shield_pos = spos
             player.shield_rot = srot
+            player.pose_dirty = True
+            player.record_pose_history(now)
 
-            # Repack with authoritative slot, canonical 8-byte clientId, petals, and KO count
-            relay_pkt = POSE_STRUCT.pack(
-                MSG_POSE,
-                player.slot,
-                encode_client_id_8(player.client_id),
-                seq,
-                hpos[0], hpos[1], hpos[2],
-                hrot[0], hrot[1], hrot[2], hrot[3],
-                s_on,
-                spos[0], spos[1], spos[2],
-                srot[0], srot[1], srot[2], srot[3],
-                int(clamp(player.petals, 0, 255)),
-                int(player.ko),
+            # V3 clients receive 60Hz batched 0x04 POSE_BATCH snapshots in _sim_and_broadcast_loop;
+            # legacy V2 clients still receive immediate individual 0x01 POSE packets (sent outside lock).
+            has_legacy_peers = any(
+                cid != player.client_id and not p.is_bot and p.addr is not None and p.proto_version < PROTO_V3
+                for cid, p in room.players.items()
             )
-            self._relay_to_others(room, player.client_id, relay_pkt)
+            if has_legacy_peers:
+                relay_pkt = POSE_STRUCT.pack(
+                    MSG_POSE,
+                    player.slot,
+                    encode_client_id_8(player.client_id),
+                    seq,
+                    hpos[0], hpos[1], hpos[2],
+                    hrot[0], hrot[1], hrot[2], hrot[3],
+                    s_on,
+                    spos[0], spos[1], spos[2],
+                    srot[0], srot[1], srot[2], srot[3],
+                    int(clamp(player.petals, 0, 255)),
+                    int(player.ko),
+                )
+                self._collect_relay_to_others(room, player.client_id, relay_pkt, max_proto=PROTO_V2, outbox=outbox)
+
+        self._dispatch_udp(outbox)
 
     def _handle_fire(self, data: bytes, addr: Tuple[str, int], now: float) -> None:
         if len(data) < FIRE_STRUCT.size:
@@ -1645,6 +3700,7 @@ class ArenaServer:
             _in_team,
         ) = FIRE_STRUCT.unpack_from(data, 0)
 
+        outbox: List[Tuple[bytes, Tuple[str, int]]] = []
         with self.lock:
             room, player = self._resolve_sender(raw_id, addr)
             if room is None or player is None:
@@ -1652,141 +3708,97 @@ class ArenaServer:
             player.last_seen = now
             self._rebind_player_addr(room, player, addr)
             if not room.mark_fire_seen(player.client_id, seq):
-                return  # Duplicate UDP fire packet ignored
-
-            origin = sanitize_vec3((ox, oy, oz), tuple(player.head_pos))
-            direction = sanitize_vec3((dx, dy, dz), (0.0, 0.0, 1.0 if player.team == TEAM_BLUE else -1.0))
-            is_charged = 1 if charged else 0
-
-            room.spawn_orb(player, origin, direction, bool(is_charged), player.team, from_bot=False)
-
-            relay_pkt = FIRE_STRUCT.pack(
-                MSG_FIRE,
-                player.slot,
-                encode_client_id_8(player.client_id),
-                seq,
-                origin[0], origin[1], origin[2],
-                direction[0], direction[1], direction[2],
-                is_charged,
-                player.team,
-            )
-            self._relay_to_others(room, player.client_id, relay_pkt)
-
-    def _handle_hit(self, data: bytes, addr: Tuple[str, int], now: float) -> None:
-        if len(data) < HIT_STRUCT.size:
-            return
-        (
-            _msg_type,
-            in_attacker_slot,
-            raw_victim_id,
-            seq,
-            damage,
-        ) = HIT_STRUCT.unpack_from(data, 0)
-
-        victim_id = normalize_client_id(raw_victim_id)
-        if not victim_id:
-            return
-
-        has_reporter = len(data) >= 26
-        reporter_id = normalize_client_id(data[18:26]) if has_reporter else ""
-
-        with self.lock:
-            room: Optional[ArenaRoom] = None
-            sender: Optional[PlayerState] = None
-
-            if has_reporter and reporter_id:
-                r_rc = self.client_room.get(reporter_id)
-                if r_rc and r_rc in self.rooms:
-                    r_room = self.rooms[r_rc]
-                    reporter = r_room.players.get(reporter_id)
-                    if reporter is not None and not reporter.is_bot:
-                        room = r_room
-                        sender = reporter
-                        reporter.last_seen = now
-                        self._rebind_player_addr(room, reporter, addr)
-
-            if room is None:
-                mapped = self.addr_room.get(addr)
-                if mapped:
-                    rc, sender_id = mapped
-                    room = self.rooms.get(rc)
-                    if room is not None:
-                        sender = room.players.get(sender_id)
-            if room is None:
-                v_rc = self.client_room.get(victim_id)
-                if v_rc:
-                    room = self.rooms.get(v_rc)
-            if room is None:
                 return
+            denied = room.state == STATE_PAUSED or not player.alive
+            if room.combat_v4:
+                denied |= room.state != STATE_PLAYING or not player.can_fire(now, bool(charged))
+            if denied:
+                if player.proto_version >= PROTO_V4:
+                    outbox.append((FIRE_REJECT_STRUCT.pack(MSG_FIRE_REJECT, seq), addr))
+            else:
+                origin = sanitize_vec3((ox, oy, oz), tuple(player.head_pos))
+                direction = sanitize_vec3((dx, dy, dz), (0.0, 0.0, 1.0 if player.team == TEAM_BLUE else -1.0))
+                lag_comp = clamp(player.rtt_ms * 0.0005, 0.0, LAG_COMP_MAX_SEC) if player.rtt_ms > 0.0 else 0.0
+                player.last_fire_at = now
+                player.fire_pulse = (player.fire_pulse + 1) & 255
+                player.pose_dirty = True
+                orb = room.spawn_orb(player, origin, direction, bool(charged), player.team, lag_comp_sec=lag_comp)
+                self._broadcast_orb(room, player, orb, now, outbox, seq)
 
-            if sender is not None:
-                sender.last_seen = now
+        self._dispatch_udp(outbox)
 
-            victim = room.players.get(victim_id)
-            if victim is None:
-                return
-
-            if (
-                not has_reporter
-                and sender is None
-                and not victim.is_bot
-                and 0 <= in_attacker_slot < MAX_PLAYERS_PER_ROOM
-                and in_attacker_slot != victim.slot
-                and (victim.addr is None or addr[0] == victim.addr[0])
-            ):
-                victim.last_seen = now
-                self._rebind_player_addr(room, victim, addr)
-
-            # Resolve attacker by explicit attacker_slot first (supports victim-self-reported hits),
-            # falling back to sender when slot is unset/invalid (supports attacker-reported hits).
-            attacker: Optional[PlayerState] = None
-            if 0 <= in_attacker_slot < MAX_PLAYERS_PER_ROOM:
-                cand = room.find_player_by_slot(in_attacker_slot)
-                if cand is not None and cand.client_id != victim.client_id:
-                    if cand.team == victim.team:
-                        return
-                    attacker = cand
-            if attacker is None and sender is not None and sender.client_id != victim.client_id:
-                if sender.team == victim.team:
-                    return
-                attacker = sender
-
-            attacker_key = attacker.client_id if attacker else f"slot{in_attacker_slot}"
-            if not room.mark_hit_seen(attacker_key, victim_id, seq):
-                return  # Duplicate UDP hit packet ignored
-
-            attacker_slot = attacker.slot if attacker is not None else int(clamp(in_attacker_slot, 0, 255))
-            dmg = int(clamp(damage, 1, 8))
-
-            changed = room.apply_authoritative_hit(attacker, victim, dmg, now)
-            if changed:
-                hit_pkt = HIT_STRUCT.pack(
-                    MSG_HIT,
-                    attacker_slot,
-                    encode_client_id_8(victim.client_id),
-                    seq,
-                    dmg,
-                )
-                self._broadcast_binary(room, hit_pkt)
-                self.broadcast_room_state(room)
+    def _broadcast_orb(
+        self, room: ArenaRoom, player: PlayerState, orb: EnergyOrb, now: float,
+        outbox: List[Tuple[bytes, Tuple[str, int]]], client_seq: int = -1,
+    ) -> None:
+        packet = FIRE_STRUCT.pack(MSG_FIRE, player.slot, encode_client_id_8(player.client_id),
+                                 orb.orb_id, *orb.pos, *orb.direction, int(orb.charged), player.team)
+        self._collect_fire_relay(room, player.client_id, packet, now, outbox, orb, client_seq)
 
     # ---- Simulation & Background Loops ----
 
-    def _tick_room(self, room: ArenaRoom, dt: float, now: float) -> None:
+    def _tick_room(
+        self,
+        room: ArenaRoom,
+        dt: float,
+        now: float,
+        outbox: Optional[List[Tuple[bytes, Tuple[str, int]]]] = None,
+    ) -> None:
+        direct_dispatch = outbox is None
+        buf: List[Tuple[bytes, Tuple[str, int]]] = [] if direct_dispatch else outbox
         state_changed = False
 
-        # 1. Timeout disconnected real players (extended 45s timeout in SUMMARY scoreboard)
-        timeout_sec = SUMMARY_PLAYER_TIMEOUT_SEC if room.state == STATE_SUMMARY else PLAYER_TIMEOUT_SEC
-        expired_ids = [
-            cid for cid, p in room.players.items()
-            if (not p.is_bot) and (now - p.last_seen > timeout_sec)
-        ]
-        for cid in expired_ids:
-            removed = room.remove_player(cid)
-            self.client_room.pop(cid, None)
-            self._clear_player_addr(room.code, removed)
-            self._sync_device_room_code(cid, "")
-            self.log(f"TIMEOUT room={room.code} id={cid}")
+        # 1. Timeout disconnected real players (skip while PAUSED so headsets can recover; 45s in SUMMARY)
+        if room.state != STATE_PAUSED:
+            timeout_sec = SUMMARY_PLAYER_TIMEOUT_SEC if room.state == STATE_SUMMARY else PLAYER_TIMEOUT_SEC
+            expired_ids = [
+                cid for cid, p in room.players.items()
+                if (not p.is_bot) and (now - p.last_seen > timeout_sec)
+            ]
+            for cid in expired_ids:
+                removed = room.remove_player(cid)
+                self.client_room.pop(cid, None)
+                self._clear_player_addr(room.code, removed)
+                self._sync_device_room_code(cid, "")
+                self.log(f"TIMEOUT room={room.code} id={cid}")
+                state_changed = True
+
+        # 1b. Auto-pause & resume when PICO headsets lose connection or shared-anchor tracking
+        if room.state in (STATE_COUNTDOWN, STATE_PLAYING) and room.has_pico_players() and not room.ready_to_play(now):
+            room.paused_from = room.state
+            room.paused_at = now
+            room.state = STATE_PAUSED
+            room.orbs.clear()
+            room.push_event("有设备断线或未定位，比赛已暂停", "match")
+            buf.extend(self._collect_room_state_packets(room))
+            if direct_dispatch:
+                self._dispatch_udp(buf)
+            return
+
+        if room.state == STATE_PAUSED:
+            if room.has_pico_players() and not room.ready_to_play(now):
+                return
+            paused_for = max(0.0, now - room.paused_at)
+            for p in room.players.values():
+                if not p.alive and p.respawn_at > 0.0:
+                    p.respawn_at += paused_for
+                if p.invuln_until > room.paused_at:
+                    p.invuln_until += paused_for
+                if p.shield_broken_until > room.paused_at:
+                    p.shield_broken_until += paused_for
+                if p.damage_protected_until > room.paused_at:
+                    p.damage_protected_until += paused_for
+                if p.overload_until > room.paused_at:
+                    p.overload_until += paused_for
+                if p.overdrive_until > room.paused_at:
+                    p.overdrive_until += paused_for
+                p.last_strike = None
+                p.pose_history.clear()
+                if p.hit_flash_until > room.paused_at:
+                    p.hit_flash_until += paused_for
+            room.state = room.paused_from
+            room.paused_at = 0.0
+            room.push_event("设备已恢复，继续比赛", "match")
             state_changed = True
 
         # 2. Match state progression
@@ -1800,25 +3812,41 @@ class ArenaServer:
             room.time_left = max(0.0, room.time_left - dt)
             # Respawn dead players with 1.5s spawn invulnerability
             for p in room.players.values():
+                if room.overtime and p.alive:
+                    p.gain_energy(OVERTIME_ENERGY_PER_SEC * dt)
+                if room.combat_v4 and p.alive and p.shield_hp == 0 and now >= p.shield_broken_until:
+                    p.shield_hp = p.max_shield_hp
+                    p.shield_revision += 1
+                    p.shield_broken_until = 0.0
+                    p.pose_dirty = True
+                    state_changed = True
                 if not p.alive and now >= p.respawn_at:
                     p.alive = True
-                    p.petals = room.rules.max_petals
+                    p.petals = room.max_petals
                     p.invuln_until = now + SPAWN_INVULN_SEC
+                    if room.combat_v4:
+                        room.configure_build(p, reset=True)
                     room.push_event(f"{p.name} respawned", "info")
                     state_changed = True
             if room.time_left <= 0.0:
-                room.finish_match()
+                if room.combat_v4 and room.rules.overtime_enabled and not room.overtime and room.blue_score == room.red_score:
+                    room.begin_overtime()
+                else:
+                    room.finish_match()
                 state_changed = True
 
         # 3. Advance demo bots (smooth movement, head aim quaternion, shields, firing)
-        self._tick_demo_bots(room, dt, now)
+        self._tick_demo_bots(room, dt, now, buf)
 
-        # 4. Advance flying energy orbs + bot orb hit detection
-        hit_changed = self._tick_orbs(room, dt, now)
+        # 4. Advance flying energy orbs + lag-compensated authoritative hit detection
+        hit_changed = self._tick_orbs(room, dt, now, buf)
         if hit_changed:
             state_changed = True
 
-        # 5. Advance impact shockwave visual effects
+        # 5. Flush batched V3 pose snapshot (1 compact UDP packet per V3 player per 60Hz tick)
+        self._collect_pose_batch_packets(room, now, buf)
+
+        # 6. Advance impact shockwave visual effects
         if room.impacts:
             alive_impacts: List[ImpactEffect] = []
             for eff in room.impacts:
@@ -1828,198 +3856,370 @@ class ArenaServer:
             room.impacts = alive_impacts
 
         if state_changed:
-            self.broadcast_room_state(room)
+            buf.extend(self._collect_room_state_packets(room))
+        if direct_dispatch:
+            self._dispatch_udp(buf)
 
-    def _tick_demo_bots(self, room: ArenaRoom, dt: float, now: float) -> None:
+    def _tick_demo_bots(
+        self,
+        room: ArenaRoom,
+        dt: float,
+        now: float,
+        outbox: Optional[List[Tuple[bytes, Tuple[str, int]]]] = None,
+    ) -> None:
         bots = [p for p in room.players.values() if p.is_bot]
         if not bots:
             return
 
+        direct_dispatch = outbox is None
+        buf: List[Tuple[bytes, Tuple[str, int]]] = [] if direct_dispatch else outbox
         has_real_clients = any((not p.is_bot and p.addr is not None) for p in room.players.values())
+        has_legacy_clients = any(
+            (not p.is_bot and p.addr is not None and p.proto_version < PROTO_V3)
+            for p in room.players.values()
+        )
 
+        activated = False
+        poses = {player.client_id: tuple(player.head_pos) for player in room.players.values()}
         for bot in bots:
             t = now + bot.bot_phase
             active_play = room.state == STATE_PLAYING and bot.alive
-
-            # Natural HADO strafing + depth weaving + crouch dodge
-            strafe_amp = 1.25 if active_play else 0.45
-            depth_amp = 0.55 if active_play else 0.20
-            x = clamp(bot.bot_home_x + math.sin(t * 1.15) * strafe_amp, -2.55, 2.55)
-            if bot.team == TEAM_BLUE:
-                z = clamp(bot.bot_home_z + math.cos(t * 0.85) * depth_amp, BLUE_MIN_Z + 0.4, BLUE_MAX_Z)
-            else:
-                z = clamp(bot.bot_home_z + math.cos(t * 0.85) * depth_amp, RED_MIN_Z, RED_MAX_Z - 0.35)
-            crouch = 0.22 * max(0.0, math.sin(t * 1.9 + 0.7)) if active_play else 0.0
-            y = 1.62 - crouch + math.sin(t * 2.6) * 0.04
-            bot.head_pos = [x, y, z]
-
-            # Pick nearest living opponent to track with full 3D head quaternion
+            self._move_bot(room, bot, poses, t, dt, active_play)
             enemies = [p for p in room.players.values() if p.team != bot.team and p.alive]
-            if enemies:
-                target = min(
-                    enemies,
-                    key=lambda e: (e.head_pos[0] - x) ** 2 + (e.head_pos[2] - z) ** 2,
-                )
-                tx = target.head_pos[0] + math.sin(t * 2.1) * 0.14
-                ty = target.head_pos[1] - 0.18 + math.cos(t * 1.7) * 0.08
-                tz = target.head_pos[2]
-                bot.head_rot = quat_from_look_dir(tx - x, ty - y, tz - z)
+            target = min(enemies, key=lambda p: math.hypot(p.head_pos[0] - bot.head_pos[0], p.head_pos[2] - bot.head_pos[2])
+                         + .34 * (p.petals > 1), default=None)
+            if target:
+                aim = [target.head_pos[0] + math.sin(t * 2.1) * .14,
+                       max(.55, target.head_pos[1] - .36) + math.cos(t * 1.7) * .08, target.head_pos[2]]
             else:
-                look_z = 3.2 if bot.team == TEAM_BLUE else -0.6
-                bot.head_rot = quat_from_look_dir(math.sin(t * 0.7) * 1.2 - x, -0.06, look_z - z)
+                aim = [bot.head_pos[0], 1.24, 3.2 if bot.team == TEAM_BLUE else -.6]
+            bot.head_rot = quat_from_look_dir(*(a - b for a, b in zip(aim, bot.head_pos)))
 
-            # Periodic holographic shield defense (react to incoming enemy orbs!)
-            incoming_threat = False
-            if active_play:
-                for orb in room.orbs:
-                    if orb.team == bot.team:
-                        continue
-                    odx = bot.head_pos[0] - orb.pos[0]
-                    odz = bot.head_pos[2] - orb.pos[2]
-                    dist_sq = odx * odx + odz * odz
-                    if dist_sq < 6.5 and (odx * orb.direction[0] + odz * orb.direction[2]) > 0.25:
-                        incoming_threat = True
-                        break
-
-            if active_play and incoming_threat and now >= bot.bot_shield_cd_until and not bot.shield_active:
-                bot.shield_active = True
-                bot.bot_shield_until = now + 1.35
-                bot.bot_shield_cd_until = now + 4.2
-            elif bot.shield_active and now >= bot.bot_shield_until:
-                bot.shield_active = False
-
-            fwd = quat_rotate_vec(bot.head_rot, (0.0, 0.0, 1.0))
+            self._defend_bot(room, bot, now, active_play)
             if bot.shield_active:
-                bot.shield_pos = [
-                    bot.head_pos[0] + fwd[0] * 0.82,
-                    max(0.85, bot.head_pos[1] - 0.12 + fwd[1] * 0.82),
-                    bot.head_pos[2] + fwd[2] * 0.82,
-                ]
-                bot.shield_rot = list(bot.head_rot)
+                forward = quat_rotate_vec(bot.head_rot, (0.0, 0.0, 1.0))
+                point = bot.combat_pose(now).chest
+                bot.shield_pos = [point[0] + forward[0] * .61, point[1] + .03, point[2] + forward[2] * .61]
+            if active_play and room.activate_overdrive(bot, now):
+                activated = True
+            self._aim_and_fire_bot(room, bot, target, aim, now, dt, active_play, has_real_clients, buf)
+            bot.record_pose_history(now)
 
-            # Fire energy orbs during PLAYING (or gentle showcase shots in WAITING if bots on both sides)
-            if active_play and enemies and now >= bot.bot_next_fire:
-                charged = random.random() < 0.28
-                right = quat_rotate_vec(bot.head_rot, (1.0, 0.0, 0.0))
-                origin = [
-                    bot.head_pos[0] + right[0] * 0.22 + fwd[0] * 0.35,
-                    bot.head_pos[1] - 0.10 + fwd[1] * 0.35,
-                    bot.head_pos[2] + right[2] * 0.22 + fwd[2] * 0.35,
-                ]
-                # Slight aim spread so matches feel exciting and natural
-                aim = [
-                    fwd[0] + random.uniform(-0.06, 0.06),
-                    fwd[1] + random.uniform(-0.04, 0.04),
-                    fwd[2] + random.uniform(-0.06, 0.06),
-                ]
-                room.spawn_orb(bot, origin, aim, charged, bot.team, from_bot=True)
-                bot.bot_next_fire = now + random.uniform(0.95, 1.85)
-
-                if has_real_clients:
-                    fseq = bot.bot_fire_seq
-                    bot.bot_fire_seq += 1
-                    fpkt = FIRE_STRUCT.pack(
-                        MSG_FIRE,
-                        bot.slot,
-                        encode_client_id_8(bot.client_id),
-                        fseq,
-                        origin[0], origin[1], origin[2],
-                        aim[0], aim[1], aim[2],
-                        1 if charged else 0,
-                        bot.team,
-                    )
-                    self._relay_to_others(room, bot.client_id, fpkt)
-
-            # Stream bot POSE to real UDP clients so headsets see live bots in 3D!
+            # Stream bot POSE to real UDP clients (V3 clients receive via batched 0x04 POSE_BATCH!)
             if has_real_clients:
                 pseq = bot.bot_seq
                 bot.bot_seq += 1
-                ppkt = POSE_STRUCT.pack(
-                    MSG_POSE,
-                    bot.slot,
-                    encode_client_id_8(bot.client_id),
-                    pseq,
-                    bot.head_pos[0], bot.head_pos[1], bot.head_pos[2],
-                    bot.head_rot[0], bot.head_rot[1], bot.head_rot[2], bot.head_rot[3],
-                    1 if bot.shield_active else 0,
-                    bot.shield_pos[0], bot.shield_pos[1], bot.shield_pos[2],
-                    bot.shield_rot[0], bot.shield_rot[1], bot.shield_rot[2], bot.shield_rot[3],
-                    int(clamp(bot.petals, 0, 255)),
-                    int(bot.ko),
-                )
-                self._relay_to_others(room, bot.client_id, ppkt)
+                bot.pose_dirty = True
+                if has_legacy_clients:
+                    ppkt = POSE_STRUCT.pack(
+                        MSG_POSE,
+                        bot.slot,
+                        encode_client_id_8(bot.client_id),
+                        pseq,
+                        bot.head_pos[0], bot.head_pos[1], bot.head_pos[2],
+                        bot.head_rot[0], bot.head_rot[1], bot.head_rot[2], bot.head_rot[3],
+                        1 if bot.shield_active else 0,
+                        bot.shield_pos[0], bot.shield_pos[1], bot.shield_pos[2],
+                        bot.shield_rot[0], bot.shield_rot[1], bot.shield_rot[2], bot.shield_rot[3],
+                        int(clamp(bot.petals, 0, 255)),
+                        int(bot.ko),
+                    )
+                    self._collect_relay_to_others(room, bot.client_id, ppkt, max_proto=PROTO_V2, outbox=buf)
 
-    def _tick_orbs(self, room: ArenaRoom, dt: float, now: float) -> bool:
+        if activated:
+            buf.extend(self._collect_room_state_packets(room))
+        if direct_dispatch:
+            self._dispatch_udp(buf)
+
+    @staticmethod
+    def _move_bot(room: ArenaRoom, bot: PlayerState, poses: Dict[str, Tuple[float, ...]],
+                  t: float, dt: float, active: bool) -> None:
+        if room.state not in (STATE_WAITING, STATE_COUNTDOWN, STATE_PLAYING) or not bot.alive:
+            return
+        x = bot.bot_home_x + math.sin(t * 1.15) * (1.05 if active else .22)
+        z = bot.bot_home_z + math.cos(t * .85) * (.52 if active else .12)
+        old_x, _, old_z = poses[bot.client_id]
+        for teammate in room.players.values():
+            if teammate is bot or teammate.team != bot.team or not teammate.alive:
+                continue
+            tx, _, tz = poses[teammate.client_id]
+            dx, dz = old_x - tx, old_z - tz
+            distance = math.hypot(dx, dz)
+            if (active and not teammate.is_bot and 0 < distance < 2.4 and math.sin(t * .43) > .72):
+                # Periodically hold a near shoulder lane for the headset proximity check.
+                x, z = tx + dx / distance * .78, tz + dz / distance * .78
+            spacing = 1.03 if teammate.is_bot else .71
+            dx, dz = x - tx, z - tz
+            distance = math.hypot(dx, dz)
+            if distance < spacing:
+                if distance < 1e-5:
+                    dx, dz, distance = (1.0 if bot.slot > teammate.slot else -1.0), 0.0, 1.0
+                x, z = tx + dx / distance * spacing, tz + dz / distance * spacing
+        lo, hi = (-1.36, 1.15) if bot.team == TEAM_BLUE else (1.95, 4.46)
+        x, z = clamp(x, -2.55, 2.55), clamp(z, lo, hi)
+        blend = 1.0 - math.exp(-3.5 * dt)
+        crouch = .22 * max(0.0, math.sin(t * 1.9 + .7)) if active else 0.0
+        bot.head_pos = [old_x + (x - old_x) * blend, 1.62 - crouch + math.sin(t * 2.6) * .03,
+                        clamp(old_z + (z - old_z) * blend, lo, hi)]
+
+    def _defend_bot(self, room: ArenaRoom, bot: PlayerState, now: float, active: bool) -> None:
+        if not active or now >= bot.bot_shield_until:
+            bot.set_shield(False, now)
+        if not active or now < bot.bot_shield_cd_until or bot.shield_active or bot.shield_hp <= 0:
+            return
+        point = bot.combat_pose(now).chest
+        nearest = .40
+        threat = None
+        for orb in room.orbs:
+            if orb.team == bot.team:
+                continue
+            hit = self._sphere_hit(orb.pos, orb.direction, point, CHEST_RADIUS_M + orb.radius + .15,
+                                   min(nearest, max(0.0, orb.ttl - orb.age)) * orb.speed)
+            if hit is not None and hit / orb.speed < nearest:
+                nearest, threat = hit / orb.speed, orb
+        if threat is None or bot.bot_threat_id == threat.orb_id:
+            return
+        bot.bot_threat_id = threat.orb_id
+        if random.random() >= .76:
+            return
+        bot.set_shield(True, now)
+        bot.bot_shield_until = now + random.uniform(.43, .98)
+        bot.bot_shield_cd_until = now + random.uniform(1.07, 1.90)
+        bot.shield_rot = quat_from_look_dir(*(-value for value in threat.direction))
+
+    def _aim_and_fire_bot(self, room: ArenaRoom, bot: PlayerState, target: Optional[PlayerState], aim: List[float],
+                          now: float, dt: float, active: bool, relay: bool,
+                          outbox: List[Tuple[bytes, Tuple[str, int]]]) -> None:
+        ready = active and target is not None and now >= bot.bot_next_fire
+        charged = bot.bot_heavy_next
+        if ready and not bot.shield_active:
+            bot.bot_charge += dt * (1.5 if now < bot.overdrive_until else 1.0)
+        forward = quat_rotate_vec(bot.head_rot, (0.0, 0.0, 1.0))
+        right = quat_rotate_vec(bot.head_rot, (1.0, 0.0, 0.0))
+        lift = clamp(bot.bot_charge / .58, 0.0, 1.0)
+        hand = [h + f * (.26 + .19 * lift) + r * .24 for h, f, r in zip(bot.head_pos, forward, right)]
+        hand[1] = bot.head_pos[1] - .48 + .19 * lift
+        direction = [a - b for a, b in zip(aim, hand)]
+        rotation = quat_from_look_dir(*direction)
+        bot.hand_wire = (*[round(value * 100) for value in hand], *[round(q * 32767) for q in rotation],
+                         round(255 * clamp(bot.bot_charge, 0.0, 1.0)), 0, 0, int(bot.alive))
+        if not ready or bot.bot_charge < (.58 if charged else (.0 if bot.shield_active else .11)):
+            return
+        if room.combat_v4 and not bot.can_fire(now, charged):
+            return
+        direction = [value + random.uniform(-.12, .12) for value in direction]
+        orb = room.spawn_orb(bot, hand, direction, charged, bot.team, from_bot=True)
+        bot.last_fire_at = now
+        bot.bot_charge = 0.0
+        bot.bot_heavy_next = not charged
+        bot.bot_next_fire = now + random.uniform(.48, .88)
+        bot.fire_pulse = (bot.fire_pulse + 1) & 255
+        if relay:
+            self._broadcast_orb(room, bot, orb, now, outbox)
+
+    @staticmethod
+    def _sphere_hit(
+        start: List[float],
+        direction: List[float],
+        center: List[float],
+        radius: float,
+        travel: float,
+    ) -> Optional[float]:
+        offset = [start[i] - center[i] for i in range(3)]
+        distance_sq = sum(value * value for value in offset) - radius * radius
+        if distance_sq <= 0.0:
+            return 0.0
+        projection = sum(offset[i] * direction[i] for i in range(3))
+        discriminant = projection * projection - distance_sq
+        if projection >= 0.0 or discriminant < 0.0:
+            return None
+        entry = -projection - math.sqrt(discriminant)
+        return entry if entry <= travel else None
+
+    @staticmethod
+    def _shield_hit(
+        start: List[float],
+        direction: List[float],
+        center: List[float],
+        rotation: List[float],
+        travel: float,
+    ) -> Optional[float]:
+        normal = quat_rotate_vec(rotation, (0.0, 0.0, 1.0))
+        approach = sum(direction[i] * normal[i] for i in range(3))
+        if abs(approach) < 0.0001:
+            return None
+        offset = [start[i] - center[i] for i in range(3)]
+        distance = -sum(offset[i] * normal[i] for i in range(3)) / approach
+        if not 0.0 <= distance <= travel:
+            return None
+        radius_sq = sum((offset[i] + direction[i] * distance) ** 2 for i in range(3))
+        return distance if radius_sq <= SHIELD_BLOCK_RADIUS_M ** 2 else None
+
+    def _tick_orbs(
+        self,
+        room: ArenaRoom,
+        dt: float,
+        now: float,
+        outbox: Optional[List[Tuple[bytes, Tuple[str, int]]]] = None,
+    ) -> bool:
         if not room.orbs:
             return False
+        direct_dispatch = outbox is None
+        buf: List[Tuple[bytes, Tuple[str, int]]] = [] if direct_dispatch else outbox
         state_changed = False
         remaining: List[EnergyOrb] = []
+        reflected: List[Tuple[PlayerState, List[float], List[float]]] = []
+        check_combat = room.state == STATE_PLAYING
 
         for orb in room.orbs:
+            start = orb.pos
+            travel = min(dt, max(0.0, orb.ttl - orb.age)) * orb.speed
             orb.age += dt
-            if orb.age >= orb.ttl:
-                continue
-
-            orb.pos[0] += orb.direction[0] * orb.speed * dt
-            orb.pos[1] += orb.direction[1] * orb.speed * dt
-            orb.pos[2] += orb.direction[2] * orb.speed * dt
-            orb.trail.append(list(orb.pos))
-
-            # Out-of-arena boundary check
-            if (
-                abs(orb.pos[0]) > 4.6
-                or orb.pos[1] < 0.05
-                or orb.pos[1] > COURT_WALL_MAX_Y
-                or orb.pos[2] < COURT_WALL_MIN_Z
-                or orb.pos[2] > COURT_WALL_MAX_Z
-            ):
-                continue
-
-            consumed = False
-            # Check shield blocks & bot hits (for real players vs real players, client sends authoritative 0x03 HIT;
-            # for demo bots or orbs hitting demo bots, server resolves collisions seamlessly!)
-            for target in room.players.values():
-                if target.team == orb.team or not target.alive:
+            if room.combat_v4:
+                # Clip the swept segment before contacts beyond the court are considered.
+                for point, direction, lo, hi in zip(start, orb.direction, (-4.6, .05, COURT_WALL_MIN_Z), (4.6, COURT_WALL_MAX_Y, COURT_WALL_MAX_Z)):
+                    if not lo <= point <= hi:
+                        travel = -1.0
+                        break
+                    if direction != 0.0:
+                        travel = min(travel, ((hi if direction > 0.0 else lo) - point) / direction)
+                if travel <= 0.0:
                     continue
+            closest = travel
+            victim: Optional[PlayerState] = None
+            blocked = False
+            shield_age = math.inf
 
-                # Check shield intercept
-                if target.shield_active:
-                    sdx = orb.pos[0] - target.shield_pos[0]
-                    sdy = orb.pos[1] - target.shield_pos[1]
-                    sdz = orb.pos[2] - target.shield_pos[2]
-                    if (sdx * sdx + sdy * sdy + sdz * sdz) <= 0.62 * 0.62:
-                        room.add_impact(orb.pos, "shield", target.team, ttl=0.4)
-                        consumed = True
-                        break
+            if check_combat:
+                for target in room.players.values():
+                    if target.team == orb.team or not target.alive:
+                        continue
+                    rewind = min(LAG_COMP_MAX_SEC, orb.lag_comp_sec + target.rtt_ms * 0.0005)
+                    sample_time = now - rewind
+                    pose = target.sample_pose_at(sample_time, now) if rewind > .001 else target.combat_pose(now)
+                    if pose.shield_active and (not room.combat_v4 or target.shield_hp > 0):
+                        hit = self._shield_hit(start, orb.direction, pose.shield_pos, pose.shield_rot, closest)
+                        if hit is not None and (victim is None or hit < closest):
+                            closest, victim, blocked = hit, target, True
+                            shield_age = (now if pose.time == now else sample_time) - pose.shield_raised_at
+                    for center, radius in ((pose.chest, CHEST_RADIUS_M), (pose.head, HEAD_RADIUS_M)):
+                        hit = self._sphere_hit(start, orb.direction, center, radius + orb.radius, closest)
+                        if hit is not None and (victim is None or hit < closest):
+                            closest, victim, blocked = hit, target, False
 
-                # Check body hit (resolve if shooter OR target is a demo bot)
-                if orb.from_bot or target.is_bot:
-                    torso_y = max(0.75, target.head_pos[1] - 0.34)
-                    bdx = orb.pos[0] - target.head_pos[0]
-                    bdy = orb.pos[1] - torso_y
-                    bdz = orb.pos[2] - target.head_pos[2]
-                    hit_r = 0.56 if orb.charged else 0.44
-                    if (bdx * bdx + bdy * bdy * 0.65 + bdz * bdz) <= hit_r * hit_r:
-                        attacker = room.players.get(orb.owner_id)
-                        dmg = 2 if orb.charged else 1
-                        if room.apply_authoritative_hit(attacker, target, dmg, now):
-                            state_changed = True
-                            hit_pkt = HIT_STRUCT.pack(
-                                MSG_HIT,
-                                orb.owner_slot,
-                                encode_client_id_8(target.client_id),
-                                orb.orb_id,
-                                dmg,
-                            )
-                            self._broadcast_binary(room, hit_pkt)
-                        consumed = True
-                        break
+            orb.pos = [start[i] + orb.direction[i] * closest for i in range(3)]
+            if victim is not None:
+                attacker = room.players.get(orb.owner_id)
+                damage = 0
+                kind = HIT_BLOCK
+                if blocked:
+                    if room.combat_v4:
+                        if 0.0 <= shield_age <= PARRY_WINDOW_SEC:
+                            kind = HIT_PARRY
+                            victim.parries += 1
+                            victim.gain_energy(30)
+                            room.tactical("parry", victim, attacker, orb.pos, now)
+                            direction = [-value for value in orb.direction]
+                            reflected.append((victim, [p + d * .012 for p, d in zip(orb.pos, direction)], direction))
+                        else:
+                            bonus = room.crossfire(attacker, victim, orb.direction, orb.pos, now)
+                            victim.gain_energy(12)
+                            if attacker is not None:
+                                attacker.hits += 1
+                                attacker.gain_energy(18)
+                            victim.shield_hp = max(0, victim.shield_hp - (2 if orb.charged else 1) - bonus)
+                            victim.shield_revision += 1
+                            if victim.shield_hp == 0:
+                                kind = HIT_SHATTER
+                                victim.shield_active = False
+                                victim.shield_broken_until = now + SHIELD_RECHARGE_SEC
+                                victim.overload_until = now + SHIELD_OVERLOAD_SEC
+                                victim.pose_history.clear()
+                                victim.pose_dirty = True
+                                if attacker is not None:
+                                    attacker.breaks += 1
+                                    room.tactical("shieldBreak", attacker, victim, orb.pos, now)
+                        self._guardian_save(room, orb, victim, now)
+                        state_changed = True
+                    name = {HIT_BLOCK: "shield", HIT_PARRY: "parry", HIT_SHATTER: "shieldBreak"}[kind]
+                    room.add_impact(orb.pos, name, victim.team, ttl=.65 if kind == HIT_SHATTER else .4)
+                elif now >= max(victim.invuln_until, victim.damage_protected_until):
+                    bonus = room.crossfire(attacker, victim, orb.direction, orb.pos, now) if room.combat_v4 else 0
+                    damage = orb.damage + bonus
+                    room.apply_authoritative_hit(attacker, victim, damage, now, orb.pos)
+                    if room.decisive_ko:
+                        orb.trail.append(list(orb.pos))
+                        room.decisive_orb = orb.to_dict()
+                    kind = HIT_BODY
+                    state_changed = True
+                elif room.combat_v4:
+                    kind = HIT_PROTECTED
+                else:
+                    continue
+                packet = HIT_STRUCT.pack(MSG_HIT, orb.owner_slot, encode_client_id_8(victim.client_id), orb.orb_id, damage)
+                detail = HIT_V4_STRUCT.pack(kind, victim.shield_hp, victim.shield_revision, *orb.pos) if room.combat_v4 else None
+                self._collect_hit_broadcast(room, packet, now, buf, detail)
+                if room.state != STATE_PLAYING:
+                    remaining.clear()
+                    break
+                continue
 
-            if not consumed:
+            x, y, z = orb.pos
+            if (
+                orb.age < orb.ttl
+                and abs(x) <= 4.6
+                and 0.05 <= y <= COURT_WALL_MAX_Y
+                and COURT_WALL_MIN_Z <= z <= COURT_WALL_MAX_Z
+            ):
+                orb.trail.append(list(orb.pos))
                 remaining.append(orb)
 
         room.orbs = remaining
+        if room.state == STATE_PLAYING:
+            for player, origin, direction in reflected:
+                orb = room.spawn_orb(player, origin, direction, True, player.team)
+                self._broadcast_orb(room, player, orb, now, buf)
+        if direct_dispatch:
+            self._dispatch_udp(buf)
         return state_changed
+
+    def _guardian_save(self, room: ArenaRoom, orb: EnergyOrb, blocker: PlayerState, now: float) -> None:
+        start = [p + d * .012 for p, d in zip(orb.pos, orb.direction)]
+        saved = None
+        nearest = GUARDIAN_RANGE - .012
+        for teammate in room.players.values():
+            if teammate is blocker or teammate.team != blocker.team or not teammate.alive:
+                continue
+            if teammate.petals != 1 and now >= teammate.overload_until:
+                continue
+            rewind = min(LAG_COMP_MAX_SEC, orb.lag_comp_sec + teammate.rtt_ms * .0005)
+            pose = teammate.sample_pose_at(now - rewind, now) if rewind > .001 else teammate.combat_pose(now)
+            for center, radius in ((pose.chest, CHEST_RADIUS_M), (pose.head, HEAD_RADIUS_M)):
+                if sum((x - p) * d for x, p, d in zip(center, start, orb.direction)) <= 0:
+                    continue
+                hit = self._sphere_hit(start, orb.direction, center, radius + orb.radius, nearest)
+                if hit is not None and hit < nearest:
+                    saved, nearest = teammate, hit
+        if saved is not None:
+            blocker.saves += 1
+            blocker.gain_energy(25)
+            room.tactical("guardian", blocker, saved, orb.pos, now)
+
+    def _send_discovery_beacon(self) -> None:
+        beacon = self.build_discovery_beacon()
+        for baddr in self.broadcast_addrs:
+            target = (baddr, self.discovery_port)
+            if os.name == "nt" and self.host == "0.0.0.0" and baddr == "255.255.255.255":
+                # A wildcard socket can broadcast on the default adapter and miss the Wi-Fi.
+                for ip in self.lan_ips:
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                            sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                            sender.bind((ip, 0))
+                            sender.sendto(beacon, target)
+                    except OSError:
+                        continue
+            self._send_udp(beacon, target)
 
     def _udp_recv_loop(self) -> None:
         sock = self._udp_sock
@@ -2039,36 +4239,61 @@ class ArenaServer:
                 self.log(f"UDP packet error from {addr}: {exc}")
 
     def _sim_and_broadcast_loop(self) -> None:
+        """Fixed-deadline 60Hz combat + V3 pose batch loop; zero UDP I/O or pruning under self.lock."""
         tick_dt = 1.0 / TICK_RATE_HZ
         last_tick = time.monotonic()
+        next_tick = last_tick + tick_dt
         last_heartbeat = last_tick
-        last_beacon = last_tick - BEACON_INTERVAL_SEC  # Broadcast immediately on startup
 
         while not self._stop_event.is_set():
             now = time.monotonic()
-            dt = clamp(now - last_tick, 0.001, 0.1)
+            dt = clamp(now - last_tick, 0.001, 0.05)
             last_tick = now
 
+            outbox: List[Tuple[bytes, Tuple[str, int]]] = []
             with self.lock:
-                self.prune_devices(now)
                 for room in list(self.rooms.values()):
-                    self._tick_room(room, dt, now)
+                    self._tick_room(room, dt, now, outbox)
 
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC:
                     last_heartbeat = now
                     for room in list(self.rooms.values()):
-                        self.broadcast_room_state(room)
+                        outbox.extend(self._collect_room_state_packets(room))
 
+                if self._delayed_sends:
+                    pending: List[Tuple[float, bytes, Tuple[str, int]]] = []
+                    for due_at, pkt, dst in self._delayed_sends:
+                        if now >= due_at:
+                            outbox.append((pkt, dst))
+                        else:
+                            pending.append((due_at, pkt, dst))
+                    self._delayed_sends = pending
+
+            # Dispatch all UDP packets strictly outside self.lock
+            self._dispatch_udp(outbox)
+
+            now_after = time.monotonic()
+            if next_tick < now_after - tick_dt * 2.0:
+                next_tick = now_after + tick_dt
+            else:
+                next_tick += tick_dt
+            sleep_for = next_tick - now_after
+            if sleep_for > 0.0005:
+                self._stop_event.wait(sleep_for)
+
+    def _beacon_and_prune_loop(self) -> None:
+        """Separate 1Hz maintenance thread for LAN discovery beacons and non-blocking pruning."""
+        last_beacon = time.monotonic() - BEACON_INTERVAL_SEC  # Broadcast immediately on startup
+        last_prune = time.monotonic()
+        while not self._stop_event.is_set():
+            now = time.monotonic()
             if now - last_beacon >= BEACON_INTERVAL_SEC:
                 last_beacon = now
-                beacon = self.build_discovery_beacon()
-                for baddr in self.broadcast_addrs:
-                    self._send_udp(beacon, (baddr, self.discovery_port))
-
-            elapsed = time.monotonic() - now
-            sleep_for = tick_dt - elapsed
-            if sleep_for > 0.001:
-                self._stop_event.wait(sleep_for)
+                self._send_discovery_beacon()
+            if now - last_prune >= PRUNE_INTERVAL_SEC:
+                last_prune = now
+                self.prune_devices(now)
+            self._stop_event.wait(0.25)
 
     # ---- HTTP Handler Factory ----
 
@@ -2084,14 +4309,79 @@ class ArenaServer:
 
         class ArenaHTTPHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
 
             def log_message(self, format: str, *args: Any) -> None:
                 return  # Keep console clean (avoid 30fps poll/SSE spam)
 
+            def _is_local_console(self) -> bool:
+                host = self.headers.get("Host", "").lower()
+                origin = self.headers.get("Origin", "")
+                return (
+                    self.client_address[0] in {"127.0.0.1", "::1"}
+                    and bool(re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1|\[::1\])(?::\d+)?", host))
+                    and (not origin or origin in {f"http://{host}", f"https://{host}"})
+                )
+
             def _send_cors(self) -> None:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, If-Match")
+                self.send_header("Access-Control-Expose-Headers", "ETag, Location")
+
+            def _read_raw_body(self, max_bytes: int = MAX_SDP_BYTES) -> bytes:
+                has_te, tokens, te_desc = self._parse_transfer_encoding()
+                if has_te:
+                    if tokens == ["chunked"]:
+                        return self._read_chunked_with_timeout(max_bytes)
+                    raise _HttpBodyError(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        f"Unsupported Transfer-Encoding: {te_desc}",
+                        close_conn=True,
+                    )
+                cl_values = self.headers.get_all("Content-Length") or []
+                if len(cl_values) > 1:
+                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Multiple Content-Length headers", close_conn=True)
+                raw_len = cl_values[0] if cl_values else None
+                if raw_len is None or not str(raw_len).strip():
+                    return b""
+                try:
+                    length = int(str(raw_len).strip())
+                except ValueError as exc:
+                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length", close_conn=True) from exc
+                if length < 0:
+                    raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length", close_conn=True)
+                if length == 0:
+                    return b""
+                if length > max_bytes:
+                    raise _HttpBodyError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request Entity Too Large", close_conn=True)
+                return self._read_fixed_body(length, "Incomplete request body")
+
+            def _send_whep_proxy_response(
+                self,
+                status: int,
+                headers: Dict[str, str],
+                body: bytes,
+                mtx_path: str = "",
+            ) -> None:
+                self.send_response(status)
+                self._send_cors()
+                ctype = headers.get("content-type", "application/sdp" if body else "text/plain")
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                etag = headers.get("etag")
+                if etag:
+                    self.send_header("ETag", etag)
+                loc = headers.get("location")
+                if loc and mtx_path:
+                    # Rewrite MediaMTX /<path>/whep/<session> -> /api/whep-session/<path>/<session>
+                    loc_parts = [p for p in urllib.parse.urlparse(loc).path.strip("/").split("/") if p]
+                    if len(loc_parts) >= 3 and loc_parts[-2] == "whep" and MEDIAMTX_SESSION_RE.match(loc_parts[-1]):
+                        self.send_header("Location", f"/api/whep-session/{mtx_path}/{loc_parts[-1]}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
 
             def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
                 raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -2206,11 +4496,11 @@ class ArenaServer:
                     raise _HttpBodyError(HTTPStatus.BAD_REQUEST, incomplete_msg, close_conn=True)
                 return raw
 
-            def _read_json_body(self) -> Dict[str, Any]:
+            def _read_json_body(self, max_bytes: int = 65536) -> Dict[str, Any]:
                 has_te, tokens, te_desc = self._parse_transfer_encoding()
                 if has_te:
                     if tokens == ["chunked"]:
-                        raw = self._read_chunked_with_timeout(65536)
+                        raw = self._read_chunked_with_timeout(max_bytes)
                         if not raw:
                             return {}
                         parsed = json.loads(raw.decode("utf-8"))
@@ -2238,7 +4528,7 @@ class ArenaServer:
                         raise _HttpBodyError(HTTPStatus.BAD_REQUEST, "Invalid Content-Length", close_conn=True)
                 if length <= 0:
                     return {}
-                if length > 65536:
+                if length > max_bytes:
                     raise _HttpBodyError(
                         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                         "Request Entity Too Large",
@@ -2279,13 +4569,78 @@ class ArenaServer:
                     self.wfile.write(html)
                     return
 
+                if path in ("/marker-print", "/marker_board.html"):
+                    try:
+                        html = server_ref.marker_board_path.read_bytes()
+                    except OSError:
+                        self._send_json({"error": "marker_board.html not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self._send_cors()
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+
+                if path == "/yolo_seg_camera.js":
+                    try:
+                        js_bytes = server_ref.yolo_script_path.read_bytes()
+                    except OSError:
+                        self._send_json({"error": "yolo_seg_camera.js not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self._send_cors()
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(js_bytes)))
+                    self.end_headers()
+                    self.wfile.write(js_bytes)
+                    return
+
+                if len(parts) == 3 and parts[:2] == ["vendor", "yolo"]:
+                    fname = parts[2]
+                    mime = YOLO_VENDOR_MIME.get(fname)
+                    if not mime:
+                        self._send_json({"error": "Unknown vendor asset"}, HTTPStatus.NOT_FOUND)
+                        return
+                    asset_path = server_ref.yolo_vendor_dir / fname
+                    try:
+                        blob = asset_path.read_bytes()
+                    except OSError:
+                        self._send_json({"error": f"Vendor asset missing: {fname}"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self._send_cors()
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+
+                if path == "/api/sideline/calibration":
+                    self._send_json({
+                        "ok": True,
+                        "calibration": server_ref.get_sideline_calibration(),
+                    })
+                    return
+
                 if path == "/api/info":
                     self._send_json({
                         "version": "V2",
+                        "proto": PROTO_V3,
+                        "tickRate": TICK_RATE_HZ,
+                        "cloudRoomCodes": bool(server_ref.room_code_url),
+                        "directorJoinEnabled": self._is_local_console(),
                         "udpPort": server_ref.udp_port,
                         "httpPort": server_ref.http_port,
                         "discoveryPort": server_ref.discovery_port,
                         "lanIps": server_ref.lan_ips,
+                        "serverNet": server_ref._get_server_net_info(force_refresh=True),
+                        "media": server_ref._get_media_status(),
+                        "yolo": server_ref._get_yolo_status(),
                         "uptime": round(time.monotonic() - server_ref.started_at, 1),
                     })
                     return
@@ -2319,12 +4674,10 @@ class ArenaServer:
                 if path == "/api/state":
                     code = (query.get("code") or [None])[0]
                     now = time.monotonic()
-                    with server_ref.lock:
-                        room = server_ref.get_room(code)
-                        if room is None:
-                            self._send_json({"error": "Room not found", "rooms": []}, HTTPStatus.NOT_FOUND)
-                            return
-                        snap = room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta)
+                    snap = server_ref._build_spectator_state_unlocked_fpv(code, now)
+                    if snap is None:
+                        self._send_json({"error": "Room not found", "rooms": []}, HTTPStatus.NOT_FOUND)
+                        return
                     self._send_json(snap)
                     return
 
@@ -2333,25 +4686,40 @@ class ArenaServer:
                     self._handle_sse_stream(code)
                     return
 
-                # GET /api/fpv/<client_id>.jpg
+                # GET /api/fpv/<client_id>.jpg (supports ETag/If-None-Match 304 + wakes on-demand FPV)
                 if len(parts) == 3 and parts[:2] == ["api", "fpv"] and parts[2].endswith(".jpg"):
                     cid = urllib.parse.unquote(parts[2][:-4])
                     if not FPV_CLIENT_ID_RE.match(cid):
                         self._send_json({"error": "Invalid client_id"}, HTTPStatus.BAD_REQUEST)
                         return
+                    watch_lvl = 1 if (query.get("wall") or [None])[0] == "1" else 2
+                    server_ref._register_fpv_watch(cid, level=watch_lvl)
                     now = time.monotonic()
                     slot = server_ref._get_fpv_slot(cid)
                     frame: Optional[bytes] = None
+                    frame_seq = 0
                     if slot is not None:
                         with slot.cond:
                             if slot.frame is not None and (now - slot.updated_at) <= FPV_TTL_SEC:
                                 frame = slot.frame
+                                frame_seq = slot.seq
                     if frame is None:
                         self._send_json({"error": "No FPV frame"}, HTTPStatus.NOT_FOUND)
+                        return
+                    etag = f'"{frame_seq}"'
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm and inm == etag:
+                        self.send_response(HTTPStatus.NOT_MODIFIED)
+                        self._send_cors()
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
                         return
                     self.send_response(HTTPStatus.OK)
                     self._send_cors()
                     self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(frame)))
                     self.end_headers()
@@ -2379,6 +4747,7 @@ class ArenaServer:
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
 
+                server_ref._enter_fpv_mjpeg_viewer(cid)
                 last_seq = -1
                 active_slot: Optional[FpvSlot] = None
                 try:
@@ -2425,6 +4794,8 @@ class ArenaServer:
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
+                finally:
+                    server_ref._leave_fpv_mjpeg_viewer(cid)
 
             def _handle_sse_stream(self, code: Optional[str]) -> None:
                 self.close_connection = True
@@ -2437,32 +4808,55 @@ class ArenaServer:
                 self.end_headers()
 
                 try:
+                    next_push = time.monotonic()
                     while not server_ref._stop_event.is_set():
-                        now = time.monotonic()
-                        with server_ref.lock:
-                            devices_list = server_ref.get_devices_snapshot(now)
-                            room = server_ref.get_room(code)
-                            if room is None:
-                                payload = json.dumps(
-                                    {"error": "no_room", "devices": devices_list},
-                                    separators=(",", ":"),
-                                    ensure_ascii=False,
-                                )
-                            else:
-                                snap = room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta)
-                                snap["devices"] = devices_list
-                                payload = json.dumps(snap, separators=(",", ":"), ensure_ascii=False)
-                        chunk = f"data: {payload}\n\n".encode("utf-8")
+                        chunk = server_ref._get_shared_sse_chunk(code)
                         self.wfile.write(chunk)
                         self.wfile.flush()
-                        if server_ref._stop_event.wait(SSE_INTERVAL_SEC):
+                        next_push += SSE_INTERVAL_SEC
+                        now = time.monotonic()
+                        if next_push < now - SSE_INTERVAL_SEC:
+                            next_push = now + SSE_INTERVAL_SEC
+                        wait_for = next_push - now
+                        if wait_for > 0.001 and server_ref._stop_event.wait(wait_for):
                             break
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
 
             def do_POST(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
+                query = urllib.parse.parse_qs(parsed.query)
                 parts = [p for p in parsed.path.strip("/").split("/") if p]
+
+                # POST /api/whep/<stream_id> (Same-origin WebRTC WHEP proxy to embedded MediaMTX)
+                if len(parts) == 3 and parts[:2] == ["api", "whep"]:
+                    stream_id = urllib.parse.unquote(parts[2]).strip()
+                    mtx = server_ref._mediamtx
+                    if mtx is None or not mtx.is_running():
+                        self._send_json({"error": "MediaMTX WebRTC router is not running"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    if stream_id == "sideline":
+                        mtx_path = "sideline"
+                    else:
+                        if not FPV_CLIENT_ID_RE.match(stream_id):
+                            self._send_json({"error": "Invalid stream_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        mtx_path = server_ref._mtx_path_for_client(stream_id)
+                        watch_lvl = 1 if (query.get("wall") or [None])[0] == "1" else 2
+                        server_ref._register_fpv_watch(stream_id, level=watch_lvl, ttl_sec=15.0)
+                    try:
+                        sdp_body = self._read_raw_body(MAX_SDP_BYTES)
+                    except _HttpBodyError as exc:
+                        if exc.close_conn:
+                            self.close_connection = True
+                        self._send_json({"error": exc.message}, exc.status)
+                        return
+                    ctype = self.headers.get("Content-Type") or "application/sdp"
+                    status, resp_hdrs, resp_body = mtx.proxy_whep(
+                        "POST", f"/{mtx_path}/whep", body=sdp_body, content_type=ctype
+                    )
+                    self._send_whep_proxy_response(status, resp_hdrs, resp_body, mtx_path=mtx_path)
+                    return
 
                 # POST /api/fpv/<client_id> (must execute BEFORE _read_json_body!)
                 if len(parts) == 3 and parts[:2] == ["api", "fpv"]:
@@ -2533,8 +4927,9 @@ class ArenaServer:
                     self._send_json({"ok": True, "id": cid, "seq": seq, "bytes": len(raw)})
                     return
 
+                max_json_bytes = 524288 if parts == ["api", "sideline", "calibrate"] else 65536
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(max_bytes=max_json_bytes)
                 except _HttpBodyError as exc:
                     if exc.close_conn:
                         self.close_connection = True
@@ -2542,6 +4937,196 @@ class ArenaServer:
                     return
                 except (ValueError, UnicodeDecodeError):
                     self._send_json({"error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                # POST /api/fpv-watch (Explicit on-demand FPV viewer registration from Web Console / DirectorMonitor)
+                if parts == ["api", "fpv-watch"]:
+                    raw_ids = body.get("ids")
+                    level = _safe_int(body.get("level"), 2, 0, 2)
+                    clear_others = bool(body.get("exclusive", False))
+                    ids_clean: List[str] = []
+                    if isinstance(raw_ids, list):
+                        for item in raw_ids[:12]:
+                            if isinstance(item, str) and FPV_CLIENT_ID_RE.match(item.strip()):
+                                ids_clean.append(normalize_client_id(item.strip()))
+                    now = time.monotonic()
+                    if clear_others:
+                        keep = set(ids_clean)
+                        dropped: List[str] = []
+                        with server_ref._fpv_demand_lock:
+                            for existing_cid in list(server_ref._fpv_watch_until.keys()):
+                                if existing_cid not in keep:
+                                    server_ref._fpv_watch_until.pop(existing_cid, None)
+                                    dropped.append(existing_cid)
+                        for dcid in dropped:
+                            server_ref._push_fpv_ctrl(dcid, now)
+                            server_ref._sync_fallback_cast_worker(dcid, now)
+                    active_map: Dict[str, int] = {}
+                    for cid in ids_clean:
+                        eff_lvl, _ = server_ref._register_fpv_watch(cid, level=level)
+                        active_map[cid] = eff_lvl
+                    self._send_json({"ok": True, "watching": active_map})
+                    return
+
+                # POST /api/sideline/source (Bind/clear external RTSP/RTMP/SRT sideline camera in MediaMTX)
+                if parts == ["api", "sideline", "source"]:
+                    mtx = server_ref._mediamtx
+                    if mtx is None or not mtx.is_running():
+                        self._send_json({"error": "MediaMTX WebRTC router is not running"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    raw_url = str(body.get("url") or "").strip()
+                    if not raw_url:
+                        mtx.remove_path("sideline")
+                        self._send_json({"ok": True, "url": "", "whepUrl": ""})
+                        return
+                    clean_url = server_ref._sanitize_cast_url(raw_url, ("rtsp", "rtsps", "rtmp", "rtmps", "srt"))
+                    if not clean_url:
+                        self._send_json({"error": "Unsupported URL scheme (use rtsp://, rtmp://, or srt://)"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    ok = mtx.upsert_pull_path("sideline", clean_url, on_demand=True, close_after="10s")
+                    if not ok:
+                        self._send_json({"error": "Failed to register sideline path in MediaMTX"}, HTTPStatus.BAD_GATEWAY)
+                        return
+                    self._send_json({"ok": True, "url": clean_url, "whepUrl": "/api/whep/sideline"})
+                    return
+
+                # POST /api/sideline/calibrate (Markerless YOLO-Seg 6DoF + FOV + delay solver)
+                if parts == ["api", "sideline", "calibrate"]:
+                    if _camera_calibrator is None:
+                        self._send_json({"error": "camera_calibrator module unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    pose_track = body.get("poseTrack")
+                    observations = body.get("observations")
+                    if not isinstance(pose_track, list) or not isinstance(observations, list):
+                        self._send_json({"error": "poseTrack and observations arrays are required"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    width = _safe_int(body.get("width"), 1280, 64, 4096)
+                    height = _safe_int(body.get("height"), 720, 64, 4096)
+                    min_delay = _safe_int(body.get("minDelayMs"), 0, -100, 400)
+                    max_delay = _safe_int(body.get("maxDelayMs"), 420, 0, 600)
+                    result = _camera_calibrator.solve_markerless_camera_calibration(
+                        pose_track=pose_track[:3000],
+                        observations=observations[:600],
+                        width=width,
+                        height=height,
+                        min_delay_ms=min_delay,
+                        max_delay_ms=max_delay,
+                    )
+                    if result.get("ok") and body.get("save", True):
+                        result["cameraKey"] = str(body.get("cameraKey") or "")[:240]
+                        result["roomCode"] = str(body.get("roomCode") or "")[:32]
+                        result["anchorId"] = str(body.get("anchorId") or "")[:80]
+                        result["playerId"] = str(body.get("playerId") or "")[:40]
+                        result = server_ref._save_sideline_calibration(result)
+                    self._send_json(result)
+                    return
+
+                # POST /api/sideline/calibration (Save/sync or clear active sideline calibration)
+                if parts == ["api", "sideline", "calibration"]:
+                    if body.get("clear"):
+                        server_ref._clear_sideline_calibration()
+                        self._send_json({"ok": True, "calibration": None})
+                        return
+                    width = _safe_int(body.get("width"), 1280, 64, 4096)
+                    height = _safe_int(body.get("height"), 720, 64, 4096)
+                    aspect = float(width) / max(1.0, float(height))
+                    matrix = body.get("matrix")
+                    unity = body.get("unity")
+
+                    valid_matrix = (
+                        isinstance(matrix, list)
+                        and len(matrix) == 3
+                        and all(
+                            isinstance(r, list) and len(r) == 4 and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in r)
+                            for r in matrix
+                        )
+                    )
+                    valid_unity = (
+                        isinstance(unity, dict)
+                        and all(
+                            k in unity and isinstance(unity[k], (int, float)) and math.isfinite(float(unity[k]))
+                            for k in ("posX", "posY", "posZ", "pitch", "yaw", "roll", "fov")
+                        )
+                    )
+                    if not valid_matrix and not valid_unity:
+                        self._send_json({"error": "Valid matrix (3x4) or unity (6DoF+fov) required"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    if valid_matrix and not valid_unity and _camera_calibrator is not None:
+                        decomp = _camera_calibrator.decompose_dashboard_matrix(
+                            [[float(v) for v in row] for row in matrix], aspect
+                        )
+                        if decomp is not None:
+                            pos, pitch, yaw, roll, fov = decomp
+                            unity = {
+                                "posX": round(pos[0], 4),
+                                "posY": round(pos[1], 4),
+                                "posZ": round(pos[2], 4),
+                                "pitch": round(pitch, 2),
+                                "yaw": round(yaw, 2),
+                                "roll": round(roll, 2),
+                                "fov": round(fov, 2),
+                            }
+                            valid_unity = True
+
+                    if valid_unity and not valid_matrix and _camera_calibrator is not None:
+                        mat_built = _camera_calibrator.build_dashboard_matrix(
+                            (float(unity["posX"]), float(unity["posY"]), float(unity["posZ"])),
+                            float(unity["pitch"]),
+                            float(unity["yaw"]),
+                            float(unity["roll"]),
+                            float(unity["fov"]),
+                            aspect,
+                        )
+                        matrix = [[round(v, 6) for v in row] for row in mat_built]
+                        valid_matrix = True
+
+                    if not valid_matrix:
+                        self._send_json({"error": "Unable to build 3x4 projection matrix"}, HTTPStatus.BAD_REQUEST)
+                        return
+
+                    saved_payload = {
+                        "ok": True,
+                        "method": str(body.get("method") or "manual")[:48],
+                        "width": width,
+                        "height": height,
+                        "matrix": [[float(v) for v in row] for row in matrix],
+                        "unity": unity if valid_unity else None,
+                        "delayMs": _safe_int(body.get("delayMs"), 0, 0, 500),
+                        "rms": float(body.get("rms", body.get("rmsPx", 0.0)) or 0.0),
+                        "rmsPx": float(body.get("rmsPx", body.get("rms", 0.0)) or 0.0),
+                        "quality": str(body.get("quality") or "GOOD")[:24],
+                        "cameraKey": str(body.get("cameraKey") or "")[:240],
+                        "roomCode": str(body.get("roomCode") or "")[:32],
+                        "anchorId": str(body.get("anchorId") or "")[:80],
+                    }
+                    saved = server_ref._save_sideline_calibration(saved_payload)
+                    self._send_json({"ok": True, "calibration": saved})
+                    return
+
+                # POST /api/fpv/<client_id>/cast (JSON cast URL registration from PICO Enterprise PICOCast)
+                if len(parts) == 4 and parts[:2] == ["api", "fpv"] and parts[3] == "cast":
+                    cid = urllib.parse.unquote(parts[2])
+                    if not FPV_CLIENT_ID_RE.match(cid):
+                        self._send_json({"error": "Invalid client_id"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    cast_url, rtmp_url, bridge_active, mtx_ready = server_ref._register_cast_urls(
+                        cid,
+                        body.get("castUrl", ""),
+                        body.get("rtmpUrl", ""),
+                    )
+                    norm_cid = normalize_client_id(cid)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "id": cid,
+                            "castUrl": cast_url,
+                            "rtmpUrl": rtmp_url,
+                            "castBridgeActive": bridge_active,
+                            "mediaMtxReady": mtx_ready,
+                            "whepUrl": f"/api/whep/{norm_cid}" if mtx_ready else "",
+                        }
+                    )
                     return
 
                 # POST /api/rooms
@@ -2555,19 +5140,51 @@ class ArenaServer:
                         demo_count = raw_dc
 
                     req_code = body.get("code")
+                    if req_code and server_ref.room_code_url:
+                        self._send_json({"error": "云端发号已开启，请把房间号留空"}, HTTPStatus.BAD_REQUEST)
+                        return
                     rules_in = body.get("rules") if isinstance(body.get("rules"), dict) else body
                     try:
                         room = server_ref.create_room(code=req_code, rules_dict=rules_in)
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
                         return
+                    except RuntimeError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
                     now = time.monotonic()
                     with server_ref.lock:
                         for _ in range(demo_count):
                             if room.spawn_demo_bot(now) is None:
                                 break
-                        snap = room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta)
+                        snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                    for p in snap["players"]:
+                        has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
+                        p["hasFpv"] = bool(has_fpv)
+                        p["fpvUpdatedMs"] = fpv_ms
                     self._send_json(snap, HTTPStatus.CREATED)
+                    return
+
+                # POST /api/rooms/<code>/director-join
+                if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "director-join":
+                    if not self._is_local_console():
+                        self._send_json({"error": "代入房仅能从服务器本机导播台操作"}, HTTPStatus.FORBIDDEN)
+                        return
+                    code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    cid = normalize_client_id(body.get("id"))
+                    team = body.get("team")
+                    if not code or not cid or (team is not None and (type(team) is not int or team not in (TEAM_BLUE, TEAM_RED))):
+                        self._send_json({"error": "房间、设备或队伍参数无效"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        assignment = server_ref.queue_director_join(code, cid, team, time.monotonic())
+                    except LookupError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                        return
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+                        return
+                    self._send_json(assignment.to_dict(), HTTPStatus.ACCEPTED)
                     return
 
                 # POST /api/rooms/<code>/<action>
@@ -2575,110 +5192,198 @@ class ArenaServer:
                     code = normalize_room_code(urllib.parse.unquote(parts[2]))
                     action = parts[3]
                     now = time.monotonic()
+                    outbox: List[Tuple[bytes, Tuple[str, int]]] = []
+                    snap: Optional[Dict[str, Any]] = None
+                    err_resp: Optional[Tuple[Dict[str, Any], HTTPStatus]] = None
                     with server_ref.lock:
                         room = server_ref.rooms.get(code) if code else None
                         if room is None:
-                            self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                            return
-
-                        if action == "start":
+                            err_resp = ({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
+                        elif action == "start":
                             if "countdown" in body and body["countdown"] is not None:
                                 cd_raw = body["countdown"]
                                 if isinstance(cd_raw, bool):
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                try:
-                                    cd_val = float(cd_raw)
-                                except (TypeError, ValueError, OverflowError):
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                if not math.isfinite(cd_val) or cd_val < 0.0:
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                cd_val = clamp(cd_val, 0.0, 60.0)
+                                    err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                else:
+                                    try:
+                                        cd_val = float(cd_raw)
+                                    except (TypeError, ValueError, OverflowError):
+                                        err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                        cd_val = 0.0
+                                    if err_resp is None and (not math.isfinite(cd_val) or cd_val < 0.0):
+                                        err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                    elif err_resp is None:
+                                        cd_val = clamp(cd_val, 0.0, 60.0)
                             else:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
-                            room.start_match(countdown=cd_val)
-                            server_ref.broadcast_room_state(room)
-                            self._send_json(room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta))
-                            return
-
-                        if action == "reset":
+                            if err_resp is None and room.has_pico_players() and not room.ready_to_play(now):
+                                err_resp = (
+                                    {"error": "有头显尚未完成同场锚点定位，请等待定位后再开赛"},
+                                    HTTPStatus.CONFLICT,
+                                )
+                            if err_resp is None:
+                                room.start_match(countdown=cd_val)
+                                outbox.extend(server_ref._collect_room_state_packets(room))
+                                snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "reset":
                             room.reset_match()
-                            server_ref.broadcast_room_state(room)
-                            self._send_json(room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta))
-                            return
-
-                        if action == "rules":
+                            outbox.extend(server_ref._collect_room_state_packets(room))
+                            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "rules":
                             rules_in = body.get("rules") if isinstance(body.get("rules"), dict) else body
                             new_rules = RoomRules.from_dict(rules_in, base=room.rules)
                             room.apply_rules(new_rules)
-                            server_ref.broadcast_room_state(room)
-                            self._send_json(room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta))
-                            return
-
-                        if action == "demo":
+                            outbox.extend(server_ref._collect_room_state_packets(room))
+                            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "offset":
+                            player = room.players.get(normalize_client_id(body.get("id")))
+                            axis, step = body.get("axis"), body.get("step")
+                            axes = {"x": (0, .05, .5), "z": (1, .05, .5), "yaw": (2, 2.0, 20.0)}
+                            if not self._is_local_console():
+                                err_resp = ({"error": "仅本机导播可调整设备校准"}, HTTPStatus.FORBIDDEN)
+                            elif player is None or player.is_bot or player.device != "PICO":
+                                err_resp = ({"error": "设备不在房间"}, HTTPStatus.NOT_FOUND)
+                            elif room.anchor_id == LBE_ORIGIN_ANCHOR_ID:
+                                err_resp = ({"error": "大空间直连使用 PICO 系统原点，请在头显中核对场馆地图"}, HTTPStatus.CONFLICT)
+                            elif axis != "reset" and (not isinstance(axis, str) or axis not in axes or type(step) is not int or step not in (-1, 1)):
+                                err_resp = ({"error": "无效微调步进"}, HTTPStatus.BAD_REQUEST)
+                            else:
+                                values = list(player.calibration) if axis != "reset" else [0.0, 0.0, 0.0]
+                                if axis != "reset":
+                                    i, size, limit = axes[axis]
+                                    values[i] = round(clamp(values[i] + step * size, -limit, limit), 2)
+                                player.calibration = tuple(values)
+                                player.calibration_revision += 1
+                                player.pose_history.clear()
+                                outbox.extend(server_ref._collect_room_state_packets(room))
+                                snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "anchor":
+                            if room.state != STATE_WAITING:
+                                err_resp = ({"error": "仅可在等待开赛阶段修改场地锚点/标定码"}, HTTPStatus.CONFLICT)
+                            else:
+                                raw_anchor: Any = body.get("anchorId")
+                                if raw_anchor is None and str(body.get("mode") or "").strip().lower() in ("lbe", "lbe:origin"):
+                                    raw_anchor = LBE_ORIGIN_ANCHOR_ID
+                                if raw_anchor is None and "markerId" in body and body["markerId"] is not None:
+                                    mid = body["markerId"]
+                                    if isinstance(mid, bool) or not isinstance(mid, int) or mid < 0 or mid > 9999:
+                                        err_resp = ({"error": "Invalid markerId (expected integer 0..9999)"}, HTTPStatus.BAD_REQUEST)
+                                    else:
+                                        raw_anchor = f"marker:{mid}"
+                                if err_resp is None:
+                                    norm_anchor = normalize_anchor_id(raw_anchor)
+                                    if norm_anchor is None:
+                                        err_resp = ({"error": "Invalid anchorId (expected 'lbe:origin', 'marker:<id>', UUID, or empty)"}, HTTPStatus.BAD_REQUEST)
+                                    else:
+                                        room.anchor_id = norm_anchor
+                                        if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
+                                            room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
+                                        elif norm_anchor.startswith("marker:"):
+                                            room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
+                                        elif norm_anchor:
+                                            room.push_event("裁判设定共享场地锚点", "info")
+                                        else:
+                                            room.push_event("已清除房间锚点绑定", "info")
+                                        outbox.extend(server_ref._collect_room_state_packets(room))
+                                        snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "bots":
+                            command, team = body.get("action"), body.get("team")
+                            if not self._is_local_console():
+                                err_resp = ({"error": "仅本机导播可调整 AI 补位"}, HTTPStatus.FORBIDDEN)
+                            elif room.state != STATE_WAITING:
+                                err_resp = ({"error": "仅候场阶段可调整 AI 补位"}, HTTPStatus.CONFLICT)
+                            elif command not in ("fill", "clear", "add", "remove") or (
+                                    command in ("add", "remove") and (type(team) is not int or team not in (0, 1))):
+                                err_resp = ({"error": "AI 补位参数无效"}, HTTPStatus.BAD_REQUEST)
+                            else:
+                                added, removed = 0, 0
+                                if command in ("fill", "add"):
+                                    slots = MAX_PLAYERS_PER_ROOM if command == "fill" else 1
+                                    lane = team if command == "add" else None
+                                    while added < slots and room.spawn_demo_bot(now, lane) is not None:
+                                        added += 1
+                                    if added:
+                                        room.bot_training = True
+                                else:
+                                    removed = room.clear_demo_bots(team, count=1) if command == "remove" else room.clear_demo_bots()
+                                outbox.extend(server_ref._collect_room_state_packets(room))
+                                snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                                snap.update(spawned=added, removed=removed)
+                        elif action == "demo":
                             if "fill" in body and body["fill"] is not None:
                                 fill_raw = body["fill"]
                                 if not isinstance(fill_raw, bool):
-                                    self._send_json({"error": "Invalid fill flag"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                fill = fill_raw
+                                    err_resp = ({"error": "Invalid fill flag"}, HTTPStatus.BAD_REQUEST)
+                                    fill = False
+                                else:
+                                    fill = fill_raw
                             else:
                                 fill = False
 
-                            if fill:
-                                count = MAX_PLAYERS_PER_ROOM
-                            else:
-                                raw_count = body.get("count", 1)
-                                if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count <= 0:
-                                    self._send_json({"error": "Invalid count"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                count = int(clamp(raw_count, 1, MAX_PLAYERS_PER_ROOM))
+                            count = 1
+                            if err_resp is None:
+                                if fill:
+                                    count = MAX_PLAYERS_PER_ROOM
+                                else:
+                                    raw_count = body.get("count", 1)
+                                    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count <= 0:
+                                        err_resp = ({"error": "Invalid count"}, HTTPStatus.BAD_REQUEST)
+                                    else:
+                                        count = int(clamp(raw_count, 1, MAX_PLAYERS_PER_ROOM))
 
                             req_team = body.get("team", None)
-                            if not fill and req_team is not None:
+                            if err_resp is None and not fill and req_team is not None:
                                 if isinstance(req_team, bool) or req_team not in (TEAM_BLUE, TEAM_RED):
-                                    self._send_json({"error": "Invalid team"}, HTTPStatus.BAD_REQUEST)
-                                    return
+                                    err_resp = ({"error": "Invalid team"}, HTTPStatus.BAD_REQUEST)
 
-                            if "autoStart" in body and body["autoStart"] is not None:
+                            auto_start = False
+                            if err_resp is None and "autoStart" in body and body["autoStart"] is not None:
                                 auto_start_raw = body["autoStart"]
                                 if not isinstance(auto_start_raw, bool):
-                                    self._send_json({"error": "Invalid autoStart"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                auto_start = auto_start_raw
-                            else:
-                                auto_start = False
+                                    err_resp = ({"error": "Invalid autoStart"}, HTTPStatus.BAD_REQUEST)
+                                else:
+                                    auto_start = auto_start_raw
+
                             cd_val = 2.0
-                            if "countdown" in body and body["countdown"] is not None:
+                            if err_resp is None and "countdown" in body and body["countdown"] is not None:
                                 cd_raw = body["countdown"]
                                 if isinstance(cd_raw, bool):
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                try:
-                                    cd_val = float(cd_raw)
-                                except (TypeError, ValueError, OverflowError):
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                if not math.isfinite(cd_val) or cd_val < 0.0:
-                                    self._send_json({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
-                                    return
-                                cd_val = clamp(cd_val, 0.0, 60.0)
+                                    err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                else:
+                                    try:
+                                        cd_val = float(cd_raw)
+                                    except (TypeError, ValueError, OverflowError):
+                                        err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                        cd_val = 0.0
+                                    if err_resp is None and (not math.isfinite(cd_val) or cd_val < 0.0):
+                                        err_resp = ({"error": "Invalid countdown"}, HTTPStatus.BAD_REQUEST)
+                                    elif err_resp is None:
+                                        cd_val = clamp(cd_val, 0.0, 60.0)
 
-                            spawned = 0
-                            for _ in range(count):
-                                bot = room.spawn_demo_bot(now, team=req_team if not fill else None)
-                                if bot is None:
-                                    break
-                                spawned += 1
-                            if auto_start and room.state in (STATE_WAITING, STATE_SUMMARY):
-                                room.start_match(countdown=cd_val)
-                            server_ref.broadcast_room_state(room)
-                            snap = room.to_spectator_state(now, fpv_meta_fn=server_ref._get_fpv_meta)
-                            snap["spawned"] = spawned
-                            self._send_json(snap)
-                            return
+                            if err_resp is None:
+                                spawned = 0
+                                for _ in range(count):
+                                    bot = room.spawn_demo_bot(now, team=req_team if not fill else None)
+                                    if bot is None:
+                                        break
+                                    spawned += 1
+                                if auto_start and room.state in (STATE_WAITING, STATE_SUMMARY) and room.ready_to_play(now):
+                                    room.start_match(countdown=cd_val)
+                                outbox.extend(server_ref._collect_room_state_packets(room))
+                                snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                                snap["spawned"] = spawned
+
+                    if err_resp is not None:
+                        self._send_json(err_resp[0], err_resp[1])
+                        return
+                    if snap is not None:
+                        server_ref._dispatch_udp(outbox)
+                        for p in snap["players"]:
+                            has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
+                            p["hasFpv"] = bool(has_fpv)
+                            p["fpvUpdatedMs"] = fpv_ms
+                        self._send_json(snap)
+                        return
 
                 # POST /api/rooms/<code>/players/<pid>/switch
                 if len(parts) == 6 and parts[:2] == ["api", "rooms"] and parts[3] == "players" and parts[5] == "switch":
@@ -2688,26 +5393,66 @@ class ArenaServer:
                     if target_team is not None and (isinstance(target_team, bool) or target_team not in (TEAM_BLUE, TEAM_RED)):
                         self._send_json({"error": "Invalid team"}, HTTPStatus.BAD_REQUEST)
                         return
+                    now = time.monotonic()
+                    outbox = []
+                    snap = None
+                    err_resp = None
                     with server_ref.lock:
                         room = server_ref.rooms.get(code) if code else None
                         if room is None:
-                            self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                            return
-                        ok = room.switch_team(pid, target_team)
-                        if not ok:
-                            self._send_json({"error": "Cannot switch team (player missing or target team full)"}, HTTPStatus.CONFLICT)
-                            return
-                        server_ref.broadcast_room_state(room)
-                        self._send_json(room.to_spectator_state(time.monotonic(), fpv_meta_fn=server_ref._get_fpv_meta))
+                            err_resp = ({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
+                        elif not room.switch_team(pid, target_team):
+                            err_resp = ({"error": "Cannot switch team (player missing or target team full)"}, HTTPStatus.CONFLICT)
+                        else:
+                            outbox.extend(server_ref._collect_room_state_packets(room))
+                            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                    if err_resp is not None:
+                        self._send_json(err_resp[0], err_resp[1])
                         return
+                    assert snap is not None
+                    server_ref._dispatch_udp(outbox)
+                    for p in snap["players"]:
+                        has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
+                        p["hasFpv"] = bool(has_fpv)
+                        p["fpvUpdatedMs"] = fpv_ms
+                    self._send_json(snap)
+                    return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
             def do_PATCH(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 parts = [p for p in parsed.path.strip("/").split("/") if p]
+
+                # PATCH /api/whep-session/<mtx_path>/<session_id> (WebRTC trickle ICE proxy)
+                if len(parts) == 4 and parts[:2] == ["api", "whep-session"]:
+                    mtx_path = urllib.parse.unquote(parts[2])
+                    session_id = urllib.parse.unquote(parts[3])
+                    mtx = server_ref._mediamtx
+                    if mtx is None or not mtx.is_running():
+                        self._send_json({"error": "MediaMTX WebRTC router is not running"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    if not MEDIAMTX_PATH_RE.match(mtx_path) or not MEDIAMTX_SESSION_RE.match(session_id):
+                        self._send_json({"error": "Invalid WHEP session path"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        frag = self._read_raw_body(MAX_SDP_BYTES)
+                    except _HttpBodyError as exc:
+                        if exc.close_conn:
+                            self.close_connection = True
+                        self._send_json({"error": exc.message}, exc.status)
+                        return
+                    ctype = self.headers.get("Content-Type") or "application/trickle-ice-sdpfrag"
+                    if_match = self.headers.get("If-Match") or ""
+                    status, resp_hdrs, resp_body = mtx.proxy_whep(
+                        "PATCH", f"/{mtx_path}/whep/{session_id}", body=frag, content_type=ctype, if_match=if_match
+                    )
+                    self._send_whep_proxy_response(status, resp_hdrs, resp_body, mtx_path=mtx_path)
+                    return
+
+                max_json_bytes = 524288 if parts == ["api", "sideline", "calibrate"] else 65536
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(max_bytes=max_json_bytes)
                 except _HttpBodyError as exc:
                     if exc.close_conn:
                         self.close_connection = True
@@ -2719,23 +5464,50 @@ class ArenaServer:
 
                 if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "rules":
                     code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    now = time.monotonic()
+                    outbox: List[Tuple[bytes, Tuple[str, int]]] = []
+                    snap: Optional[Dict[str, Any]] = None
                     with server_ref.lock:
                         room = server_ref.rooms.get(code) if code else None
-                        if room is None:
-                            self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                            return
-                        rules_in = body.get("rules") if isinstance(body.get("rules"), dict) else body
-                        new_rules = RoomRules.from_dict(rules_in, base=room.rules)
-                        room.apply_rules(new_rules)
-                        server_ref.broadcast_room_state(room)
-                        self._send_json(room.to_spectator_state(time.monotonic(), fpv_meta_fn=server_ref._get_fpv_meta))
+                        if room is not None:
+                            rules_in = body.get("rules") if isinstance(body.get("rules"), dict) else body
+                            new_rules = RoomRules.from_dict(rules_in, base=room.rules)
+                            room.apply_rules(new_rules)
+                            outbox.extend(server_ref._collect_room_state_packets(room))
+                            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                    if snap is None:
+                        self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
                         return
+                    server_ref._dispatch_udp(outbox)
+                    for p in snap["players"]:
+                        has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
+                        p["hasFpv"] = bool(has_fpv)
+                        p["fpvUpdatedMs"] = fpv_ms
+                    self._send_json(snap)
+                    return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
             def do_DELETE(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 parts = [p for p in parsed.path.strip("/").split("/") if p]
+
+                # DELETE /api/whep-session/<mtx_path>/<session_id> (WebRTC session teardown)
+                if len(parts) == 4 and parts[:2] == ["api", "whep-session"]:
+                    mtx_path = urllib.parse.unquote(parts[2])
+                    session_id = urllib.parse.unquote(parts[3])
+                    mtx = server_ref._mediamtx
+                    if mtx is None or not mtx.is_running():
+                        self._send_json({"ok": True}, HTTPStatus.OK)
+                        return
+                    if not MEDIAMTX_PATH_RE.match(mtx_path) or not MEDIAMTX_SESSION_RE.match(session_id):
+                        self._send_json({"error": "Invalid WHEP session path"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    status, resp_hdrs, resp_body = mtx.proxy_whep(
+                        "DELETE", f"/{mtx_path}/whep/{session_id}"
+                    )
+                    self._send_whep_proxy_response(status, resp_hdrs, resp_body, mtx_path=mtx_path)
+                    return
 
                 # DELETE /api/rooms/<code>
                 if len(parts) == 3 and parts[:2] == ["api", "rooms"]:
@@ -2750,15 +5522,24 @@ class ArenaServer:
                 # DELETE /api/rooms/<code>/demo
                 if len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "demo":
                     code = normalize_room_code(urllib.parse.unquote(parts[2]))
+                    now = time.monotonic()
+                    outbox: List[Tuple[bytes, Tuple[str, int]]] = []
+                    snap: Optional[Dict[str, Any]] = None
                     with server_ref.lock:
                         room = server_ref.rooms.get(code) if code else None
-                        if room is None:
-                            self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                            return
-                        removed = room.clear_demo_bots()
-                        server_ref.broadcast_room_state(room)
-                        snap = room.to_spectator_state(time.monotonic(), fpv_meta_fn=server_ref._get_fpv_meta)
-                        snap["removed"] = removed
+                        if room is not None:
+                            removed = room.clear_demo_bots()
+                            outbox.extend(server_ref._collect_room_state_packets(room))
+                            snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                            snap["removed"] = removed
+                    if snap is None:
+                        self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    server_ref._dispatch_udp(outbox)
+                    for p in snap["players"]:
+                        has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
+                        p["hasFpv"] = bool(has_fpv)
+                        p["fpvUpdatedMs"] = fpv_ms
                     self._send_json(snap)
                     return
 
@@ -2766,24 +5547,43 @@ class ArenaServer:
                 if len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3] == "players":
                     code = normalize_room_code(urllib.parse.unquote(parts[2]))
                     pid = urllib.parse.unquote(parts[4])
+                    outbox = []
+                    snap = None
+                    err_resp = None
+                    kick_now = time.monotonic()
                     with server_ref.lock:
                         room = server_ref.rooms.get(code) if code else None
                         if room is None:
-                            self._send_json({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                            return
-                        removed = room.remove_player(pid)
-                        if removed is None:
-                            self._send_json({"error": "Player not found"}, HTTPStatus.NOT_FOUND)
-                            return
-                        kick_now = time.monotonic()
-                        room.kicked_until[removed.client_id] = kick_now + KICK_COOLDOWN_SEC
-                        if not removed.is_bot and removed.addr is not None:
-                            server_ref.send_kicked(room.code, removed.client_id, removed.addr, reason="kicked", repeat=3)
-                        server_ref.client_room.pop(removed.client_id, None)
-                        server_ref._clear_player_addr(room.code, removed)
-                        server_ref._sync_device_room_code(removed.client_id, "")
-                        server_ref.broadcast_room_state(room, extra_addr=None if removed.is_bot else removed.addr)
-                        self._send_json(room.to_spectator_state(kick_now, fpv_meta_fn=server_ref._get_fpv_meta))
+                            err_resp = ({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
+                        else:
+                            removed = room.remove_player(pid)
+                            if removed is None:
+                                err_resp = ({"error": "Player not found"}, HTTPStatus.NOT_FOUND)
+                            else:
+                                room.kicked_until[removed.client_id] = kick_now + KICK_COOLDOWN_SEC
+                                if not removed.is_bot and removed.addr is not None:
+                                    kicked_pkt = server_ref._build_kicked_payload(room.code, removed.client_id, "kicked")
+                                    for _ in range(3):
+                                        outbox.append((kicked_pkt, removed.addr))
+                                server_ref.client_room.pop(removed.client_id, None)
+                                server_ref._clear_player_addr(room.code, removed)
+                                server_ref._sync_device_room_code(removed.client_id, "")
+                                outbox.extend(
+                                    server_ref._collect_room_state_packets(
+                                        room, extra_addr=None if removed.is_bot else removed.addr
+                                    )
+                                )
+                                snap = room.to_spectator_state(kick_now, fpv_meta_fn=None)
+                    if err_resp is not None:
+                        self._send_json(err_resp[0], err_resp[1])
+                        return
+                    assert snap is not None
+                    server_ref._dispatch_udp(outbox)
+                    for p in snap["players"]:
+                        has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], kick_now)
+                        p["hasFpv"] = bool(has_fpv)
+                        p["fpvUpdatedMs"] = fpv_ms
+                    self._send_json(snap)
                     return
 
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
@@ -2799,6 +5599,29 @@ class ArenaServer:
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            for buf_sz in (UDP_SOCKET_BUF_BYTES, 262144):
+                try:
+                    udp_sock.setsockopt(socket.SOL_SOCKET, opt, buf_sz)
+                    break
+                except OSError:
+                    continue
+        try:
+            udp_sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, UDP_DSCP_EF_TOS)
+        except OSError:
+            pass
+        if os.name == "nt":
+            try:
+                # Disable WSAECONNRESET (10054) on ICMP Port Unreachable
+                udp_sock.ioctl(0x9800000C, False)
+            except (AttributeError, OSError):
+                pass
+            try:
+                import ctypes
+                ctypes.windll.winmm.timeBeginPeriod(1)
+                self._win_timer_active = True
+            except Exception:
+                self._win_timer_active = False
         requested_udp = self.udp_port
         try:
             if requested_udp == 0:
@@ -2884,19 +5707,61 @@ class ArenaServer:
 
         t_udp = threading.Thread(target=self._udp_recv_loop, name="hado-udp-recv", daemon=True)
         t_sim = threading.Thread(target=self._sim_and_broadcast_loop, name="hado-sim-loop", daemon=True)
+        t_beacon = threading.Thread(target=self._beacon_and_prune_loop, name="hado-beacon-prune", daemon=True)
         t_http = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, name="hado-http", daemon=True)
-        self._threads = [t_udp, t_sim, t_http]
+        self._threads = [t_udp, t_sim, t_beacon, t_http]
         for t in self._threads:
             t.start()
 
+        if self.enable_mediamtx:
+            ephemeral = self.mediamtx_ephemeral_ports
+            mtx = _MediaMtxManager(
+                log_fn=self.log,
+                lan_ips=self.lan_ips,
+                binary_path=self.mediamtx_bin,
+                api_port=0 if ephemeral else DEFAULT_MEDIAMTX_API_PORT,
+                webrtc_port=0 if ephemeral else DEFAULT_MEDIAMTX_WEBRTC_PORT,
+                webrtc_udp_port=0 if ephemeral else DEFAULT_MEDIAMTX_WEBRTC_UDP_PORT,
+                rtmp_port=0 if ephemeral else DEFAULT_MEDIAMTX_RTMP_PORT,
+                rtsp_port=0 if ephemeral else DEFAULT_MEDIAMTX_RTSP_PORT,
+                srt_port=0 if ephemeral else DEFAULT_MEDIAMTX_SRT_PORT,
+                allow_port_fallback=True,
+            )
+            if mtx.start():
+                self._mediamtx = mtx
+                self.log(
+                    f"  MediaMTX    : {mtx.version} READY (WebRTC WHEP :{mtx.webrtc_port} / UDP :{mtx.webrtc_udp_port} / RTMP :{mtx.rtmp_port} / RTSP :{mtx.rtsp_port} / SRT :{mtx.srt_port})"
+                )
+
         ips_str = ", ".join(self.lan_ips) if self.lan_ips else "127.0.0.1"
-        self.log(f"HADO MR Arena V2 Server READY!")
+        net_info = self._get_server_net_info(force_refresh=True)
+        self.log(f"HADO MR Arena V2/V3 Low-Latency Server READY! ({int(TICK_RATE_HZ)}Hz tick)")
         self.log(f"  Web Console : http://localhost:{self.http_port}  (LAN: http://{ips_str.split(',')[0].strip()}:{self.http_port})")
-        self.log(f"  UDP Game    : {self.host}:{self.udp_port}")
+        self.log(f"  UDP Game    : {self.host}:{self.udp_port} (SO_RCVBUF/SNDBUF tuned + DSCP EF)")
         self.log(f"  LAN Beacon  : UDP broadcast :{self.discovery_port} (1 Hz)")
+        if net_info.get("warning"):
+            self.log(f"  [NET WARN]  : {net_info['warning']}")
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._mediamtx is not None:
+            try:
+                self._mediamtx.stop()
+            except Exception:
+                pass
+            self._mediamtx = None
+        if self._win_timer_active:
+            self._win_timer_active = False
+            try:
+                import ctypes
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+        with self._cast_lock:
+            cast_workers = list(self._cast_workers.values())
+            self._cast_workers.clear()
+        for w in cast_workers:
+            w.stop()
         with self._fpv_lock:
             self._fpv_created_cond.notify_all()
             slots = list(self._fpv_slots.values())
@@ -2941,6 +5806,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--default-room", default="4829", help="Initial 4-digit room code (empty to skip)")
     parser.add_argument("--no-default-room", action="store_true", help="Do not create a default room on startup")
     parser.add_argument("--no-port-fallback", action="store_true", help="Fail instead of falling back to another port when UDP/HTTP port is busy")
+    parser.add_argument("--no-mediamtx", action="store_true", help="Disable embedded MediaMTX zero-transcoding WebRTC router")
+    parser.add_argument("--mediamtx-bin", default="", help="Explicit path to mediamtx binary")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout server logs")
     args = parser.parse_args(argv)
 
@@ -2953,6 +5820,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         default_room=default_room,
         quiet=args.quiet,
         allow_port_fallback=not args.no_port_fallback,
+        enable_mediamtx=not args.no_mediamtx,
+        mediamtx_bin=args.mediamtx_bin or None,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:

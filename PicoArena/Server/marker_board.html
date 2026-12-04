@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PicoArena · 离线 ArUco 场地标定板 (A4 100% 打印)</title>
+<style>
+  :root {
+    --bg: #11151b;
+    --panel: #192029;
+    --line: #2d3846;
+    --text: #eef3f9;
+    --muted: #9aa7b8;
+    --accent: #f08a4b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px 14px 36px;
+    gap: 16px;
+  }
+  .toolbar {
+    width: min(860px, 100%);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: grid;
+    gap: 10px;
+  }
+  .toolbar h1 {
+    margin: 0;
+    font-size: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .toolbar p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+  .controls label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text);
+  }
+  select, button {
+    background: #10151c;
+    color: var(--text);
+    border: 1px solid #3c4a5c;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    color: #190e07;
+    border-color: var(--accent);
+    font-weight: 700;
+  }
+  .sheet {
+    width: 210mm;
+    height: 297mm;
+    background: #ffffff;
+    color: #000000;
+    box-shadow: 0 14px 48px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12mm 10mm 11mm;
+    position: relative;
+  }
+  .dir-top {
+    text-align: center;
+    font-weight: 800;
+    font-size: 15pt;
+    letter-spacing: 0.04em;
+    line-height: 1.25;
+  }
+  .dir-sub {
+    font-size: 9.5pt;
+    font-weight: 600;
+    color: #222;
+    margin-top: 2mm;
+  }
+  .marker-stage {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1;
+    width: 100%;
+  }
+  #markerSvg {
+    display: block;
+    shape-rendering: crispEdges;
+  }
+  .axis-right {
+    position: absolute;
+    right: 1mm;
+    top: 50%;
+    transform: translateY(-50%);
+    writing-mode: vertical-rl;
+    font-size: 9pt;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
+  .footer-sheet {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3mm;
+    font-size: 9pt;
+  }
+  .ruler-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.2mm;
+  }
+  .ruler-bar {
+    width: 100mm;
+    height: 3.2mm;
+    border-left: 0.5mm solid #000;
+    border-right: 0.5mm solid #000;
+    border-bottom: 0.5mm solid #000;
+    position: relative;
+  }
+  .ruler-bar::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    border-left: 0.35mm dashed #000;
+  }
+  .meta-line {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 8.5pt;
+    text-align: center;
+    color: #111;
+  }
+  .tip-line {
+    font-size: 8pt;
+    text-align: center;
+    color: #333;
+    max-width: 185mm;
+    line-height: 1.4;
+  }
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+  @media print {
+    body {
+      background: #ffffff;
+      padding: 0;
+      display: block;
+    }
+    .toolbar { display: none !important; }
+    .sheet {
+      box-shadow: none;
+      margin: 0;
+      page-break-after: avoid;
+    }
+  }
+</style>
+</head>
+<body>
+  <section class="toolbar" aria-label="标定板打印控制">
+    <h1>
+      <span>PicoArena · PICO 4 Ultra Enterprise 离线 ArUco 标定板</span>
+      <button type="button" onclick="window.close()">关闭</button>
+    </h1>
+    <p>
+      用于 <strong>零外网、零 PICO App ID</strong> 的 6 台企业版头显同场毫米级对齐。打印时务必在浏览器打印弹窗中勾选
+      <strong>「缩放：100% / 实际大小」</strong> 并关闭页眉页脚，打印后用直尺核对底部 100 mm 校验尺，平铺固定于场地原点地面（箭头指向红方 +Z）。
+      若你已从 PICO Business Suite 下载官方 A4 ArUco 图纸（如 <code>A4_0</code>），直接使用同样兼容。
+    </p>
+    <div class="controls">
+      <label>字典
+        <select id="dictSel">
+          <option value="4x4">DICT_4X4_50 (远距推荐)</option>
+          <option value="5x5">DICT_5X5_50</option>
+          <option value="6x6">DICT_6X6_50</option>
+        </select>
+      </label>
+      <label>标定码 ID
+        <select id="idSel"></select>
+      </label>
+      <label>打印边长
+        <select id="sizeSel">
+          <option value="150">150 mm</option>
+          <option value="180" selected>180 mm (A4 推荐)</option>
+          <option value="200">200 mm</option>
+        </select>
+      </label>
+      <button class="primary" type="button" id="btnPrint">🖨 打印 A4 (100% 缩放)</button>
+      <button type="button" id="btnDownloadSvg">⬇ 下载矢量 SVG</button>
+    </div>
+  </section>
+
+  <main class="sheet" id="sheet">
+    <div class="dir-top">
+      ▲ 朝向红方 / 场地正前方 (+Z) ▲
+      <div class="dir-sub">将本标定板平铺固定在场地原点 (0, 0, 0) · 蓝方在下方 · 红方在上方</div>
+    </div>
+
+    <div class="marker-stage">
+      <svg id="markerSvg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 6 6"></svg>
+      <div class="axis-right">+X 方向（右手侧）→</div>
+    </div>
+
+    <div class="footer-sheet">
+      <div class="meta-line" id="sheetMeta">PicoArena Offline Co-Location · DICT_4X4_50 · ID #0 · 180 mm × 180 mm</div>
+      <div class="ruler-wrap">
+        <div class="ruler-bar" aria-label="100毫米打印比例校验尺"></div>
+        <div class="meta-line">▲ 打印比例校验尺：必须实测 = 100 mm（中线 50 mm）▲</div>
+      </div>
+      <div class="tip-line">
+        使用步骤：① PICO 4 Ultra Enterprise 系统设置中开启企业大空间/标定码追踪；② 裁判在控制台「场地校准」点击「锁定离线标定码 #0」（或任意头显扫码自动绑定）；③ 所有头显在等待室低头看一眼本码约 0.5 秒即自动完成同场坐标对齐。
+      </div>
+    </div>
+  </main>
+
+<script>
+(() => {
+  "use strict";
+
+  // Exact OpenCV 4.x predefined_dictionaries.hpp rotation-0 byte tables (IDs 0..9)
+  const DICTS = {
+    "4x4": {
+      label: "DICT_4X4_50",
+      bits: 4,
+      bytes: [
+        [181, 50], [15, 154], [51, 45], [153, 70], [84, 158],
+        [121, 205], [158, 46], [196, 242], [254, 218], [207, 86],
+      ],
+    },
+    "5x5": {
+      label: "DICT_5X5_50",
+      bits: 5,
+      bytes: [
+        [162, 217, 94, 0], [14, 3, 115, 0], [215, 135, 110, 1], [129, 202, 251, 1], [215, 90, 146, 0],
+        [234, 4, 22, 1], [105, 235, 246, 0], [113, 10, 53, 1], [134, 176, 153, 0], [152, 159, 210, 1],
+      ],
+    },
+    "6x6": {
+      label: "DICT_6X6_50",
+      bits: 6,
+      bytes: [
+        [30, 61, 216, 42, 6], [14, 251, 163, 137, 1], [21, 144, 126, 172, 13], [201, 27, 48, 105, 14], [214, 7, 214, 225, 5],
+        [216, 232, 224, 230, 8], [66, 104, 180, 31, 5], [136, 165, 15, 41, 10], [48, 125, 82, 79, 13], [60, 47, 52, 179, 12],
+      ],
+    },
+  };
+
+  // Exact match to OpenCV cv::aruco::Dictionary::getBitsFromByteList
+  function unpackBits(byteArr, size) {
+    const total = size * size;
+    const fullBytes = Math.floor(total / 8);
+    const rem = total % 8;
+    const bits = [];
+    for (let i = 0; i < fullBytes; i++) {
+      const b = byteArr[i];
+      for (let mask = 1 << 7; mask !== 0; mask >>= 1) {
+        bits.push((b & mask) ? 1 : 0);
+      }
+    }
+    if (rem !== 0) {
+      const b = byteArr[fullBytes];
+      for (let mask = 1 << (rem - 1); mask !== 0; mask >>= 1) {
+        bits.push((b & mask) ? 1 : 0);
+      }
+    }
+    return bits;
+  }
+
+  const dictSel = document.getElementById("dictSel");
+  const idSel = document.getElementById("idSel");
+  const sizeSel = document.getElementById("sizeSel");
+  const svg = document.getElementById("markerSvg");
+  const meta = document.getElementById("sheetMeta");
+
+  for (let i = 0; i < 10; i++) {
+    idSel.add(new Option(`ID #${i} (marker:${i})`, String(i)));
+  }
+
+  const params = new URLSearchParams(location.search);
+  const pDict = (params.get("dict") || "4x4").toLowerCase();
+  if (DICTS[pDict]) dictSel.value = pDict;
+  const pId = Number(params.get("id"));
+  if (Number.isInteger(pId) && pId >= 0 && pId < 10) idSel.value = String(pId);
+  const pSize = params.get("size");
+  if (pSize === "150" || pSize === "180" || pSize === "200") sizeSel.value = pSize;
+
+  function render() {
+    const dict = DICTS[dictSel.value] || DICTS["4x4"];
+    const id = Math.max(0, Math.min(9, Number(idSel.value) || 0));
+    const mm = Number(sizeSel.value) || 180;
+    const n = dict.bits;
+    const totalCells = n + 2; // 1-cell solid black border around n x n data bits
+    const bits = unpackBits(dict.bytes[id], n);
+
+    svg.setAttribute("viewBox", `0 0 ${totalCells} ${totalCells}`);
+    svg.setAttribute("width", `${mm}mm`);
+    svg.setAttribute("height", `${mm}mm`);
+    svg.style.width = `${mm}mm`;
+    svg.style.height = `${mm}mm`;
+
+    let inner = `<rect x="0" y="0" width="${totalCells}" height="${totalCells}" fill="#000000"/>`;
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) {
+        if (bits[r * n + c] === 1) {
+          inner += `<rect x="${c + 1}" y="${r + 1}" width="1" height="1" fill="#ffffff"/>`;
+        }
+      }
+    }
+    svg.innerHTML = inner;
+    meta.textContent = `PicoArena Offline Co-Location · ${dict.label} · ID #${id} (marker:${id}) · ${mm} mm × ${mm} mm`;
+  }
+
+  dictSel.addEventListener("change", render);
+  idSel.addEventListener("change", render);
+  sizeSel.addEventListener("change", render);
+  document.getElementById("btnPrint").addEventListener("click", () => window.print());
+  document.getElementById("btnDownloadSvg").addEventListener("click", () => {
+    const dict = DICTS[dictSel.value] || DICTS["4x4"];
+    const id = Number(idSel.value) || 0;
+    const mm = Number(sizeSel.value) || 180;
+    const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n${svg.outerHTML}`], { type: "image/svg+xml" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `picoarena_${dict.label}_id${id}_${mm}mm.svg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
