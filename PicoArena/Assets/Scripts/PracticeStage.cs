@@ -10,21 +10,25 @@ namespace PicoArena
         Gold
     }
 
-    internal sealed class PracticeStage
+    internal sealed partial class PracticeStage
     {
+        internal const float CourtHalfWidth = 3.55f;
+        internal const float CourtMinZ = -2.95f;
+        internal const float CourtMaxZ = 5.55f;
+        private const float CourtMidlineZ = 1.55f;
+
         private readonly List<Material> palette = new List<Material>();
         private readonly List<Mesh> ownedMeshes = new List<Mesh>();
         private readonly Shader surface;
         private readonly Transform root;
         private readonly bool desktop;
+        private Transform desktopVenue;
+        private Transform targetStands;
         private readonly Mesh cube;
         private readonly Mesh sphere;
         private readonly Mesh cylinder;
-        private readonly Mesh ring;
         private readonly Mesh hexShieldMesh;
         private readonly Mesh hexFrameMesh;
-        private readonly Mesh crystalMesh;
-        private readonly Mesh segmentedRingMesh;
         private readonly Mesh chestMesh;
         private readonly Mesh reactorCoreMesh;
         private readonly Mesh helmetMesh;
@@ -36,12 +40,7 @@ namespace PicoArena
         private readonly Mesh bootMesh;
         private readonly Mesh pelvisMesh;
         private readonly Mesh backpackMesh;
-        private readonly Mesh petalMesh;
-        private readonly Mesh targetDroneMesh;
-        private readonly Mesh energyRingMesh;
-        private readonly Mesh taperedWakeMesh;
         private readonly Mesh sparkBoltMesh;
-        private readonly Mesh electricArcRingMesh;
         private readonly Mesh chamferedPanelMesh;
         private readonly Mesh cornerBracketsMesh;
         private readonly Mesh chevronMesh;
@@ -49,11 +48,31 @@ namespace PicoArena
         private readonly Material shockwave;
         private readonly Material lightMat;
         private readonly Material blastMat;
-        private readonly Material goldMat;
         private readonly Material warnMat;
-        private readonly Material orbTrailMat;
-        private readonly Material orbChargedTrailMat;
-        private readonly Material enemyOrbTrailMat;
+        private readonly Material practiceArmor;
+        private readonly Material practiceJoints;
+        private readonly Material practiceVisor;
+        private readonly Material practiceAccent;
+        private readonly Material warriorBlueArmor;
+        private readonly Material warriorBlueUndersuit;
+        private readonly Material warriorBlueJoints;
+        private readonly Material warriorBlueGlow;
+        private readonly Material warriorBlueAccent;
+        private readonly Material warriorRedArmor;
+        private readonly Material warriorRedUndersuit;
+        private readonly Material warriorRedJoints;
+        private readonly Material warriorRedGlow;
+        private readonly Material warriorRedAccent;
+        private readonly Material arenaColMainMat;
+        private readonly Material arenaColDarkMat;
+        private readonly Material arenaPadAccentBlue;
+        private readonly Material arenaPadAccentRed;
+        private readonly Material lightBeamBlue;
+        private readonly Material lightBeamRed;
+        private readonly GameObject practiceOpponentPrefab;
+        private readonly GameObject cyberWarriorPrefab;
+        private readonly GameObject arenaColumnPrefab;
+        private readonly GameObject arenaPadPrefab;
         private readonly MaterialPropertyBlock shieldBlock = new MaterialPropertyBlock();
 
         private static readonly int ColorId = Shader.PropertyToID("_Color");
@@ -61,12 +80,13 @@ namespace PicoArena
         private static readonly int RippleAgeId = Shader.PropertyToID("_RippleAge");
         private static readonly int CrackAmountId = Shader.PropertyToID("_CrackAmount");
 
-        internal static readonly Color Cyan = new Color32(96, 251, 222, 255);
-        internal static readonly Color Amber = new Color32(255, 179, 108, 255);
-        internal static readonly Color Crimson = new Color32(255, 76, 98, 255);
-        internal static readonly Color Gold = new Color32(255, 224, 92, 255);
-        internal static readonly Color ShieldBlue = new Color32(84, 212, 255, 255);
-        internal static readonly Color NeonPurple = new Color32(214, 112, 255, 255);
+        internal static readonly Color Cyan = new Color32(0, 232, 198, 255);
+        internal static readonly Color Crimson = new Color32(255, 74, 38, 255);
+        internal static Color PracticeMint => Cyan;
+        internal static Color ShieldBlue => Cyan;
+        internal static Color Amber => Titanium;
+        internal static Color Gold => Titanium;
+        internal static Color NeonPurple => Titanium;
 
         internal readonly List<PracticeTarget> Targets = new List<PracticeTarget>();
         internal Material Pulse { get; }
@@ -78,8 +98,12 @@ namespace PicoArena
         internal Material ChargedHalo { get; }
         internal Material EnemyOrb { get; }
         internal Material EnemyHalo { get; }
+        internal Material SoftFlash { get; }
         internal Material ShieldSurface { get; }
         internal Material ShieldEdge { get; }
+        internal Material PracticePanel { get; }
+        internal Material PracticeControl { get; }
+        internal Material PracticePrimary { get; }
         internal Material VrFloor { get; }
         internal Material VrWall { get; }
         internal Material VrGrid { get; }
@@ -87,9 +111,9 @@ namespace PicoArena
         internal Material PetalMat { get; }
         internal Material AimBeamMat { get; }
         internal Material PowerupMat { get; }
-        internal Mesh CrystalMesh => crystalMesh;
+        internal Mesh CrystalMesh => prismCore;
         internal Mesh BracerMesh => bracerMesh;
-        internal Mesh EnergyRingMesh => energyRingMesh;
+        internal Mesh EnergyRingMesh => prismImpactOutline;
         internal Transform Root => root;
 
         private static Font uiFont;
@@ -98,7 +122,7 @@ namespace PicoArena
             get
             {
                 if (!uiFont)
-                    uiFont = Resources.Load<Font>("Fonts/ChineseFont");
+                    uiFont = Resources.Load<Font>("PicoArenaChinese");
                 return uiFont;
             }
         }
@@ -119,6 +143,7 @@ namespace PicoArena
 
         private TextMesh scoreboard;
         private TextMesh callout;
+        private readonly GameObject calloutBacking;
         private string scoreLabel;
         private float calloutUntil;
         private Transform hudHolder;
@@ -136,11 +161,8 @@ namespace PicoArena
             root = new GameObject("Target Practice").transform;
             root.SetParent(arena, false);
 
-            ring = TrackMesh(CreateRing());
-            hexShieldMesh = TrackMesh(HadoMeshFactory.CreateCurvedHexDomeShieldMesh());
-            hexFrameMesh = TrackMesh(HadoMeshFactory.CreateCurvedHexDomeFrameMesh());
-            crystalMesh = TrackMesh(CreateCrystalMesh());
-            segmentedRingMesh = TrackMesh(CreateSegmentedRingMesh());
+            hexShieldMesh = TrackMesh(HadoMeshFactory.CreatePrismShield(false));
+            hexFrameMesh = TrackMesh(HadoMeshFactory.CreatePrismShield(true));
 
             chestMesh = TrackMesh(HadoMeshFactory.CreateChamferedChestMesh());
             reactorCoreMesh = TrackMesh(HadoMeshFactory.CreateReactorCoreMesh());
@@ -153,80 +175,98 @@ namespace PicoArena
             bootMesh = TrackMesh(HadoMeshFactory.CreateArmoredBootMesh());
             pelvisMesh = TrackMesh(HadoMeshFactory.CreatePelvisArmorMesh());
             backpackMesh = TrackMesh(HadoMeshFactory.CreateBackpackMesh());
-            petalMesh = TrackMesh(HadoMeshFactory.CreateHadoPetalMesh());
-            targetDroneMesh = TrackMesh(HadoMeshFactory.CreateTargetDroneMesh());
-            energyRingMesh = TrackMesh(HadoMeshFactory.CreateEnergyRingMesh());
-            taperedWakeMesh = TrackMesh(HadoMeshFactory.CreateTaperedOrbWakeMesh());
             sparkBoltMesh = TrackMesh(HadoMeshFactory.CreateSparkBoltMesh());
-            electricArcRingMesh = TrackMesh(HadoMeshFactory.CreateElectricArcRingMesh());
             chamferedPanelMesh = TrackMesh(HadoMeshFactory.CreateChamferedPanelMesh());
             cornerBracketsMesh = TrackMesh(HadoMeshFactory.CreateCornerBracketsMesh());
             chevronMesh = TrackMesh(HadoMeshFactory.CreateChevronMesh());
 
             Shader hexShader = Shader.Find("PicoArena/Hado Hex Shield") ?? glow;
+            Shader orbShader = Shader.Find("PicoArena/Hado Energy Orb") ?? surface;
             shockwave = new Material(glow);
             palette.Add(shockwave);
 
-            Halo = CreateGlow(glow, new Color(0.16f, 0.95f, 1f, 0.24f), fresnelBoost: 1.45f, fresnelPower: 1.8f, pulseSpeed: 4.0f, pulseAmount: 0.12f);
-            ChargedHalo = CreateGlow(glow, new Color(1f, 0.74f, 0.22f, 0.36f), fresnelBoost: 1.65f, fresnelPower: 1.7f, pulseSpeed: 6.5f, pulseAmount: 0.16f);
-            EnemyHalo = CreateGlow(glow, new Color(1f, 0.20f, 0.34f, 0.38f), fresnelBoost: 1.55f, fresnelPower: 1.8f, pulseSpeed: 7.5f, pulseAmount: 0.18f);
+            InitializePrism(glow);
+            Halo = CreateSoftGlow(glow, WithAlpha(Cyan, 0.44f));
+            ChargedHalo = CreateSoftGlow(glow, WithAlpha(Titanium, 0.56f));
+            EnemyHalo = CreateSoftGlow(glow, WithAlpha(Crimson, 0.52f));
+            SoftFlash = CreateSoftGlow(glow, WithAlpha(Titanium, 0.75f));
 
-            ShieldSurface = CreateGlow(hexShader, new Color(0.24f, 0.84f, 1f, 0.34f), fresnelBoost: 1.55f, fresnelPower: 2.1f, pulseSpeed: 3.2f, pulseAmount: 0.09f, scanDensity: 44f, scanStrength: 0.16f);
-            ShieldSurface.SetFloat("_HexMode", 1.0f);
-            ShieldSurface.SetFloat("_HexScale", 7.5f);
-            ShieldSurface.SetFloat("_RippleAge", -10.0f);
-            ShieldSurface.SetFloat("_CrackAmount", 0.0f);
-            ShieldSurface.SetColor("_CrackColor", Crimson);
+            ShieldSurface = new Material(hexShader) { color = WithAlpha(Cyan, 0.72f) };
+            palette.Add(ShieldSurface);
+            ShieldEdge = CreateGlow(glow, WithAlpha(Cyan, 0.86f));
+            AimBeamMat = CreateGlow(glow, WithAlpha(Cyan, 0.30f));
+            PowerupMat = CreateGlow(glow, WithAlpha(Titanium, 0.88f));
 
-            ShieldEdge = CreateGlow(glow, new Color(0.58f, 0.97f, 1f, 0.86f), fresnelBoost: 0.55f, fresnelPower: 2.2f, pulseSpeed: 4.5f, pulseAmount: 0.12f);
-            AimBeamMat = CreateGlow(glow, new Color(0.35f, 0.96f, 1f, 0.32f), fresnelBoost: 0.35f, fresnelPower: 2.0f, pulseSpeed: 6.0f, pulseAmount: 0.12f);
-            PowerupMat = CreateGlow(glow, new Color(0.86f, 0.42f, 1f, 0.90f), fresnelBoost: 1.35f, fresnelPower: 1.9f, pulseSpeed: 5.2f, pulseAmount: 0.18f);
+            lightBeamBlue = CreateSoftGlow(glow, WithAlpha(Cyan, 0.11f));
+            lightBeamRed = CreateSoftGlow(glow, WithAlpha(Crimson, 0.11f));
+            Pulse = CreateOrbMat(orbShader, Titanium, Cyan, 8f, 1f, 0.028f);
+            ChargedPulse = CreateOrbMat(orbShader, Titanium, Cyan, 28f, 1.12f, 0.065f);
+            EnemyOrb = CreateOrbMat(orbShader, Titanium, Crimson, 9f, 1f, 0.036f);
+            prismRedHeavyCore = CreateOrbMat(orbShader, Titanium, Crimson, 28f, 1.12f, 0.065f);
 
-            orbTrailMat = CreateGlow(glow, new Color(Cyan.r, Cyan.g, Cyan.b, 0.68f), fresnelBoost: 0.4f, fresnelPower: 1.5f, pulseSpeed: 8.0f, pulseAmount: 0.14f);
-            orbTrailMat.SetFloat("_TrailFade", 1.0f);
-            orbChargedTrailMat = CreateGlow(glow, new Color(Gold.r, Gold.g, Gold.b, 0.84f), fresnelBoost: 0.5f, fresnelPower: 1.4f, pulseSpeed: 10.0f, pulseAmount: 0.18f);
-            orbChargedTrailMat.SetFloat("_TrailFade", 1.0f);
-            enemyOrbTrailMat = CreateGlow(glow, new Color(Crimson.r, Crimson.g, Crimson.b, 0.72f), fresnelBoost: 0.45f, fresnelPower: 1.5f, pulseSpeed: 9.0f, pulseAmount: 0.16f);
-            enemyOrbTrailMat.SetFloat("_TrailFade", 1.0f);
-
-            Material rail = Colorize(new Color32(42, 133, 125, 255), 0.25f, Cyan, 0.42f);
-            Material panel = Colorize(new Color32(18, 36, 54, 255), 0.65f, Cyan, 0.45f);
-            Material rim = Colorize(new Color32(29, 88, 106, 255), 0.55f, Cyan, 0.55f);
-            lightMat = Colorize(Cyan, 0.08f, Color.white, 0.55f, pulseSpeed: 3.2f, pulseStrength: 0.08f, emissionBoost: 0.18f);
-            blastMat = Colorize(Crimson, 0.12f, new Color(1f, 0.65f, 0.72f, 1f), 0.70f, pulseSpeed: 5.5f, pulseStrength: 0.14f, emissionBoost: 0.22f);
-            goldMat = Colorize(Gold, 0.06f, Color.white, 0.75f, pulseSpeed: 4.8f, pulseStrength: 0.12f, emissionBoost: 0.24f);
-            warnMat = Colorize(new Color32(255, 50, 72, 255), 0.05f, Color.white, 0.85f, pulseSpeed: 9.5f, pulseStrength: 0.24f, emissionBoost: 0.30f);
-            Material warm = Colorize(Amber, 0.15f, Gold, 0.60f, pulseSpeed: 3.6f, pulseStrength: 0.10f, emissionBoost: 0.16f);
-            Material face = Colorize(new Color32(12, 45, 58, 255), 0.28f, Cyan, 0.38f);
-            Pulse = Colorize(new Color32(224, 255, 248, 255), 0.06f, Cyan, 0.75f, pulseSpeed: 6.0f, pulseStrength: 0.10f, emissionBoost: 0.35f);
-            ChargedPulse = Colorize(new Color32(255, 240, 178, 255), 0.04f, Gold, 0.85f, pulseSpeed: 7.5f, pulseStrength: 0.14f, emissionBoost: 0.40f);
+            Material rail = Colorize(Obsidian, 0.45f, Cyan, 0.55f, metallic: 0.65f, smoothness: 0.78f);
+            Material panel = Colorize(Obsidian, 0.72f, Cyan, 0.48f, metallic: 0.52f, smoothness: 0.72f);
+            Material rim = Colorize(Obsidian, 0.62f, Cyan, 0.60f, metallic: 0.70f, smoothness: 0.80f);
+            lightMat = Colorize(Cyan, 0.08f, Color.white, 0.65f, pulseSpeed: 3.2f, pulseStrength: 0.08f, emissionBoost: 0.55f);
+            blastMat = Colorize(Crimson, 0.12f, Titanium, 0.80f, pulseSpeed: 5.5f, pulseStrength: 0.14f, emissionBoost: 0.60f);
+            warnMat = Colorize(Crimson, 0.05f, Color.white, 0.95f, pulseSpeed: 10.5f, pulseStrength: 0.26f, emissionBoost: 0.85f);
+            Material warm = Colorize(Amber, 0.15f, Gold, 0.68f, pulseSpeed: 3.6f, pulseStrength: 0.10f, emissionBoost: 0.48f);
             Trail = lightMat;
             ChargedTrail = warm;
             Spark = warm;
-            EnemyOrb = Colorize(new Color32(255, 86, 108, 255), 0.06f, new Color(1f, 0.75f, 0.55f, 1f), 0.90f, pulseSpeed: 7.2f, pulseStrength: 0.16f, emissionBoost: 0.28f);
 
-            VrFloor = Colorize(new Color32(8, 16, 32, 255), 0.14f, ShieldBlue, 0.26f);
-            VrFloor.SetFloat("_TechGridStrength", 0.09f);
-            VrFloor.SetFloat("_ScanlineStrength", 0.05f);
+            VrFloor = Colorize(Obsidian, 0.25f, ShieldBlue, 0.28f, metallic: 0.40f, smoothness: 0.72f);
 
-            VrWall = Colorize(new Color32(13, 25, 48, 255), 0.40f, Cyan, 0.62f, rimPower: 2.5f);
-            VrWall.SetFloat("_TechGridStrength", 0.08f);
-            VrWall.SetFloat("_ScanlineStrength", 0.04f);
+            VrWall = Colorize(Obsidian, 0.52f, Cyan, 0.65f, rimPower: 2.4f, metallic: 0.52f, smoothness: 0.72f);
 
-            VrGrid = Colorize(new Color32(24, 66, 98, 255), 0.08f, Cyan, 0.45f);
-            VrAccent = Colorize(new Color32(0, 232, 255, 255), 0.04f, Color.white, 0.68f, pulseSpeed: 3.5f, pulseStrength: 0.10f, emissionBoost: 0.22f);
-            PetalMat = Colorize(new Color32(255, 58, 120, 255), 0.05f, new Color(1f, 0.78f, 0.90f, 1f), 0.85f, pulseSpeed: 4.4f, pulseStrength: 0.14f, emissionBoost: 0.22f);
+            VrGrid = Colorize(Obsidian, 0.15f, Cyan, 0.48f);
+            VrAccent = Colorize(Cyan, 0.05f, Color.white, 0.75f, pulseSpeed: 3.5f, pulseStrength: 0.10f, emissionBoost: 0.55f);
+            PetalMat = Colorize(Crimson, 0.06f, Titanium, 0.92f, pulseSpeed: 4.4f, pulseStrength: 0.14f, emissionBoost: 0.58f);
+            PracticePanel = Colorize(Obsidian, 0.10f, Cyan, 0.22f);
+            PracticeControl = Colorize(Obsidian, 0.18f, Cyan, 0.20f);
+            PracticePrimary = Colorize(PracticeMint, 0.04f, Color.white, 0.35f, emissionBoost: 0.28f);
+
+            // Upgraded Pro Tactical Cyber-Bot materials for TrainingOpponent.fbx
+            practiceArmor = Colorize(Titanium, 0.74f, Crimson, 0.32f, rimPower: 2.5f, metallic: 0.42f, smoothness: 0.76f);
+            practiceJoints = Colorize(Obsidian, 0.78f, Crimson, 0.28f, rimPower: 2.8f, metallic: 0.72f, smoothness: 0.68f);
+            practiceVisor = Colorize(Obsidian, 0.65f, Crimson, 0.95f, rimPower: 2.0f, metallic: 0.85f, smoothness: 0.95f);
+            practiceAccent = Colorize(Crimson, 0.12f, Crimson, 0.57f, pulseSpeed: 5.5f, pulseStrength: 0.18f, emissionBoost: 0.75f);
+
+            // Bespoke Tri-Tone Cyber-Exosuit Team Armor Sets for CyberWarrior.fbx
+            warriorBlueArmor = Colorize(Titanium, 0.78f, Cyan, 0.56f, rimPower: 2.5f, metallic: 0.40f, smoothness: 0.78f);
+            warriorBlueUndersuit = Colorize(Obsidian, 0.80f, ShieldBlue, 0.30f, rimPower: 2.8f, metallic: 0.24f, smoothness: 0.45f);
+            warriorBlueJoints = Colorize(Obsidian, 0.82f, Cyan, 0.42f, rimPower: 2.6f, metallic: 0.78f, smoothness: 0.76f);
+            warriorBlueGlow = Colorize(Cyan, 0.14f, Color.white, 0.72f, pulseSpeed: 3.6f, pulseStrength: 0.09f, emissionBoost: 0.42f);
+            warriorBlueAccent = Colorize(Cyan, 0.14f, Cyan, 0.68f, pulseSpeed: 4.8f, pulseStrength: 0.10f, emissionBoost: 0.38f);
+
+            warriorRedArmor = Colorize(Titanium, 0.80f, Crimson, 0.65f, rimPower: 2.4f, metallic: 0.48f, smoothness: 0.78f);
+            warriorRedUndersuit = Colorize(Obsidian, 0.82f, Crimson, 0.32f, rimPower: 2.8f, metallic: 0.26f, smoothness: 0.44f);
+            warriorRedJoints = Colorize(Obsidian, 0.82f, Amber, 0.40f, rimPower: 2.6f, metallic: 0.78f, smoothness: 0.76f);
+            warriorRedGlow = Colorize(Crimson, 0.14f, Titanium, 0.74f, pulseSpeed: 4.0f, pulseStrength: 0.10f, emissionBoost: 0.44f);
+            warriorRedAccent = Colorize(Crimson, 0.14f, Gold, 0.68f, pulseSpeed: 5.0f, pulseStrength: 0.10f, emissionBoost: 0.40f);
+
+            // Cyber Target Drone & Neo-Esports Arena Props materials
+
+            arenaColMainMat = Colorize(Obsidian, 0.72f, Cyan, 0.42f, rimPower: 2.6f, metallic: 0.55f, smoothness: 0.70f);
+            arenaColDarkMat = Colorize(Obsidian, 0.75f, ShieldBlue, 0.30f, rimPower: 2.8f, metallic: 0.42f, smoothness: 0.55f);
+            arenaPadAccentBlue = Colorize(Cyan, 0.08f, Color.white, 0.70f, pulseSpeed: 2.8f, pulseStrength: 0.10f, emissionBoost: 0.52f);
+            arenaPadAccentRed = Colorize(Crimson, 0.08f, Titanium, 0.70f, pulseSpeed: 2.8f, pulseStrength: 0.10f, emissionBoost: 0.52f);
+
+            practiceOpponentPrefab = Resources.Load<GameObject>("Practice/TrainingOpponent");
+            cyberWarriorPrefab = Resources.Load<GameObject>("Models/CyberWarrior");
+            arenaColumnPrefab = Resources.Load<GameObject>("Models/ArenaColumn");
+            arenaPadPrefab = Resources.Load<GameObject>("Models/ArenaPad");
 
             if (desktop)
-                CreateRoom(rail, panel, rim, lightMat, warm);
+                CreateDesktopVenue(rail, panel, rim, lightMat);
             else
                 CreateMrFloorMarkings();
 
-            AddTarget(new Vector3(-2.05f, 1.36f, 0.85f), 0.04f, panel, rim, lightMat, face, 0.16f);
-            AddTarget(new Vector3(2.05f, 1.10f, 0.98f), 0.65f, panel, rim, lightMat, face, 0.18f);
-            AddTarget(new Vector3(-1.06f, 1.83f, 2.25f), 1.27f, panel, rim, lightMat, face, 0.24f);
-            AddTarget(new Vector3(1.06f, 1.78f, 2.42f), 1.8f, panel, rim, lightMat, face, 0.24f);
-            AddTarget(new Vector3(0f, 1.37f, 3.05f), 2.55f, panel, rim, warm, face, 0.30f);
+            AddTarget(new Vector3(-2.05f, 1.36f, 0.85f), 0.04f, 0.16f);
+            AddTarget(new Vector3(2.05f, 1.10f, 0.98f), 0.65f, 0.18f);
+            AddTarget(new Vector3(-1.06f, 1.83f, 2.25f), 1.27f, 0.24f);
+            AddTarget(new Vector3(1.06f, 1.78f, 2.42f), 1.8f, 0.24f);
+            AddTarget(new Vector3(0f, 1.37f, 3.05f), 2.55f, 0.30f);
 
             if (!desktop)
             {
@@ -234,12 +274,12 @@ namespace PicoArena
                 hudHolder.SetParent(root, false);
                 hudHolder.localPosition = Vector3.zero;
 
-                var hudBacking = CreateMeshObject(hudHolder, "HUD Frame", chamferedPanelMesh, new Vector3(0f, 2.13f, 2.38f),
-                    new Vector3(1.52f, 0.26f, 0.025f), VrFloor);
-                CreateMeshObject(hudBacking.transform, "Corner Brackets", cornerBracketsMesh, Vector3.zero, Vector3.one, VrAccent);
-
+                TacticalPanel(hudHolder, new Vector3(0f, 2.13f, 2.38f), new Vector3(1.62f, 0.26f, 0.025f), prismBlue);
+                var notice = TacticalPanel(hudHolder, new Vector3(0f, 1.86f, 2.34f), new Vector3(1.46f, 0.16f, 0.024f), prismBlue);
                 scoreboard = Label("0 分", new Vector3(0f, 2.15f, 2.34f), 0.165f, Cyan, hudHolder);
-                callout = Label("", new Vector3(0f, 1.86f, 2.29f), 0.145f, Gold, hudHolder);
+                callout = Label("", new Vector3(0f, 1.86f, 2.29f), 0.145f, Titanium, hudHolder);
+                calloutBacking = notice;
+                calloutBacking.SetActive(false);
             }
         }
 
@@ -264,11 +304,11 @@ namespace PicoArena
         }
 
         internal void SetScore(int score, int seconds, int streak, float feedback,
-            int shieldHp = 3, bool overdrive = false, float now = 0f, string extraLine = null)
+            int shieldHp = 3, bool overdrive = false, float now = 0f, string extraLine = null, bool detectShieldBreak = true)
         {
             // Detect shield shatter transition even on desktop where scoreboard is null
-            if (lastKnownShieldHp > 0 && shieldHp <= 0 && !isDisposing && localShieldFx && localShieldFx.HasCachedPose)
-                SpawnShieldShatterBurst(localShieldFx.LastWorldPos, localShieldFx.LastWorldRot);
+            if (detectShieldBreak && lastKnownShieldHp > 0 && shieldHp <= 0 && !isDisposing && localShieldFx && localShieldFx.HasCachedPose)
+                SpawnPrismBurst(localShieldFx.LastWorldPos, localShieldFx.LastWorldRot, 1f, true, localShieldFx.Red);
             lastKnownShieldHp = shieldHp;
 
             if (!scoreboard)
@@ -288,37 +328,145 @@ namespace PicoArena
             scoreboard.color = Color.Lerp(baseColor, Color.white, feedback * 0.75f);
 
             if (callout && now > calloutUntil && !string.IsNullOrEmpty(callout.text))
+            {
                 callout.text = "";
+                calloutBacking.SetActive(false);
+            }
         }
 
         internal void ShowCallout(string message, Color color, float now, float duration = 1.25f)
         {
             if (!callout)
                 return;
+            calloutBacking.SetActive(true);
             callout.text = message;
             callout.color = color;
             calloutUntil = now + duration;
         }
 
-        internal GameObject CreateShieldVisual(Transform parent)
+        internal GameObject CreateShieldVisual(Transform parent, bool red = false, bool local = false)
         {
-            var holder = new GameObject("Energy Shield");
+            var holder = new GameObject("Aero-Prism kite shield");
             holder.transform.SetParent(parent, false);
+            var fx = holder.AddComponent<HadoShieldFx>();
+            fx.Red = red;
+            fx.ColoredRed = red;
+            if (local)
+                localShieldFx = fx;
+            fx.Face = CreateMeshObject(holder.transform, "Translucent folded field", hexShieldMesh, Vector3.zero,
+                Vector3.one, ShieldSurface).GetComponent<MeshRenderer>();
+            CreateMeshObject(holder.transform, "Obsidian shield silhouette", hexFrameMesh, Vector3.forward * 0.004f,
+                Vector3.one * 1.039f, prismInk);
+            fx.Edge = CreateMeshObject(holder.transform, "Continuous team edge", hexFrameMesh, Vector3.forward * 0.005f,
+                Vector3.one, red ? prismRed : prismBlue).GetComponent<MeshRenderer>();
+            fx.Anchors = new MeshRenderer[4];
+            int[] anchorCorners = { 0, 3, 4, 7 };
+            for (int i = 0; i < anchorCorners.Length; i++)
+            {
+                Vector2 corner = HadoMeshFactory.PrismShieldOutline[anchorCorners[i]];
+                var anchor = CreateTrimmedFin(holder.transform, "Maglev anchor buckle",
+                    new Vector3(corner.x * 1.10f, corner.y * 1.08f, 0.028f), new Vector3(0.13f, 0.095f, 0.14f),
+                    prismInk, red ? prismRed : prismBlue);
+                anchor.localRotation = Quaternion.Euler(0, 0, corner.x > 0 ? -23f : 203f);
+                fx.Anchors[i] = anchor.GetChild(0).GetComponent<MeshRenderer>();
+            }
 
-            var fill = CreateMeshObject(holder.transform, "Shield Fill", hexShieldMesh, Vector3.zero, Vector3.one, ShieldSurface);
-            fill.GetComponent<MeshRenderer>().sharedMaterial = ShieldSurface;
-
-            CreateMeshObject(holder.transform, "Shield Hex Frame", hexFrameMesh, Vector3.zero, Vector3.one, ShieldEdge);
-            CreateMeshObject(holder.transform, "Shield Ring", ring, new Vector3(0f, 0f, 0.006f), Vector3.one * 0.565f, ShieldEdge);
-            CreateMeshObject(holder.transform, "Shield Outer Reticle", segmentedRingMesh, new Vector3(0f, 0f, -0.012f), Vector3.one * 1.13f, ShieldSurface);
-
-            holder.AddComponent<HadoShieldFx>();
+            fx.Ticks = new MeshRenderer[6];
+            for (int i = 0; i < fx.Ticks.Length; i++)
+                fx.Ticks[i] = CreateMeshObject(holder.transform, "Shield capacity tick", prismPanel,
+                    new Vector3(0f, 0.33f, 0.038f), new Vector3(0.068f, 0.022f, 0.015f),
+                    red ? prismRed : prismBlue).GetComponent<MeshRenderer>();
+            UpdateShieldColor(holder, 3, 3, 0f);
             holder.SetActive(false);
             return holder;
         }
 
         internal GameObject CreateCrystalVisual(Transform parent, Vector3 point, Vector3 scale, Material material) =>
-            CreateMeshObject(parent, "Crystal", crystalMesh, point, scale, material);
+            CreateMeshObject(parent, "Crystal", prismCore, point, scale, material);
+
+        internal GameObject CreatePlayerOrb(Vector3 origin, Vector3 direction, float diameter, bool charged, bool red = false) =>
+            CreatePrismDart(origin, direction, diameter, charged, red);
+
+        internal GameObject CreateIncomingOrb(Vector3 origin, Vector3 direction, float diameter, bool charged, bool red = true) =>
+            CreatePrismDart(origin, direction, diameter, charged, red);
+
+        internal Transform CreatePracticeOpponentVisual(Transform parent, out MeshRenderer coreRenderer, out Animation motion)
+        {
+            Transform targetParent = parent ? parent : root;
+            motion = null;
+            if (!practiceOpponentPrefab)
+                return CreateHumanoidVisual(targetParent, true, 0, out coreRenderer, out _, out _);
+
+            var body = new GameObject("Practice Opponent").transform;
+            body.SetParent(targetParent, false);
+            var avatar = new GameObject("Robot Visual").transform;
+            avatar.SetParent(body, false);
+            GameObject model = Object.Instantiate(practiceOpponentPrefab, avatar, false);
+            motion = model.GetComponentInChildren<Animation>(true);
+            if (motion)
+                motion.playAutomatically = false;
+
+            Renderer[] renderers = model.GetComponentsInChildren<Renderer>(true);
+            if (renderers.Length == 0)
+            {
+                Object.Destroy(body.gameObject);
+                motion = null;
+                return CreateHumanoidVisual(targetParent, true, 0, out coreRenderer, out _, out _);
+            }
+
+            Bounds modelBounds = renderers[0].bounds;
+            Bounds headAndFeet = default;
+            bool foundHead = false;
+            bool foundFoot = false;
+            foreach (Renderer renderer in renderers)
+            {
+                if (renderer is SkinnedMeshRenderer smr)
+                    smr.updateWhenOffscreen = true;
+                modelBounds.Encapsulate(renderer.bounds);
+                bool isHead = renderer.name == "Head";
+                bool isFoot = renderer.name.StartsWith("Foot.", System.StringComparison.Ordinal);
+                if (isHead || isFoot)
+                {
+                    if (foundHead || foundFoot) headAndFeet.Encapsulate(renderer.bounds);
+                    else headAndFeet = renderer.bounds;
+                    foundHead |= isHead;
+                    foundFoot |= isFoot;
+                }
+                Material[] materials = renderer.sharedMaterials;
+                for (int i = 0; i < materials.Length; i++)
+                {
+                    string matName = materials[i] ? materials[i].name : "";
+                    materials[i] = matName.IndexOf("Black", System.StringComparison.OrdinalIgnoreCase) >= 0 ? practiceVisor
+                        : matName.IndexOf("Grey", System.StringComparison.OrdinalIgnoreCase) >= 0 ? practiceJoints : practiceArmor;
+                }
+                renderer.sharedMaterials = materials;
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                renderer.receiveShadows = false;
+            }
+
+            if (foundHead && foundFoot)
+                modelBounds = headAndFeet;
+            float boundsHeight = modelBounds.size.y;
+            if (boundsHeight > 0.05f)
+            {
+                Vector3 feet = body.InverseTransformPoint(new Vector3(modelBounds.center.x, modelBounds.min.y, modelBounds.center.z));
+                float scale = 1.74f * Mathf.Max(0.01f, Mathf.Abs(body.lossyScale.y)) / boundsHeight;
+                avatar.localScale = Vector3.one * scale;
+                avatar.localPosition = -feet * scale;
+            }
+
+            var armor = AddArmorFins(body, 1.36f, true);
+            body.gameObject.AddComponent<PrismArmorPose>().Initialize(armor);
+            CreateMeshObject(body, "Obsidian visor chassis", prismPanel, new Vector3(0f, 1.53f, 0.21f),
+                new Vector3(0.225f, 0.061f, 0.047f), prismInk);
+            CreateMeshObject(body, "Enemy visor blade", prismFin, new Vector3(0f, 1.534f, 0.241f),
+                new Vector3(0.181f, 0.034f, 0.035f), prismRed);
+            var coreObj = CreateMeshObject(body, "Reactor Core", reactorCoreMesh, new Vector3(0f, 1.12f, 0.25f),
+                new Vector3(0.17f, 0.17f, 0.11f), practiceAccent);
+            Shape(coreObj.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.25f, EnemyHalo);
+            coreRenderer = coreObj.GetComponent<MeshRenderer>();
+            return body;
+        }
 
         internal Transform CreateHumanoidVisual(Transform parent, bool redTeam, int petalCount,
             out MeshRenderer coreRenderer, out Transform petalRing, out GameObject[] petals)
@@ -326,18 +474,140 @@ namespace PicoArena
             var body = new GameObject(redTeam ? "HADO Warrior (Red)" : "HADO Warrior (Blue)").transform;
             body.SetParent(parent, false);
 
-            Material armor = VrWall;
-            Material joint = VrFloor;
             Material accent = redTeam ? PetalMat : VrAccent;
-            Material visor = redTeam ? EnemyOrb : VrAccent;
             Material coreMat = redTeam ? EnemyOrb : Pulse;
+            Material coreAura = redTeam ? EnemyHalo : Halo;
             Material groundMat = redTeam ? EnemyHalo : ShieldEdge;
 
-            // Subtle glowing ground anchor ring at y = 0.012
-            var groundRing = CreateMeshObject(body, "Ground Anchor", segmentedRingMesh, new Vector3(0f, 0.014f, 0f), Vector3.one * 0.72f, groundMat);
+            var groundRing = CreateMeshObject(body, "Ground Anchor", prismImpactOutline, new Vector3(0f, 0.014f, 0f), Vector3.one * 0.78f, groundMat);
             groundRing.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            var innerRing = CreateMeshObject(groundRing.transform, "Ground reference stripe", chevronMesh, Vector3.zero, Vector3.one * 0.42f, accent);
+            var groundSpin = innerRing.AddComponent<OrbRingSpinner>();
+            groundSpin.Axis = Vector3.forward;
+            groundSpin.Speed = redTeam ? -45f : 45f;
 
-            // Pivoted LeftLeg & RightLeg (hip pivot at y = 0.80, soles at y = 0.00)
+            if (cyberWarriorPrefab)
+            {
+                // High-craft CC0 rigged Sci-Fi Cyber-Exosuit Warrior (Quaternius Spacesuit)
+                var upperBody = new GameObject("UpperBody").transform;
+                upperBody.SetParent(body, false);
+                upperBody.localPosition = new Vector3(0f, 0.80f, 0f);
+
+                // Keep named rig anchors for compatibility with E2E & animation hooks
+                var leftLeg = new GameObject("LeftLeg").transform;
+                leftLeg.SetParent(body, false);
+                leftLeg.localPosition = new Vector3(-0.11f, 0.80f, 0f);
+                var rightLeg = new GameObject("RightLeg").transform;
+                rightLeg.SetParent(body, false);
+                rightLeg.localPosition = new Vector3(0.11f, 0.80f, 0f);
+                var rightArm = new GameObject("RightArm").transform;
+                rightArm.SetParent(upperBody, false);
+                rightArm.localPosition = new Vector3(0.26f, 0.48f, 0f);
+                var leftArm = new GameObject("LeftArm").transform;
+                leftArm.SetParent(upperBody, false);
+                leftArm.localPosition = new Vector3(-0.26f, 0.48f, 0f);
+
+                var avatarHolder = new GameObject("CyberWarrior Visual").transform;
+                avatarHolder.SetParent(upperBody, false);
+                avatarHolder.localPosition = new Vector3(0f, -0.80f, 0f);
+                GameObject model = Object.Instantiate(cyberWarriorPrefab, avatarHolder, false);
+                Animation anim = model.GetComponentInChildren<Animation>(true);
+                if (anim)
+                    anim.playAutomatically = false;
+
+                var rig = body.gameObject.AddComponent<HumanoidRig>();
+                rig.InitAnimation(anim);
+                if (anim)
+                    anim.Sample();
+
+                Material mainArmor = redTeam ? warriorRedArmor : warriorBlueArmor;
+                Material underSuit = redTeam ? warriorRedUndersuit : warriorBlueUndersuit;
+                Material jointsMat = redTeam ? warriorRedJoints : warriorBlueJoints;
+                Material neonGlow = redTeam ? warriorRedGlow : warriorBlueGlow;
+                Material neonAccent = redTeam ? warriorRedAccent : warriorBlueAccent;
+
+                Renderer[] renderers = model.GetComponentsInChildren<Renderer>(true);
+                if (renderers.Length > 0)
+                {
+                    Bounds b = default;
+                    bool hasBounds = false;
+                    for (int i = 0; i < renderers.Length; i++)
+                    {
+                        Renderer r = renderers[i];
+                        if (r is SkinnedMeshRenderer smr)
+                            smr.updateWhenOffscreen = true;
+                        if (r.bounds.size.sqrMagnitude > 1e-6f)
+                        {
+                            if (!hasBounds) { b = r.bounds; hasBounds = true; }
+                            else b.Encapsulate(r.bounds);
+                        }
+                        Material[] mats = r.sharedMaterials;
+                        for (int m = 0; m < mats.Length; m++)
+                        {
+                            string mn = mats[m] ? mats[m].name : "";
+                            if (mn.IndexOf("Light_Accent", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                                mats[m] = neonAccent;
+                            else if (mn.IndexOf("Light", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                                mats[m] = neonGlow;
+                            else if (mn.IndexOf("MainDark", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                                mats[m] = underSuit;
+                            else if (mn.IndexOf("Grey", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                                mats[m] = jointsMat;
+                            else
+                                mats[m] = mainArmor;
+                        }
+                        r.sharedMaterials = mats;
+                        r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                        r.receiveShadows = false;
+                    }
+
+                    float h = hasBounds ? b.size.y : 0f;
+                    if (h > 0.05f)
+                    {
+                        Vector3 feetInHolder = avatarHolder.InverseTransformPoint(new Vector3(b.center.x, b.min.y, b.center.z));
+                        float scale = 1.74f * Mathf.Max(0.01f, Mathf.Abs(body.lossyScale.y)) / h;
+                        avatarHolder.localScale = Vector3.one * scale;
+                        avatarHolder.localPosition = new Vector3(0f, -0.80f, 0f) - feetInHolder * scale;
+                    }
+                    else
+                    {
+                        Debug.LogWarning($"[PicoArena] CyberWarrior zero bounds (renderers={renderers.Length}, b={b})");
+                    }
+                }
+
+                // Chest reactor core gem + soft bloom halo
+                var coreObj = CreateMeshObject(upperBody, "Reactor Core", reactorCoreMesh, new Vector3(0f, 0.39f, 0.145f),
+                    new Vector3(0.14f, 0.14f, 0.08f), coreMat);
+                Shape(coreObj.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.15f, coreAura);
+                coreRenderer = coreObj.GetComponent<MeshRenderer>();
+
+                // HandChargeOrb with swirling plasma vortex on firing hand
+                var handChargeOrb = Shape(rightArm, PrimitiveType.Sphere, new Vector3(0.02f, -0.17f, 0.42f), Vector3.one * 0.10f,
+                    redTeam ? EnemyOrb : ChargedPulse);
+                handChargeOrb.name = "HandChargeOrb";
+                Shape(handChargeOrb.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.4f, redTeam ? EnemyHalo : ChargedHalo);
+                AttachPalmVortex(handChargeOrb.transform, redTeam ? EnemyHalo : ChargedHalo, redTeam ? PetalMat : ShieldEdge);
+                handChargeOrb.SetActive(false);
+
+                AddArmorFins(upperBody, 0.55f, redTeam);
+                petals = CreateLifeWings(body, redTeam, petalCount, out petalRing);
+
+                rig.UpperBody = upperBody;
+                rig.LeftLeg = leftLeg;
+                rig.RightLeg = rightLeg;
+                rig.RightArm = rightArm;
+                rig.LeftArm = leftArm;
+                rig.HandChargeOrb = handChargeOrb.transform;
+                rig.AvatarRoot = avatarHolder;
+                rig.BaseAvatarScale = avatarHolder.localScale;
+                return body;
+            }
+
+            // Procedural fallback when Resources/Models/CyberWarrior is unavailable (e.g., isolated unit tests)
+            Material armor = prismPorcelain;
+            Material joint = prismInk;
+            Material visor = redTeam ? EnemyOrb : VrAccent;
+
             Transform CreateLeg(string legName, float side)
             {
                 var leg = new GameObject(legName).transform;
@@ -351,114 +621,87 @@ namespace PicoArena
                 return leg;
             }
 
-            Transform leftLeg = CreateLeg("LeftLeg", -1f);
-            Transform rightLeg = CreateLeg("RightLeg", 1f);
+            Transform fLeftLeg = CreateLeg("LeftLeg", -1f);
+            Transform fRightLeg = CreateLeg("RightLeg", 1f);
 
-            // UpperBody pivot at hip height y = 0.80 (compresses smoothly on crouch)
-            var upperBody = new GameObject("UpperBody").transform;
-            upperBody.SetParent(body, false);
-            upperBody.localPosition = new Vector3(0f, 0.80f, 0f);
+            var fUpperBody = new GameObject("UpperBody").transform;
+            fUpperBody.SetParent(body, false);
+            fUpperBody.localPosition = new Vector3(0f, 0.80f, 0f);
 
-            // Pelvis, glowing cyber belt & ribbed abdomen
-            CreateMeshObject(upperBody, "Pelvis Armor", pelvisMesh, new Vector3(0f, 0.06f, 0f), new Vector3(0.32f, 0.135f, 0.20f), joint);
-            CreateMeshObject(upperBody, "Cyber Belt", pelvisMesh, new Vector3(0f, 0.115f, 0.01f), new Vector3(0.34f, 0.042f, 0.215f), accent);
-            CreateMeshObject(upperBody, "Abdomen Core", chestMesh, new Vector3(0f, 0.215f, 0f), new Vector3(0.28f, 0.18f, 0.185f), joint);
-
-            // Sculpted chamfered chest cuirass + collar trim + faceted glowing reactor core (world y = 1.18)
-            CreateMeshObject(upperBody, "Chest Cuirass", chestMesh, new Vector3(0f, 0.405f, 0.01f), new Vector3(0.41f, 0.29f, 0.25f), armor);
-            CreateMeshObject(upperBody, "Collar Guard", pelvisMesh, new Vector3(0f, 0.535f, 0.035f), new Vector3(0.34f, 0.048f, 0.21f), accent);
-            coreRenderer = CreateMeshObject(upperBody, "Reactor Core", reactorCoreMesh, new Vector3(0f, 0.38f, 0.132f),
+            CreateMeshObject(fUpperBody, "Pelvis Armor", pelvisMesh, new Vector3(0f, 0.06f, 0f), new Vector3(0.32f, 0.135f, 0.20f), joint);
+            CreateMeshObject(fUpperBody, "Cyber Belt", pelvisMesh, new Vector3(0f, 0.115f, 0.01f), new Vector3(0.34f, 0.042f, 0.215f), accent);
+            CreateMeshObject(fUpperBody, "Abdomen Core", chestMesh, new Vector3(0f, 0.215f, 0f), new Vector3(0.28f, 0.18f, 0.185f), joint);
+            CreateMeshObject(fUpperBody, "Chest Cuirass", chestMesh, new Vector3(0f, 0.405f, 0.01f), new Vector3(0.41f, 0.29f, 0.25f), armor);
+            CreateMeshObject(fUpperBody, "Collar Guard", pelvisMesh, new Vector3(0f, 0.535f, 0.035f), new Vector3(0.34f, 0.048f, 0.21f), accent);
+            coreRenderer = CreateMeshObject(fUpperBody, "Reactor Core", reactorCoreMesh, new Vector3(0f, 0.38f, 0.132f),
                 new Vector3(0.17f, 0.17f, 0.10f), coreMat).GetComponent<MeshRenderer>();
 
-            // Faceted thruster backpack
-            CreateMeshObject(upperBody, "Thruster Pack", backpackMesh, new Vector3(0f, 0.39f, -0.155f), new Vector3(0.27f, 0.24f, 0.13f), armor);
-            CreateMeshObject(upperBody, "Pack Spine", dorsalCrestMesh, new Vector3(0f, 0.46f, -0.215f), new Vector3(0.18f, 0.042f, 0.035f), accent);
+            CreateMeshObject(fUpperBody, "Thruster Pack", backpackMesh, new Vector3(0f, 0.39f, -0.155f), new Vector3(0.27f, 0.24f, 0.13f), armor);
+            CreateMeshObject(fUpperBody, "Pack Spine", dorsalCrestMesh, new Vector3(0f, 0.46f, -0.215f), new Vector3(0.18f, 0.042f, 0.035f), accent);
             for (int side = -1; side <= 1; side += 2)
             {
-                var vent = CreateMeshObject(upperBody, "Thruster Nozzle", bracerMesh,
+                var vent = CreateMeshObject(fUpperBody, "Thruster Nozzle", bracerMesh,
                     new Vector3(side * 0.082f, 0.31f, -0.195f), new Vector3(0.075f, 0.072f, 0.075f), joint);
                 vent.transform.localRotation = Quaternion.Euler(-16f, 0f, 0f);
-                CreateMeshObject(upperBody, "Thruster Core", reactorCoreMesh,
+                CreateMeshObject(fUpperBody, "Thruster Core", reactorCoreMesh,
                     new Vector3(side * 0.082f, 0.255f, -0.215f), new Vector3(0.056f, 0.072f, 0.056f), accent);
             }
 
-            // Neck, sleek cyber helmet, dorsal crest fin, wrap-around visor & ear-fins (head center world y = 1.58)
-            CreateMeshObject(upperBody, "Neck Collar", limbSegmentMesh, new Vector3(0f, 0.60f, 0f), new Vector3(0.10f, 0.07f, 0.10f), joint);
-            CreateMeshObject(upperBody, "Cyber Helmet", helmetMesh, new Vector3(0f, 0.785f, 0f), new Vector3(0.245f, 0.27f, 0.265f), armor);
-            CreateMeshObject(upperBody, "Helmet Crest", dorsalCrestMesh, new Vector3(0f, 0.915f, -0.015f), new Vector3(0.044f, 0.085f, 0.22f), accent);
+            CreateMeshObject(fUpperBody, "Neck Collar", limbSegmentMesh, new Vector3(0f, 0.60f, 0f), new Vector3(0.10f, 0.07f, 0.10f), joint);
+            CreateMeshObject(fUpperBody, "Cyber Helmet", helmetMesh, new Vector3(0f, 0.785f, 0f), new Vector3(0.245f, 0.27f, 0.265f), armor);
+            CreateMeshObject(fUpperBody, "Helmet Crest", dorsalCrestMesh, new Vector3(0f, 0.915f, -0.015f), new Vector3(0.044f, 0.085f, 0.22f), accent);
 
-            var visorObj = CreateMeshObject(upperBody, "Cyber Visor", visorMesh, new Vector3(0f, 0.79f, 0.105f), new Vector3(0.22f, 0.072f, 0.092f), visor);
+            var visorObj = CreateMeshObject(fUpperBody, "Cyber Visor", visorMesh, new Vector3(0f, 0.79f, 0.105f), new Vector3(0.22f, 0.072f, 0.092f), visor);
             visorObj.transform.localRotation = Quaternion.Euler(8f, 0f, 0f);
-            var browObj = CreateMeshObject(upperBody, "Helmet Brow", pelvisMesh, new Vector3(0f, 0.842f, 0.095f), new Vector3(0.22f, 0.026f, 0.085f), armor);
+            var browObj = CreateMeshObject(fUpperBody, "Helmet Brow", pelvisMesh, new Vector3(0f, 0.842f, 0.095f), new Vector3(0.22f, 0.026f, 0.085f), armor);
             browObj.transform.localRotation = Quaternion.Euler(12f, 0f, 0f);
 
             for (int side = -1; side <= 1; side += 2)
             {
-                var earFin = CreateMeshObject(upperBody, "Helmet EarFin", dorsalCrestMesh,
+                var earFin = CreateMeshObject(fUpperBody, "Helmet EarFin", dorsalCrestMesh,
                     new Vector3(side * 0.128f, 0.81f, -0.02f), new Vector3(0.026f, 0.135f, 0.07f), accent);
                 earFin.transform.localRotation = Quaternion.Euler(-24f, 0f, -side * 14f);
-            }
-
-            // Sculpted shoulder pauldrons
-            for (int side = -1; side <= 1; side += 2)
-            {
-                var pauldron = CreateMeshObject(upperBody, "Shoulder Pauldron", pauldronMesh,
+                var pauldron = CreateMeshObject(fUpperBody, "Shoulder Pauldron", pauldronMesh,
                     new Vector3(side * 0.265f, 0.495f, 0f), new Vector3(0.165f, 0.13f, 0.175f), accent);
                 pauldron.transform.localRotation = Quaternion.Euler(0f, 0f, -side * 16f);
             }
 
-            // Pivoted RightArm (shoulder at (0.26, 0.48, 0)) + HandChargeOrb with vortex rings
-            var rightArm = new GameObject("RightArm").transform;
-            rightArm.SetParent(upperBody, false);
-            rightArm.localPosition = new Vector3(0.26f, 0.48f, 0f);
-            var rUpper = CreateMeshObject(rightArm, "Right Upper Arm", limbSegmentMesh, new Vector3(0f, -0.15f, 0.06f), new Vector3(0.095f, 0.14f, 0.095f), armor);
+            var fRightArm = new GameObject("RightArm").transform;
+            fRightArm.SetParent(fUpperBody, false);
+            fRightArm.localPosition = new Vector3(0.26f, 0.48f, 0f);
+            var rUpper = CreateMeshObject(fRightArm, "Right Upper Arm", limbSegmentMesh, new Vector3(0f, -0.15f, 0.06f), new Vector3(0.095f, 0.14f, 0.095f), armor);
             rUpper.transform.localRotation = Quaternion.Euler(32f, 0f, -10f);
-            var rFore = CreateMeshObject(rightArm, "Right Forearm Bracer", bracerMesh, new Vector3(0.01f, -0.23f, 0.22f), new Vector3(0.095f, 0.145f, 0.095f), armor);
+            var rFore = CreateMeshObject(fRightArm, "Right Forearm Bracer", bracerMesh, new Vector3(0.01f, -0.23f, 0.22f), new Vector3(0.095f, 0.145f, 0.095f), armor);
             rFore.transform.localRotation = Quaternion.Euler(76f, 0f, 0f);
-            var rCuff = CreateMeshObject(rightArm, "Right Emitter Cuff", bracerMesh, new Vector3(0.01f, -0.21f, 0.34f), new Vector3(0.115f, 0.055f, 0.115f), accent);
+            var rCuff = CreateMeshObject(fRightArm, "Right Emitter Cuff", bracerMesh, new Vector3(0.01f, -0.21f, 0.34f), new Vector3(0.115f, 0.055f, 0.115f), accent);
             rCuff.transform.localRotation = Quaternion.Euler(76f, 0f, 0f);
 
-            var handChargeOrb = Shape(rightArm, PrimitiveType.Sphere, new Vector3(0.01f, -0.19f, 0.44f), Vector3.one * 0.10f,
+            var fHandChargeOrb = Shape(fRightArm, PrimitiveType.Sphere, new Vector3(0.01f, -0.19f, 0.44f), Vector3.one * 0.10f,
                 redTeam ? EnemyOrb : ChargedPulse);
-            handChargeOrb.name = "HandChargeOrb";
-            Shape(handChargeOrb.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 1.9f, redTeam ? EnemyHalo : ChargedHalo);
-            AttachPalmVortex(handChargeOrb.transform, redTeam ? EnemyHalo : ChargedHalo, redTeam ? PetalMat : ShieldEdge);
-            handChargeOrb.SetActive(false);
+            fHandChargeOrb.name = "HandChargeOrb";
+            Shape(fHandChargeOrb.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.2f, redTeam ? EnemyHalo : ChargedHalo);
+            AttachPalmVortex(fHandChargeOrb.transform, redTeam ? EnemyHalo : ChargedHalo, redTeam ? PetalMat : ShieldEdge);
+            fHandChargeOrb.SetActive(false);
 
-            // Pivoted LeftArm (shoulder at (-0.26, 0.48, 0))
-            var leftArm = new GameObject("LeftArm").transform;
-            leftArm.SetParent(upperBody, false);
-            leftArm.localPosition = new Vector3(-0.26f, 0.48f, 0f);
-            var lUpper = CreateMeshObject(leftArm, "Left Upper Arm", limbSegmentMesh, new Vector3(0f, -0.16f, 0.04f), new Vector3(0.095f, 0.14f, 0.095f), armor);
+            var fLeftArm = new GameObject("LeftArm").transform;
+            fLeftArm.SetParent(fUpperBody, false);
+            fLeftArm.localPosition = new Vector3(-0.26f, 0.48f, 0f);
+            var lUpper = CreateMeshObject(fLeftArm, "Left Upper Arm", limbSegmentMesh, new Vector3(0f, -0.16f, 0.04f), new Vector3(0.095f, 0.14f, 0.095f), armor);
             lUpper.transform.localRotation = Quaternion.Euler(20f, 0f, 12f);
-            var lFore = CreateMeshObject(leftArm, "Left Forearm Bracer", bracerMesh, new Vector3(0.03f, -0.26f, 0.18f), new Vector3(0.092f, 0.135f, 0.092f), armor);
+            var lFore = CreateMeshObject(fLeftArm, "Left Forearm Bracer", bracerMesh, new Vector3(0.03f, -0.26f, 0.18f), new Vector3(0.092f, 0.135f, 0.092f), armor);
             lFore.transform.localRotation = Quaternion.Euler(62f, 18f, 0f);
-            CreateMeshObject(leftArm, "Left Shield Gauntlet", pauldronMesh, new Vector3(0.07f, -0.22f, 0.28f), new Vector3(0.105f, 0.062f, 0.105f), accent);
+            CreateMeshObject(fLeftArm, "Left Shield Gauntlet", pauldronMesh, new Vector3(0.07f, -0.22f, 0.28f), new Vector3(0.105f, 0.062f, 0.105f), accent);
 
-            // Orbiting sculpted lotus-blade HADO armor petals around chest (world y = 1.18)
-            petalRing = new GameObject("HADO Petals").transform;
-            petalRing.SetParent(upperBody, false);
-            petalRing.localPosition = new Vector3(0f, 0.38f, 0.23f);
+            AddArmorFins(fUpperBody, 0.55f, redTeam);
+            petals = CreateLifeWings(body, redTeam, petalCount, out petalRing);
 
-            int count = Mathf.Max(0, petalCount);
-            petals = new GameObject[count];
-            for (int p = 0; p < count; p++)
-            {
-                float deg = p * (360f / count);
-                float rad = deg * Mathf.Deg2Rad;
-                Vector3 offset = new Vector3(Mathf.Cos(rad) * 0.35f, Mathf.Sin(rad) * 0.35f, 0f);
-                var petal = CreateMeshObject(petalRing, $"HADO Petal {p + 1}", petalMesh, offset, new Vector3(0.115f, 0.165f, 0.055f), accent);
-                petal.transform.localRotation = Quaternion.Euler(0f, 0f, deg - 90f);
-                petals[p] = petal;
-            }
-
-            var rig = body.gameObject.AddComponent<HumanoidRig>();
-            rig.UpperBody = upperBody;
-            rig.LeftLeg = leftLeg;
-            rig.RightLeg = rightLeg;
-            rig.RightArm = rightArm;
-            rig.LeftArm = leftArm;
-            rig.HandChargeOrb = handChargeOrb.transform;
+            var fRig = body.gameObject.AddComponent<HumanoidRig>();
+            fRig.UpperBody = fUpperBody;
+            fRig.LeftLeg = fLeftLeg;
+            fRig.RightLeg = fRightLeg;
+            fRig.RightArm = fRightArm;
+            fRig.LeftArm = fLeftArm;
+            fRig.HandChargeOrb = fHandChargeOrb.transform;
 
             return body;
         }
@@ -474,6 +717,30 @@ namespace PicoArena
             float crouch = Mathf.Clamp(crouchRatio, 0.55f, 1.15f);
             float legScaleY = Mathf.Clamp(crouch, 0.55f, 1.10f);
             float hipY = 0.80f * legScaleY;
+
+            if (rig.Motion != null)
+            {
+                rig.UpdateSkeletal(moveSpeed, shootRecoil);
+                if (rig.AvatarRoot)
+                {
+                    Vector3 bs = rig.BaseAvatarScale;
+                    rig.AvatarRoot.localScale = new Vector3(bs.x, bs.y * Mathf.Lerp(1f, legScaleY, 0.55f), bs.z);
+                }
+                if (rig.UpperBody)
+                    rig.UpperBody.localPosition = new Vector3(0f, hipY, 0f);
+                if (rig.HandChargeOrb)
+                {
+                    bool showCharge = chargeRatio > 0.01f;
+                    if (rig.HandChargeOrb.gameObject.activeSelf != showCharge)
+                        rig.HandChargeOrb.gameObject.SetActive(showCharge);
+                    if (showCharge)
+                    {
+                        float s = 0.06f + Mathf.Clamp01(chargeRatio) * 0.16f;
+                        rig.HandChargeOrb.localScale = Vector3.one * s;
+                    }
+                }
+                return;
+            }
 
             if (rig.UpperBody)
                 rig.UpperBody.localPosition = new Vector3(0f, hipY, 0f);
@@ -530,164 +797,97 @@ namespace PicoArena
             return Vector3.zero;
         }
 
+        internal void MarkShieldContact(GameObject shieldObj, Vector3 worldPoint, float now)
+        {
+            if (!shieldObj || !shieldObj.TryGetComponent(out HadoShieldFx fx))
+                return;
+            Vector3 local = shieldObj.transform.InverseTransformPoint(worldPoint);
+            fx.RippleOrigin = new Vector4(local.x + 0.5f, local.y + 0.5f, 0f, 0f);
+            fx.RippleStartTime = now;
+        }
+
         internal void UpdateShieldColor(GameObject shieldObj, int hp, int maxHp, float now)
         {
-            if (!shieldObj)
+            if (!shieldObj || !shieldObj.TryGetComponent(out HadoShieldFx fx))
                 return;
 
-            var fx = shieldObj.GetComponent<HadoShieldFx>();
-            if (!fx)
-                fx = shieldObj.AddComponent<HadoShieldFx>();
-
-            if (shieldObj.transform.parent == root)
-                localShieldFx = fx;
             fx.LastWorldPos = shieldObj.transform.position;
             fx.LastWorldRot = shieldObj.transform.rotation;
             fx.HasCachedPose = true;
-
-            if (fx.LastHp > hp && fx.LastHp > 0)
-            {
-                fx.RippleStartTime = now;
-                float ang = (now * 7.3f) % (Mathf.PI * 2f);
-                float r = 0.22f;
-                fx.RippleOrigin = new Vector4(0.5f + Mathf.Cos(ang) * r, 0.5f + Mathf.Sin(ang) * r, 0f, 0f);
-            }
-            else if (fx.LastHp < 0)
-            {
-                fx.RippleStartTime = now;
-                fx.RippleOrigin = new Vector4(0.5f, 0.5f, 0f, 0f);
-            }
-            fx.LastHp = hp;
-
             float ratio = maxHp > 0 ? (float)hp / maxHp : 0f;
-            float pulse = 0.5f + 0.5f * Mathf.Sin(now * 16f);
-            Color tint = hp <= 1
-                ? Color.Lerp(Crimson, new Color(1f, 0.52f, 0.62f, 1f), pulse)
-                : ratio <= 0.55f
-                    ? Amber
-                    : ShieldBlue;
-
-            float crackAmount = ratio > 0.66f ? 0f : (ratio > 0.34f ? 0.38f : 0.86f);
-            float rippleAge = fx.RippleStartTime >= 0f ? Mathf.Max(0f, now - fx.RippleStartTime) : -10f;
-
-            MeshRenderer[] renderers = shieldObj.GetComponentsInChildren<MeshRenderer>(true);
-            for (int i = 0; i < renderers.Length; i++)
+            Color team = fx.Red ? Crimson : Cyan;
+            if (fx.ColoredRed != fx.Red)
             {
-                MeshRenderer r = renderers[i];
-                if (!r)
-                    continue;
-                bool isSurface = r.sharedMaterial == ShieldSurface;
-                float alpha = isSurface
-                    ? (hp <= 1 ? 0.32f + 0.18f * pulse : 0.34f)
-                    : (hp <= 1 ? 0.80f + 0.18f * pulse : 0.88f);
-                shieldBlock.Clear();
-                shieldBlock.SetColor(ColorId, new Color(tint.r, tint.g, tint.b, alpha));
-                if (isSurface)
-                {
-                    shieldBlock.SetVector(RippleOriginId, fx.RippleOrigin);
-                    shieldBlock.SetFloat(RippleAgeId, rippleAge);
-                    shieldBlock.SetFloat(CrackAmountId, crackAmount);
-                }
-                r.SetPropertyBlock(shieldBlock);
+                Material material = fx.Red ? prismRed : prismBlue;
+                fx.Edge.sharedMaterial = material;
+                foreach (MeshRenderer anchor in fx.Anchors) anchor.sharedMaterial = material;
+                foreach (MeshRenderer tick in fx.Ticks) tick.sharedMaterial = material;
+                fx.ColoredRed = fx.Red;
+            }
+            shieldBlock.Clear();
+            shieldBlock.SetColor(ColorId, WithAlpha(team, 0.72f));
+            shieldBlock.SetVector(RippleOriginId, fx.RippleOrigin);
+            shieldBlock.SetFloat(RippleAgeId, fx.RippleStartTime < 0f ? -10f : now - fx.RippleStartTime);
+            shieldBlock.SetFloat(CrackAmountId, ratio > 0.66f ? 0f : (ratio > 0.34f ? 0.38f : 0.86f));
+            fx.Face.SetPropertyBlock(shieldBlock);
+
+            shieldBlock.Clear();
+            for (int i = 0; i < fx.Anchors.Length; i++)
+            {
+                bool lit = i < Mathf.CeilToInt(ratio * fx.Anchors.Length);
+                shieldBlock.SetColor(ColorId, lit ? team : Obsidian);
+                fx.Anchors[i].SetPropertyBlock(shieldBlock);
+            }
+            for (int i = 0; i < fx.Ticks.Length; i++)
+            {
+                var tick = fx.Ticks[i];
+                tick.gameObject.SetActive(i < maxHp);
+                tick.transform.localPosition = new Vector3((i - (maxHp - 1) * 0.5f) * 0.086f, 0.33f, 0.038f);
+                shieldBlock.SetColor(ColorId, i < hp ? team : Obsidian);
+                tick.SetPropertyBlock(shieldBlock);
             }
         }
 
-        internal void AttachOrbRings(Transform orb, bool charged)
+        internal MeshRenderer HitRing(Transform parent, bool enemyAccent = false)
         {
-            if (!orb)
-                return;
-
-            var ringA = CreateMeshObject(orb, "OrbRingA", energyRingMesh, Vector3.zero,
-                Vector3.one * (charged ? 0.78f : 0.68f), charged ? ChargedHalo : ShieldEdge);
-            ringA.transform.localRotation = Quaternion.Euler(65f, 25f, 0f);
-            var spinnerA = ringA.AddComponent<OrbRingSpinner>();
-            spinnerA.Axis = new Vector3(0.35f, 0.90f, 0.25f).normalized;
-            spinnerA.Speed = charged ? 410f : 290f;
-            spinnerA.EmitFlightWhoosh = true;
-
-            var ringB = CreateMeshObject(orb, "OrbRingB", segmentedRingMesh, Vector3.zero,
-                Vector3.one * (charged ? 1.76f : 1.44f), charged ? ShieldEdge : Halo);
-            ringB.transform.localRotation = Quaternion.Euler(-55f, 65f, 35f);
-            var spinnerB = ringB.AddComponent<OrbRingSpinner>();
-            spinnerB.Axis = new Vector3(-0.80f, 0.30f, 0.52f).normalized;
-            spinnerB.Speed = charged ? -460f : -340f;
-
-            // Suppress raw cube tail from ArenaPractice.cs and attach tapered plasma wake ribbon
-            MeshRenderer orbRend = orb.GetComponent<MeshRenderer>();
-            bool isEnemy = orbRend && orbRend.sharedMaterial == EnemyOrb;
-            Material wakeMat = charged ? orbChargedTrailMat : (isEnemy ? enemyOrbTrailMat : orbTrailMat);
-            var orbFx = orb.gameObject.AddComponent<HadoOrbFx>();
-            orbFx.Init(taperedWakeMesh, wakeMat, charged);
-        }
-
-        internal MeshRenderer HitRing(Transform parent)
-        {
-            var item = CreateMeshObject(parent, "Impact ring", ring, Vector3.zero, Vector3.one, shockwave);
+            var item = CreateMeshObject(parent, "Prism impact outline", prismImpactOutline, Vector3.zero, Vector3.one, shockwave);
             if (parent && parent.name == "Hit feedback")
             {
-                var arc = CreateMeshObject(item.transform, "Impact Arc Burst", electricArcRingMesh,
-                    Vector3.zero, Vector3.one * 0.96f, ShieldEdge);
+                var arc = CreateMeshObject(item.transform, "Crossed prism impulse", prismImpactOutline,
+                    Vector3.zero, Vector3.one * 0.96f, enemyAccent ? prismEnemyImpact : ShieldEdge);
                 var burst = arc.AddComponent<HadoArcBurst>();
                 burst.SpinSpeed = 520f;
             }
             return item.GetComponent<MeshRenderer>();
         }
 
-        internal GameObject CreateGauntletEmitter(Transform parent, Material mat) =>
-            CreateMeshObject(parent, "Gauntlet Emitter", bracerMesh, Vector3.zero, new Vector3(0.088f, 0.048f, 0.088f), mat);
-
-        private void SpawnShieldShatterBurst(Vector3 worldPos, Quaternion worldRot)
+        internal GameObject CreateGauntletEmitter(Transform parent, Material mat)
         {
-            if (isDisposing || !root)
-                return;
-            var burstGo = new GameObject("Shield Shatter Burst");
-            burstGo.transform.SetParent(root, false);
-            burstGo.transform.SetPositionAndRotation(worldPos, worldRot);
-
-            var effect = burstGo.AddComponent<ShieldShatterEffect>();
-            const int shardCount = 14;
-            var shards = new Transform[shardCount];
-            var vels = new Vector3[shardCount];
-            var spins = new Vector3[shardCount];
-            var renderers = new MeshRenderer[shardCount + 1];
-
-            for (int i = 0; i < shardCount; i++)
+            var frame = CreateMeshObject(parent, "Obsidian emitter frame", prismPanel, Vector3.zero,
+                new Vector3(0.10f, 0.125f, 0.045f), mat);
+            for (int side = -1; side <= 1; side += 2)
             {
-                float angle = (i / (float)shardCount) * Mathf.PI * 2f + (i % 2) * 0.22f;
-                float ringR = (i % 3 == 0) ? 0.14f : 0.34f;
-                Vector3 localOffset = new Vector3(Mathf.Cos(angle) * ringR, Mathf.Sin(angle) * ringR, 0.06f);
-                var shard = CreateMeshObject(burstGo.transform, $"ShatterShard_{i}", crystalMesh, localOffset,
-                    new Vector3(0.055f, 0.085f, 0.032f), i % 3 == 0 ? ShieldEdge : PowerupMat);
-                shard.transform.localRotation = Quaternion.Euler(i * 37f, i * 53f, angle * Mathf.Rad2Deg);
-                shards[i] = shard.transform;
-                vels[i] = new Vector3(Mathf.Cos(angle) * (1.8f + (i % 3) * 0.65f),
-                    Mathf.Sin(angle) * (1.6f + (i % 2) * 0.55f) + 0.35f,
-                    0.95f + (i % 3) * 0.45f);
-                spins[i] = new Vector3(240f + i * 25f, -310f + i * 19f, 190f);
-                renderers[i] = shard.GetComponent<MeshRenderer>();
+                var plate = CreateMeshObject(parent, "Ceramic gauntlet plate", prismFin,
+                    new Vector3(side * 0.045f, 0.027f, -0.01f), new Vector3(0.041f, 0.089f, 0.044f), prismFacetCeramic);
+                plate.transform.localRotation = Quaternion.Euler(17f, side * -28f, side * -22f);
             }
-
-            var ringGo = CreateMeshObject(burstGo.transform, "Shatter Shock Ring", electricArcRingMesh,
-                Vector3.zero, Vector3.one * 0.42f, ShieldEdge);
-            renderers[shardCount] = ringGo.GetComponent<MeshRenderer>();
-            effect.Init(shards, vels, spins, ringGo.transform, renderers, Crimson);
+            return frame;
         }
 
-        private void AttachPalmVortex(Transform chargeGo, Material ringMatA, Material ringMatB)
+        private void AttachPalmVortex(Transform chargeGo, Material finMat, Material edgeMat)
         {
-            if (!chargeGo)
-                return;
-            var vA = CreateMeshObject(chargeGo, "VortexRingA", energyRingMesh, Vector3.zero, Vector3.one * 1.18f, ringMatA);
-            vA.transform.localRotation = Quaternion.Euler(48f, 18f, 0f);
-            var sA = vA.AddComponent<OrbRingSpinner>();
-            sA.Axis = Vector3.forward;
-            sA.Speed = 480f;
-
-            var vB = CreateMeshObject(chargeGo, "VortexRingB", segmentedRingMesh, Vector3.zero, Vector3.one * 2.35f, ringMatB);
-            vB.transform.localRotation = Quaternion.Euler(-42f, 55f, 20f);
-            var sB = vB.AddComponent<OrbRingSpinner>();
-            sB.Axis = Vector3.forward;
-            sB.Speed = -560f;
+            var holder = new GameObject("Charge rotor").transform;
+            holder.SetParent(chargeGo, false);
+            var spin = holder.gameObject.AddComponent<OrbRingSpinner>();
+            spin.Axis = Vector3.forward;
+            spin.Speed = -270f;
+            for (int i = 0; i < 3; i++)
+            {
+                Quaternion radial = Quaternion.Euler(0f, 0f, i * 120f);
+                var fin = CreateTrimmedFin(holder, "Charge vane", radial * Vector3.right * 0.52f,
+                    new Vector3(0.64f, 0.72f, 0.31f), finMat, edgeMat);
+                fin.localRotation = radial * Quaternion.Euler(48f, 22f, 0f);
+            }
         }
 
         private static GameObject CreateMeshObject(Transform parent, string name, Mesh mesh, Vector3 point, Vector3 scale, Material material)
@@ -704,133 +904,6 @@ namespace PicoArena
             return go;
         }
 
-        private static Mesh CreateCrystalMesh()
-        {
-            const int sides = 6;
-            const float radius = 0.46f;
-            const float halfHeight = 0.78f;
-
-            var verts = new Vector3[sides * 6];
-            var tris = new int[sides * 6];
-            Vector3 top = new Vector3(0f, halfHeight, 0f);
-            Vector3 bot = new Vector3(0f, -halfHeight, 0f);
-
-            var eq = new Vector3[sides];
-            for (int i = 0; i < sides; i++)
-            {
-                float a = Mathf.PI * 2f * i / sides;
-                eq[i] = new Vector3(Mathf.Cos(a) * radius, 0f, Mathf.Sin(a) * radius);
-            }
-
-            int v = 0;
-            for (int i = 0; i < sides; i++)
-            {
-                Vector3 p0 = eq[i];
-                Vector3 p1 = eq[(i + 1) % sides];
-
-                verts[v] = top;
-                verts[v + 1] = p1;
-                verts[v + 2] = p0;
-                tris[v] = v;
-                tris[v + 1] = v + 1;
-                tris[v + 2] = v + 2;
-                v += 3;
-
-                verts[v] = bot;
-                verts[v + 1] = p0;
-                verts[v + 2] = p1;
-                tris[v] = v;
-                tris[v + 1] = v + 1;
-                tris[v + 2] = v + 2;
-                v += 3;
-            }
-
-            var mesh = new Mesh { name = "Cyber Crystal", vertices = verts, triangles = tris };
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
-        private static Mesh CreateSegmentedRingMesh()
-        {
-            var verts = new List<Vector3>();
-            var tris = new List<int>();
-
-            void AddQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d)
-            {
-                int start = verts.Count;
-                verts.Add(a);
-                verts.Add(b);
-                verts.Add(c);
-                verts.Add(d);
-                tris.Add(start);
-                tris.Add(start + 1);
-                tris.Add(start + 2);
-                tris.Add(start);
-                tris.Add(start + 2);
-                tris.Add(start + 3);
-            }
-
-            const int arcSubdivisions = 7;
-            const float arcSpanDeg = 56f;
-            const float outerR = 0.505f;
-            const float innerR = 0.460f;
-            for (int q = 0; q < 4; q++)
-            {
-                float startDeg = q * 90f + 45f - arcSpanDeg * 0.5f;
-                for (int s = 0; s < arcSubdivisions; s++)
-                {
-                    float a0 = (startDeg + arcSpanDeg * s / arcSubdivisions) * Mathf.Deg2Rad;
-                    float a1 = (startDeg + arcSpanDeg * (s + 1) / arcSubdivisions) * Mathf.Deg2Rad;
-                    Vector3 d0 = new Vector3(Mathf.Cos(a0), Mathf.Sin(a0), 0f);
-                    Vector3 d1 = new Vector3(Mathf.Cos(a1), Mathf.Sin(a1), 0f);
-                    AddQuad(d0 * outerR, d1 * outerR, d1 * innerR, d0 * innerR);
-                }
-            }
-
-            for (int q = 0; q < 4; q++)
-            {
-                float a = q * 90f * Mathf.Deg2Rad;
-                Vector3 dir = new Vector3(Mathf.Cos(a), Mathf.Sin(a), 0f);
-                Vector3 perp = new Vector3(-dir.y, dir.x, 0f) * 0.022f;
-                AddQuad(dir * 0.425f - perp, dir * 0.535f - perp, dir * 0.535f + perp, dir * 0.425f + perp);
-            }
-
-            var mesh = new Mesh { name = "Cyber Target Ring" };
-            mesh.SetVertices(verts);
-            mesh.SetTriangles(tris, 0);
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
-        private static Mesh CreateRing()
-        {
-            const int segments = 48;
-            var vertices = new Vector3[segments * 2];
-            var indices = new int[segments * 6];
-            for (int i = 0; i < segments; i++)
-            {
-                float angle = Mathf.PI * 2f * i / segments;
-                Vector3 edge = new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0f);
-                int current = i * 2;
-                int next = (current + 2) % vertices.Length;
-                vertices[current] = edge;
-                vertices[current + 1] = edge * 0.88f;
-                int index = i * 6;
-                indices[index] = current;
-                indices[index + 1] = next;
-                indices[index + 2] = current + 1;
-                indices[index + 3] = next;
-                indices[index + 4] = next + 1;
-                indices[index + 5] = current + 1;
-            }
-            var mesh = new Mesh { name = "Impact ring", vertices = vertices, triangles = indices };
-            mesh.RecalculateNormals();
-            mesh.RecalculateBounds();
-            return mesh;
-        }
-
         private void CreateMrFloorMarkings()
         {
             // Subtle tactical floor chevrons along forward center lane for MR depth orientation
@@ -838,124 +911,219 @@ namespace PicoArena
             {
                 float z = 0.25f + i * 1.15f;
                 CreateMeshObject(root, $"MR Court Chevron {i}", chevronMesh, new Vector3(0f, 0.004f, z),
-                    new Vector3(0.75f, 0.008f, 0.40f), ShieldSurface);
+                    new Vector3(0.75f, 0.008f, 0.40f), ShieldEdge);
             }
         }
 
-        private void CreateRoom(Material rail, Material panel, Material rim, Material light, Material warm)
+        private void CreateDesktopVenue(Material rail, Material panel, Material rim, Material light)
         {
-            Material floor = Colorize(new Color32(15, 25, 40, 255), 0.12f, ShieldBlue, 0.18f);
-            Material grid = Colorize(new Color32(28, 54, 74, 255), 0.10f, Cyan, 0.35f);
-            Material wall = Colorize(new Color32(14, 28, 46, 255), 0.45f, Cyan, 0.32f);
-            Box(root, new Vector3(0f, -0.10f, 1.25f), new Vector3(9.0f, 0.16f, 13f), floor);
-            for (int line = -4; line <= 4; line++)
-            {
-                Box(root, new Vector3(line, -0.013f, 1.2f), new Vector3(0.012f, 0.015f, 12f), grid);
-                Box(root, new Vector3(0f, -0.012f, line + 1f), new Vector3(8.5f, 0.015f, 0.012f), grid);
-            }
-            // Holographic mid-court HADO center divider strip + tactical court chevrons
-            Box(root, new Vector3(0f, -0.008f, 1.55f), new Vector3(7.1f, 0.016f, 0.045f), light);
+            // Preserve arena-local transforms while grouping the desktop-only venue for capture.
+            desktopVenue = new GameObject("Desktop venue").transform;
+            desktopVenue.SetParent(root, false);
+            int first = root.childCount;
+            CreateRoom(rail, panel, rim, light);
+            while (root.childCount > first)
+                root.GetChild(first).SetParent(desktopVenue, false);
+            targetStands = new GameObject("Target launch pads").transform;
+            targetStands.SetParent(desktopVenue, false);
+        }
+
+        internal void SetPracticeLaunchPadsVisible(bool visible)
+        {
+            if (targetStands && targetStands.gameObject.activeSelf != visible)
+                targetStands.gameObject.SetActive(visible);
+        }
+
+        internal void SetPreviewVenue(bool visible)
+        {
+            if (desktopVenue)
+                desktopVenue.gameObject.SetActive(visible);
+        }
+
+        private void CreateRoom(Material rail, Material panel, Material rim, Material light)
+        {
+            Material floor = Colorize(Obsidian, 0.30f, ShieldBlue, 0.25f, metallic: 0.45f, smoothness: 0.86f);
+            floor.SetFloat("_FloorMode", 1.0f);
+            Material wall = Colorize(Obsidian, 0.62f, ShieldBlue, 0.26f, metallic: 0.35f, smoothness: 0.65f);
+            wall.SetFloat("_TechGridStrength", 0.04f);
+
+            // Reflective architectural cyber-court slab
+            Box(root, new Vector3(0f, -0.10f, 1.25f), new Vector3(9.4f, 0.16f, 13.4f), floor);
+
+            // Extend the cross-court rails slightly past the sidelines so they overlap.
+            const float crossCourtRailWidth = 2f * CourtHalfWidth + 0.04f;
+            Box(root, new Vector3(0f, -0.008f, CourtMidlineZ), new Vector3(crossCourtRailWidth, 0.016f, 0.052f), light);
+            Box(root, new Vector3(0f, -0.008f, CourtMaxZ), new Vector3(crossCourtRailWidth, 0.016f, 0.044f), arenaPadAccentRed);
+            Box(root, new Vector3(0f, -0.008f, CourtMinZ), new Vector3(crossCourtRailWidth, 0.016f, 0.044f), arenaPadAccentBlue);
+
             for (int i = 0; i < 3; i++)
             {
                 float z = -0.35f + i * 0.90f;
                 CreateMeshObject(root, $"Court Chevron {i}", chevronMesh, new Vector3(0f, -0.004f, z),
-                    new Vector3(0.95f, 0.010f, 0.45f), light);
+                    new Vector3(0.95f, 0.010f, 0.45f), ShieldEdge);
             }
-            var centerReticle = CreateMeshObject(root, "Center Court Ring", segmentedRingMesh, new Vector3(0f, -0.003f, 1.55f),
-                Vector3.one * 1.65f, ShieldEdge);
+            var centerReticle = CreateMeshObject(root, "Center court perimeter", prismImpactOutline, new Vector3(0f, -0.003f, 1.55f),
+                Vector3.one * 1.75f, ShieldEdge);
             centerReticle.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            var centerInner = CreateMeshObject(root, "Center court index", prismImpactOutline, new Vector3(0f, -0.002f, 1.55f),
+                Vector3.one * 0.56f, light);
+            centerInner.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
 
-            Box(root, new Vector3(0f, 2.1f, 6f), new Vector3(9f, 4.2f, 0.15f), wall);
-            Box(root, new Vector3(0f, 0.03f, 5.86f), new Vector3(8.5f, 0.028f, 0.11f), rail);
+            // Back stadium end-wall + architectural upper gantry
+            Box(root, new Vector3(0f, 2.2f, 6.05f), new Vector3(9.4f, 4.4f, 0.18f), wall);
+            Box(root, new Vector3(0f, 0.04f, 5.86f), new Vector3(8.5f, 0.032f, 0.12f), arenaPadAccentRed);
+
             for (int side = -1; side <= 1; side += 2)
             {
-                float x = side * 3.55f;
-                Box(root, new Vector3(x, 0.04f, 1f), new Vector3(0.055f, 0.032f, 9.1f), light);
-                Box(root, new Vector3(side * 4.28f, 1.85f, 2.0f), new Vector3(0.17f, 3.8f, 7.9f), wall);
-                Box(root, new Vector3(side * 3.96f, 0.28f, 1.25f), new Vector3(0.46f, 0.44f, 8.9f), panel);
-                Box(root, new Vector3(side * 4.16f, 1.0f, 2.25f), new Vector3(0.04f, 0.034f, 7.2f), rail);
+                float x = side * CourtHalfWidth;
+                // Dual-zone sideline neon rails (Blue half & Red half)
+                Box(root, new Vector3(x, 0.035f, (CourtMinZ + CourtMidlineZ) * 0.5f),
+                    new Vector3(0.052f, 0.028f, CourtMidlineZ - CourtMinZ), arenaPadAccentBlue);
+                Box(root, new Vector3(x, 0.035f, (CourtMidlineZ + CourtMaxZ) * 0.5f),
+                    new Vector3(0.052f, 0.028f, CourtMaxZ - CourtMidlineZ), arenaPadAccentRed);
+
+                // Side architectural walls & low armored parapet bench
+                Box(root, new Vector3(side * 4.35f, 2.0f, 1.8f), new Vector3(0.18f, 4.2f, 9.6f), wall);
+                Box(root, new Vector3(side * 3.98f, 0.24f, 1.35f), new Vector3(0.48f, 0.38f, 9.2f), panel);
+                Box(root, new Vector3(side * 4.18f, 1.05f, 1.85f), new Vector3(0.036f, 0.032f, 8.4f), rail);
+                Box(root, new Vector3(side * 4.18f, 3.35f, 1.85f), new Vector3(0.036f, 0.042f, 8.4f), rim);
+
+                // Sculpted CC0 Sci-Fi Arena Columns + recessed neon beacons + soft volumetric light beams
                 for (int bay = 0; bay < 4; bay++)
                 {
                     float z = -1.9f + bay * 2.15f;
-                    Box(root, new Vector3(side * 4.12f, 1.97f, z), new Vector3(0.34f, 3.92f, 0.20f), panel);
-                    Box(root, new Vector3(side * 3.944f, 2.1f, z), new Vector3(0.03f, 1.5f, 0.09f), bay % 3 == 0 ? warm : rim);
+                    bool redHalf = z >= 1.55f;
+                    Material bayNeon = redHalf ? arenaPadAccentRed : arenaPadAccentBlue;
+
+                    if (arenaColumnPrefab)
+                    {
+                        var colHolder = new GameObject($"Arena Column {side}_{bay}").transform;
+                        colHolder.SetParent(root, false);
+                        colHolder.localPosition = new Vector3(side * 4.08f, 0f, z);
+                        colHolder.localRotation = Quaternion.Euler(0f, side > 0 ? -90f : 90f, 0f);
+                        InstantiateStaticProp(arenaColumnPrefab, colHolder, 3.95f, arenaColMainMat, arenaColDarkMat, bayNeon);
+                    }
+                    else
+                    {
+                        Box(root, new Vector3(side * 4.12f, 1.97f, z), new Vector3(0.34f, 3.92f, 0.20f), panel);
+                    }
+
+                    // Recessed vertical stadium light strip
+                    Box(root, new Vector3(side * 3.84f, 2.05f, z), new Vector3(0.032f, 2.15f, 0.065f), bayNeon);
                 }
-                CreateCrystalVisual(root, new Vector3(side * 3.55f, 0.24f, 5.45f), Vector3.one * 0.18f, light);
+
+                // Corner cyber energy pylons
+                var pylon = CreateCrystalVisual(root, new Vector3(side * 3.55f, 0.32f, 5.45f), Vector3.one * 0.22f, arenaPadAccentRed);
+                Shape(pylon.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.1f, EnemyHalo);
             }
-            Box(root, new Vector3(0, 3.48f, 5.58f), new Vector3(5.05f, 0.44f, 0.13f), panel);
-            Box(root, new Vector3(0, 3.70f, 5.48f), new Vector3(5.05f, 0.028f, 0.08f), rim);
-            Box(root, new Vector3(0, 3.48f, 5.49f), new Vector3(2.1f, 0.019f, 0.07f), rail);
-            Box(root, new Vector3(0, 3.48f, 5.45f), new Vector3(0.22f, 0.028f, 0.06f), warm);
+
         }
 
-        private void AddTarget(Vector3 center, float phase, Material shell, Material rim, Material glow, Material face, float swayX)
+        private void AddTarget(Vector3 center, float phase, float swayX)
         {
-            var target = new GameObject("Practice Target").transform;
+            var target = new GameObject("Prism target drone").transform;
             target.SetParent(root, false);
             target.localPosition = center;
             const float radius = 0.45f;
 
-            var accentRenderers = new List<MeshRenderer>(8);
-            DronePart(target, Vector3.zero, 0.99f, 0.19f, shell, targetDroneMesh);
-            DronePart(target, new Vector3(0, 0, -0.118f), 0.92f, 0.07f, rim, targetDroneMesh);
-            accentRenderers.Add(DronePart(target, new Vector3(0, 0, -0.16f), 0.83f, 0.025f, glow, targetDroneMesh));
-            DronePart(target, new Vector3(0, 0, -0.182f), 0.73f, 0.025f, face, targetDroneMesh);
-            DronePart(target, new Vector3(0, 0, -0.202f), 0.51f, 0.025f, rim, targetDroneMesh);
-            DronePart(target, new Vector3(0, 0, -0.220f), 0.43f, 0.024f, face, targetDroneMesh);
-            accentRenderers.Add(DronePart(target, new Vector3(0, 0, -0.239f), 0.22f, 0.024f, glow, targetDroneMesh));
-
-            var coreObj = CreateMeshObject(target, "Drone Core", reactorCoreMesh, new Vector3(0, 0, -0.256f),
-                new Vector3(0.095f, 0.095f, 0.045f), Pulse);
-            accentRenderers.Add(coreObj.GetComponent<MeshRenderer>());
-
-            var hudRing = CreateMeshObject(target, "Target Cyber Ring", segmentedRingMesh, new Vector3(0f, 0f, -0.264f), Vector3.one * 0.94f, glow);
-            accentRenderers.Add(hudRing.GetComponent<MeshRenderer>());
-
-            CreateMeshObject(target, "Target Aura", energyRingMesh, new Vector3(0f, 0f, -0.04f), Vector3.one * 0.54f, Halo);
+            CreateMeshObject(target, "Obsidian flight chassis", prismCore, Vector3.zero,
+                new Vector3(0.67f, 0.46f, 0.53f), prismInk).transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            CreateMeshObject(target, "Ceramic faceted shell", chestMesh, new Vector3(0f, 0.018f, -0.031f),
+                new Vector3(0.54f, 0.30f, 0.31f), prismPorcelain);
+            CreateMeshObject(target, "Dark optic surround", prismPanel, new Vector3(0f, 0.01f, -0.188f),
+                new Vector3(0.292f, 0.105f, 0.079f), prismInk);
+            var accents = new List<Renderer>(3);
+            var optic = CreateMeshObject(target, "Vermilion slit optic", prismFin, new Vector3(0f, 0.010f, -0.231f),
+                new Vector3(0.242f, 0.094f, 0.044f), prismRed);
+            accents.Add(optic.GetComponent<MeshRenderer>());
 
             for (int side = -1; side <= 1; side += 2)
             {
-                var fin = CreateMeshObject(target, "Side Fin", dorsalCrestMesh,
-                    new Vector3(side * 0.53f, 0f, -0.06f), new Vector3(0.09f, 0.16f, 0.14f), glow);
-                accentRenderers.Add(fin.GetComponent<MeshRenderer>());
-
-                var stab = CreateMeshObject(target, "Stab Fin", dorsalCrestMesh,
-                    new Vector3(0f, side * 0.51f, -0.08f), new Vector3(0.11f, 0.05f, 0.10f), glow);
-                accentRenderers.Add(stab.GetComponent<MeshRenderer>());
+                var wing = CreateTrimmedFin(target, "Ceramic swept flight plate", new Vector3(side * 0.302f, 0.034f, 0.035f),
+                    new Vector3(0.35f, 0.163f, 0.25f), prismPorcelain, prismRed);
+                wing.localRotation = Quaternion.Euler(-9f, side > 0 ? 24f : 156f, side * 21f);
+                accents.Add(wing.GetChild(0).GetComponent<MeshRenderer>());
             }
 
             if (desktop)
             {
-                Vector3 stand = new Vector3(center.x, 0.03f, center.z + 0.05f);
-                DronePart(root, stand, 0.79f, 0.11f, shell, targetDroneMesh, false);
-                DronePart(root, stand + Vector3.up * 0.06f, 0.71f, 0.015f, glow, targetDroneMesh, false);
-                DronePart(root, stand + Vector3.up * 0.071f, 0.60f, 0.022f, rim, targetDroneMesh, false);
+                var pad = new GameObject("Vermilion launch pad").transform;
+                pad.SetParent(targetStands, false);
+                pad.localPosition = new Vector3(center.x, 0.07f, center.z + 0.04f);
+                if (arenaPadPrefab)
+                    InstantiateStaticProp(arenaPadPrefab, pad, 0.32f, prismPorcelain, prismInk, prismRed, maxFootprint: 0.78f);
+                else
+                    CreateMeshObject(pad, "Pad roof", prismPanel, Vector3.zero, new Vector3(0.58f, 0.40f, 0.10f), prismInk)
+                        .transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                CreateMeshObject(pad, "Vermilion ground field", prismImpactOutline, Vector3.up * 0.032f,
+                    Vector3.one * 0.72f, arenaPadAccentRed).transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
             }
 
+            // The shot and collision radius still use the target's original center and dimensions.
             Targets.Add(new PracticeTarget(target, center, radius, phase, swayX,
-                accentRenderers.ToArray(), glow, blastMat, goldMat, warnMat));
+                accents.ToArray(), prismRed, blastMat, prismRed, warnMat));
         }
 
-        private static MeshRenderer DronePart(Transform parent, Vector3 point, float diameter, float depth,
-            Material material, Mesh mesh, bool faceCamera = true)
+        private static void InstantiateStaticProp(GameObject prefab, Transform holder, float targetHeight,
+            Material mainMat, Material darkMat, Material accentMat, float maxFootprint = 0f)
         {
-            var go = CreateMeshObject(parent, "Drone Part", mesh, point, new Vector3(diameter, depth * 0.5f, diameter), material);
-            if (faceCamera)
-                go.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
-            return go.GetComponent<MeshRenderer>();
+            var scalePivot = new GameObject("Prop Scale Pivot").transform;
+            scalePivot.SetParent(holder, false);
+            GameObject inst = Object.Instantiate(prefab, scalePivot, false);
+            Renderer[] renderers = inst.GetComponentsInChildren<Renderer>(true);
+            if (renderers.Length == 0)
+                return;
+
+            Bounds b = default;
+            bool hasBounds = false;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r.bounds.size.sqrMagnitude > 1e-6f)
+                {
+                    if (!hasBounds) { b = r.bounds; hasBounds = true; }
+                    else b.Encapsulate(r.bounds);
+                }
+                Material[] mats = r.sharedMaterials;
+                for (int m = 0; m < mats.Length; m++)
+                {
+                    string mn = mats[m] ? mats[m].name : "";
+                    if (mn.IndexOf("Accent", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                        mats[m] = accentMat;
+                    else if (mn.IndexOf("Dark", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                        mats[m] = darkMat;
+                    else
+                        mats[m] = mainMat;
+                }
+                r.sharedMaterials = mats;
+                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                r.receiveShadows = false;
+            }
+
+            if (!hasBounds)
+                return;
+            float scale = b.size.y > 0.01f ? (targetHeight / b.size.y) : 1f;
+            if (maxFootprint > 0.01f)
+            {
+                float fp = Mathf.Max(b.size.x, b.size.z);
+                if (fp > 0.01f)
+                    scale = Mathf.Min(scale, maxFootprint / fp);
+            }
+            Vector3 baseLocal = holder.InverseTransformPoint(new Vector3(b.center.x, b.min.y, b.center.z));
+            scalePivot.localScale = Vector3.one * scale;
+            scalePivot.localPosition = -baseLocal * scale;
         }
 
         internal GameObject Shape(Transform parent, PrimitiveType primitive, Vector3 point, Vector3 scale, Material material)
         {
             Mesh chosen;
             bool attachCornerBrackets = false;
-            bool attachPalmVortex = false;
 
             if (primitive == PrimitiveType.Cube)
             {
                 if (material == PowerupMat)
                 {
-                    chosen = crystalMesh;
+                    chosen = prismCore;
                 }
                 else if (material == Spark)
                 {
@@ -978,9 +1146,8 @@ namespace PicoArena
             }
             else if (primitive == PrimitiveType.Sphere)
             {
-                chosen = sphere;
-                if (material == ChargedHalo && parent == root)
-                    attachPalmVortex = true;
+                chosen = material == Halo || material == ChargedHalo || material == EnemyHalo || material == SoftFlash ||
+                    material == Pulse || material == ChargedPulse || material == EnemyOrb ? prismCore : sphere;
             }
             else
             {
@@ -999,8 +1166,6 @@ namespace PicoArena
 
             if (attachCornerBrackets)
                 CreateMeshObject(shape.transform, "Corner Brackets", cornerBracketsMesh, Vector3.zero, Vector3.one, VrAccent);
-            if (attachPalmVortex)
-                AttachPalmVortex(shape.transform, ChargedHalo, ShieldEdge);
 
             return shape;
         }
@@ -1033,16 +1198,41 @@ namespace PicoArena
         }
 
         private Material Colorize(Color color, float shade = 0.65f, Color? rimColor = null, float rimStrength = 0.35f,
-            float rimPower = 2.8f, float pulseSpeed = 0f, float pulseStrength = 0f, float emissionBoost = 0f)
+            float rimPower = 2.8f, float pulseSpeed = 0f, float pulseStrength = 0f, float emissionBoost = 0f,
+            float metallic = 0.35f, float smoothness = 0.58f)
         {
             var material = new Material(surface) { color = color };
             material.SetFloat("_Shade", shade);
+            material.SetFloat("_Metallic", metallic);
+            material.SetFloat("_Smoothness", smoothness);
             material.SetColor("_RimColor", rimColor ?? Cyan);
             material.SetFloat("_RimStrength", rimStrength);
             material.SetFloat("_RimPower", rimPower);
             material.SetFloat("_PulseSpeed", pulseSpeed);
             material.SetFloat("_PulseStrength", pulseStrength);
             material.SetFloat("_EmissionBoost", emissionBoost);
+            palette.Add(material);
+            return material;
+        }
+
+        private Material CreateSoftGlow(Shader glow, Color color, float falloff = 2.4f, float pulseSpeed = 0f, float pulseAmount = 0f)
+        {
+            var material = new Material(glow) { color = color };
+            material.SetFloat("_SoftGlow", 1.0f);
+            material.SetFloat("_SoftFalloff", falloff);
+            material.SetFloat("_PulseSpeed", pulseSpeed);
+            material.SetFloat("_PulseAmount", pulseAmount);
+            palette.Add(material);
+            return material;
+        }
+
+        private Material CreateOrbMat(Shader orbShader, Color coreColor, Color rimColor, float speed, float intensity, float pulseAmp)
+        {
+            var material = new Material(orbShader) { color = coreColor };
+            material.SetColor("_RimColor", rimColor);
+            material.SetFloat("_TurbulenceSpeed", speed);
+            material.SetFloat("_Intensity", intensity);
+            material.SetFloat("_PulseAmp", pulseAmp);
             palette.Add(material);
             return material;
         }
@@ -1095,7 +1285,7 @@ namespace PicoArena
         private readonly Vector3 center;
         private readonly float phase;
         private readonly float swayX;
-        private readonly MeshRenderer[] accents;
+        private readonly Renderer[] accents;
         private readonly Material defaultAccent;
         private readonly Material blastAccent;
         private readonly Material goldAccent;
@@ -1107,7 +1297,7 @@ namespace PicoArena
         internal bool IsVisible => Body.gameObject.activeSelf;
 
         internal PracticeTarget(Transform body, Vector3 center, float radius, float phase, float swayX,
-            MeshRenderer[] accents, Material defaultAccent, Material blastAccent, Material goldAccent, Material warnAccent)
+            Renderer[] accents, Material defaultAccent, Material blastAccent, Material goldAccent, Material warnAccent)
         {
             Body = body;
             this.center = center;
@@ -1181,7 +1371,7 @@ namespace PicoArena
                 : Kind == TargetKind.Blast ? blastAccent
                 : Kind == TargetKind.Gold ? goldAccent
                 : defaultAccent;
-            foreach (MeshRenderer r in accents)
+            foreach (Renderer r in accents)
             {
                 if (r)
                     r.sharedMaterial = mat;
@@ -1197,6 +1387,71 @@ namespace PicoArena
         internal Transform RightArm;
         internal Transform LeftArm;
         internal Transform HandChargeOrb;
+        internal Transform AvatarRoot;
+        internal Vector3 BaseAvatarScale = Vector3.one;
+        internal Animation Motion;
+
+        private string idleClip;
+        private string runClip;
+        private string shootClip;
+        private string activeClip;
+
+        internal void InitAnimation(Animation anim)
+        {
+            Motion = anim;
+            if (!anim)
+                return;
+            foreach (AnimationState st in anim)
+            {
+                if (string.IsNullOrEmpty(st.name))
+                    continue;
+                if (st.name.IndexOf("Idle_Gun_Pointing", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    idleClip = st.name;
+                    st.wrapMode = WrapMode.Loop;
+                }
+                else if (string.IsNullOrEmpty(idleClip) && st.name.IndexOf("Idle", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    idleClip = st.name;
+                    st.wrapMode = WrapMode.Loop;
+                }
+                else if (st.name.IndexOf("Run_Shoot", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    runClip = st.name;
+                    st.wrapMode = WrapMode.Loop;
+                }
+                else if (string.IsNullOrEmpty(runClip) && (st.name.IndexOf("Run", System.StringComparison.OrdinalIgnoreCase) >= 0
+                    || st.name.IndexOf("Walk", System.StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    runClip = st.name;
+                    st.wrapMode = WrapMode.Loop;
+                }
+                else if (st.name.IndexOf("Gun_Shoot", System.StringComparison.OrdinalIgnoreCase) >= 0
+                    || st.name.IndexOf("Punch_Right", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    shootClip = st.name;
+                    st.wrapMode = WrapMode.Once;
+                }
+            }
+            if (!string.IsNullOrEmpty(idleClip))
+            {
+                anim.Play(idleClip);
+                activeClip = idleClip;
+            }
+        }
+
+        internal void UpdateSkeletal(float moveSpeed, float shootRecoil)
+        {
+            if (!Motion)
+                return;
+            string desired = shootRecoil > 0.35f && !string.IsNullOrEmpty(shootClip) ? shootClip
+                : (moveSpeed > 0.22f && !string.IsNullOrEmpty(runClip) ? runClip : idleClip);
+            if (!string.IsNullOrEmpty(desired) && (activeClip != desired || !Motion.isPlaying))
+            {
+                Motion.CrossFade(desired, 0.14f);
+                activeClip = desired;
+            }
+        }
     }
 
     internal sealed class OrbRingSpinner : MonoBehaviour
@@ -1242,58 +1497,19 @@ namespace PicoArena
         }
     }
 
-    internal sealed class HadoOrbFx : MonoBehaviour
-    {
-        private bool checkedRawTrail;
-        private Transform wakeTransform;
-        private float spinAngle;
-
-        internal void Init(Mesh wakeMesh, Material wakeMat, bool charged)
-        {
-            if (!wakeMesh || !wakeMat)
-                return;
-            var wakeGo = new GameObject("HADO Flow Wake", typeof(MeshFilter), typeof(MeshRenderer));
-            wakeGo.transform.SetParent(transform, false);
-            wakeGo.transform.localPosition = Vector3.zero;
-            wakeGo.transform.localScale = charged ? new Vector3(1.15f, 1.15f, 1.25f) : Vector3.one;
-            wakeGo.GetComponent<MeshFilter>().sharedMesh = wakeMesh;
-            var mr = wakeGo.GetComponent<MeshRenderer>();
-            mr.sharedMaterial = wakeMat;
-            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-            mr.receiveShadows = false;
-            wakeTransform = wakeGo.transform;
-        }
-
-        private void Start() => SuppressRawTrail();
-
-        private void Update()
-        {
-            if (!checkedRawTrail)
-                SuppressRawTrail();
-            if (wakeTransform)
-            {
-                spinAngle += 520f * Time.deltaTime;
-                wakeTransform.localRotation = Quaternion.Euler(0f, 0f, spinAngle);
-            }
-        }
-
-        private void SuppressRawTrail()
-        {
-            checkedRawTrail = true;
-            Transform raw = transform.Find("Pulse Trail");
-            if (raw && raw.gameObject.activeSelf)
-                raw.gameObject.SetActive(false);
-        }
-    }
-
     internal sealed class HadoShieldFx : MonoBehaviour
     {
-        internal int LastHp = -1;
+        internal bool Red;
+        internal bool ColoredRed;
+        internal Vector3 LastWorldPos;
+        internal Quaternion LastWorldRot;
+        internal bool HasCachedPose;
         internal float RippleStartTime = -10f;
         internal Vector4 RippleOrigin = new Vector4(0.5f, 0.5f, 0f, 0f);
-        internal Vector3 LastWorldPos;
-        internal Quaternion LastWorldRot = Quaternion.identity;
-        internal bool HasCachedPose;
+        internal MeshRenderer Face;
+        internal MeshRenderer Edge;
+        internal MeshRenderer[] Anchors;
+        internal MeshRenderer[] Ticks;
     }
 
     internal sealed class HadoArcBurst : MonoBehaviour
@@ -1309,39 +1525,46 @@ namespace PicoArena
     internal sealed class ShieldShatterEffect : MonoBehaviour
     {
         private static readonly int ColorId = Shader.PropertyToID("_Color");
-        private const float Duration = 0.65f;
+        private float duration;
 
         private Transform[] shards;
         private Vector3[] velocities;
         private Vector3[] spins;
-        private Transform ring;
+        private Vector3[] baseScales;
         private MeshRenderer[] renderers;
         private Color baseColor;
+        private bool shield;
         private MaterialPropertyBlock props;
         private float age;
 
-        internal void Init(Transform[] shards, Vector3[] velocities, Vector3[] spins, Transform ring,
-            MeshRenderer[] renderers, Color color)
+        internal void Init(Transform[] shards, Vector3[] velocities, Vector3[] spins,
+            MeshRenderer[] renderers, Color color, bool shield, float lifetime)
         {
+            duration = lifetime;
             this.shards = shards;
             this.velocities = velocities;
             this.spins = spins;
-            this.ring = ring;
+            baseScales = new Vector3[shards.Length];
+            for (int i = 0; i < shards.Length; i++) baseScales[i] = shards[i].localScale;
+            this.shield = shield;
             this.renderers = renderers;
             baseColor = color;
         }
+
+        private static Color BurstTint(float progress) =>
+            Color.Lerp(PracticeStage.Burst, PracticeStage.Titanium, Mathf.Clamp01(progress * 4f));
 
         private void Update()
         {
             float dt = Time.deltaTime;
             age += dt;
-            if (age >= Duration)
+            if (age >= duration)
             {
                 Destroy(gameObject);
                 return;
             }
 
-            float p = age / Duration;
+            float p = age / duration;
             props ??= new MaterialPropertyBlock();
 
             if (shards != null)
@@ -1353,23 +1576,18 @@ namespace PicoArena
                     velocities[i].y -= 3.2f * dt;
                     shards[i].localPosition += velocities[i] * dt;
                     shards[i].Rotate(spins[i] * dt, Space.Self);
-                    shards[i].localScale = new Vector3(0.055f, 0.085f, 0.032f) * (1f - p * 0.7f);
+                    shards[i].localScale = baseScales[i] * (1f - p * 0.7f);
                 }
             }
 
-            if (ring)
-                ring.localScale = Vector3.one * Mathf.Lerp(0.42f, 1.45f, 1f - (1f - p) * (1f - p));
-
-            if (renderers != null)
+            for (int i = 0; i < renderers.Length; i++)
             {
-                Color c = Color.Lerp(baseColor, Color.white, 0.25f * (1f - p));
-                c.a = (1f - p) * 0.92f;
-                props.SetColor(ColorId, c);
-                for (int i = 0; i < renderers.Length; i++)
-                {
-                    if (renderers[i])
-                        renderers[i].SetPropertyBlock(props);
-                }
+                if (!renderers[i])
+                    continue;
+                Color highlight = shield && i % 3 == 0 ? BurstTint(p) : PracticeStage.Titanium;
+                Color color = Color.Lerp(baseColor, highlight, shield ? 0.88f : 0.47f);
+                props.SetColor(ColorId, PracticeStage.WithAlpha(color, (1f - p) * 0.92f));
+                renderers[i].SetPropertyBlock(props);
             }
         }
     }

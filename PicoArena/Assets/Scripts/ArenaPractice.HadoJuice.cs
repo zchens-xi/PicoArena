@@ -34,15 +34,15 @@ namespace PicoArena
         private MeshRenderer aimBeamRenderer;
         private Color aimBeamColor = PracticeStage.Cyan;
         private Transform rightGauntlet;
-        private MeshRenderer rightGauntletRing;
-        private Transform rightGauntletVortex;
+        private Transform[] rightGauntletFins;
+        private bool wasFullyCharged;
+        private float fullChargeFlashUntil;
         private MeshRenderer rightGauntletCore;
-        private Color gauntletCurrentColor = PracticeStage.Cyan;
         private Transform leftWristHud;
         private TextMesh leftWristText;
         private MeshRenderer[] leftWristShieldTicks;
-        private Transform leftWristUltBar;
-        private MeshRenderer leftWristUltRenderer;
+        private MeshRenderer[] leftWristLifeTicks;
+        private MeshRenderer[] leftWristProgressTicks;
         private MaterialPropertyBlock juiceProps;
 
         // Mid-court power-up crystal
@@ -56,6 +56,7 @@ namespace PicoArena
         private SpatialButton prevHoveredButtonAudio;
         private int prevDummyHpAudio;
         private PracticeDifficulty prevDifficultyAudio;
+        private int prevExtraDistanceAudio;
         private FlowState prevFlowStateAudio;
         private int prevCountdownIntAudio;
         private bool prevOverdriveAudio;
@@ -70,15 +71,26 @@ namespace PicoArena
         private bool IsOverclocked => stageTime < overclockUntil;
         internal int CurrentMaxShield => currentBuild == HadoBuild.Aegis ? 5 : MaxShieldHp;
         private int CurrentMaxPetals => (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.InRoom)
-            ? Mathf.Max(1, onlineMaxPetals)
+            ? (onlineOvertime ? 1 : Mathf.Max(1, onlineMaxPetals))
             : 4;
-        private float CurrentShotInterval => IsOverclocked ? 0.10f : (currentBuild == HadoBuild.Rapid ? 0.14f : currentBuild == HadoBuild.Titan ? 0.34f : 0.23f);
-        private float CurrentShotSpeed => IsOverclocked ? 26f : (currentBuild == HadoBuild.Rapid ? 25f : currentBuild == HadoBuild.Titan ? 15.5f : 19.5f);
+        private int BallisticBuild => AuthoritativeCombat ? onlineBuild : (int)currentBuild;
+        private float CurrentShotInterval => !AuthoritativeCombat && IsOverclocked ? 0.10f :
+            (BallisticBuild == 0 ? 0.14f : BallisticBuild == 1 ? 0.34f : 0.23f)
+            * (OnlineOverdrive ? 0.65f : 1f) * (OnlineOverload ? 1.4f : 1f);
+        private float CurrentShotSpeed
+        {
+            get
+            {
+                float baseSpeed = BallisticBuild == 0 ? 25f : BallisticBuild == 1 ? 15.5f : 19.5f;
+                return AuthoritativeCombat ? baseSpeed * onlineOrbSpeed / 16f : IsOverclocked ? 26f : baseSpeed;
+            }
+        }
+
         private float CurrentShotRadius(bool charged)
         {
-            float baseR = currentBuild == HadoBuild.Titan ? 0.098f : ShotRadius;
-            float chgR = currentBuild == HadoBuild.Titan ? 0.195f : ChargedRadius;
-            return charged ? chgR : baseR;
+            float baseRadius = BallisticBuild == 1 ? 0.098f : ShotRadius;
+            float chargedRadius = BallisticBuild == 1 ? 0.195f : ChargedRadius;
+            return charged ? chargedRadius : baseRadius;
         }
         private int CurrentHitDamage(bool charged)
         {
@@ -86,7 +98,7 @@ namespace PicoArena
                 return charged ? 3 : 2;
             return charged ? 2 : 1;
         }
-        private string BuildDisplayName => currentBuild == HadoBuild.Rapid ? "疾风"
+        private string BuildDisplayName => AuthoritativeCombat && onlineBuild == 3 ? "统一标准" : currentBuild == HadoBuild.Rapid ? "疾风"
             : currentBuild == HadoBuild.Titan ? "泰坦" : "铁壁";
 
         private void CycleHadoBuild(int explicitIndex = -1)
@@ -117,7 +129,7 @@ namespace PicoArena
 
         private void AddUlt(float amount)
         {
-            if (isCapturing)
+            if (isCapturing || AuthoritativeCombat)
                 return;
             bool wasReady = ultMeter >= 100f;
             ultMeter = Mathf.Min(100f, ultMeter + amount);
@@ -131,7 +143,14 @@ namespace PicoArena
 
         private void TriggerUltimate(Ray centerRay)
         {
-            if (ultMeter < 100f || flowState != FlowState.Playing || IsOnlineDead)
+            if (ultMeter < 100f || flowState != FlowState.Playing || IsOnlineDead || MatchPaused)
+                return;
+            if (AuthoritativeCombat)
+            {
+                lanSync.RequestOverdrive();
+                return;
+            }
+            if (shieldActive || safetyFireLocked)
                 return;
             ultMeter = 0f;
             ultUsedCount++;
@@ -160,7 +179,10 @@ namespace PicoArena
             buildButtonHeld = yPressed;
 
             // Right Grip button -> unleash Ultimate Nova Barrage when 100%
-            bool gripPressed = rightTracked && right.TryGetFeatureValue(CommonUsages.gripButton, out bool g) && g;
+            bool gripPressed = rightTracked && (AuthoritativeCombat
+                ? (right.TryGetFeatureValue(CommonUsages.primary2DAxisClick, out bool stick) && stick ||
+                   right.TryGetFeatureValue(CommonUsages.secondaryButton, out bool button) && button)
+                : right.TryGetFeatureValue(CommonUsages.gripButton, out bool grip) && grip);
             if (gripPressed && !ultButtonHeld && ultMeter >= 100f)
                 TriggerUltimate(new Ray(rightOrigin, rightDir));
             ultButtonHeld = gripPressed;
@@ -171,211 +193,109 @@ namespace PicoArena
             UpdateLeftWristHud(leftTracked, leftOrigin, leftRot);
         }
 
-        private Color BuildAccentColor() => currentBuild == HadoBuild.Rapid ? PracticeStage.Cyan
-            : currentBuild == HadoBuild.Titan ? PracticeStage.Gold
-            : PracticeStage.ShieldBlue;
+        private Color BuildAccentColor() => LocalPrismRed ? PracticeStage.Crimson : PracticeStage.Cyan;
 
         private void UpdateRightGauntlet(bool show, Vector3 worldOrigin, Vector3 worldDir)
         {
             if (!rightGauntlet && show)
             {
-                rightGauntlet = new GameObject("HADO Right Gauntlet").transform;
+                rightGauntlet = new GameObject("Aero-Prism right gauntlet").transform;
                 rightGauntlet.SetParent(stage.Root, false);
-
-                var emitter = stage.CreateGauntletEmitter(rightGauntlet, stage.VrWall);
-                emitter.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
-
-                rightGauntletRing = stage.HitRing(rightGauntlet);
-                rightGauntletRing.transform.localPosition = new Vector3(0f, 0f, 0.06f);
-                rightGauntletRing.transform.localScale = Vector3.one * 0.075f;
-                rightGauntletRing.sharedMaterial = stage.ShieldEdge;
-
-                var vortexGo = new GameObject("Gauntlet Vortex", typeof(MeshFilter), typeof(MeshRenderer));
-                vortexGo.transform.SetParent(rightGauntlet, false);
-                vortexGo.transform.localPosition = new Vector3(0f, 0f, 0.068f);
-                vortexGo.transform.localScale = Vector3.one * 0.055f;
-                vortexGo.GetComponent<MeshFilter>().sharedMesh = stage.EnergyRingMesh;
-                var vMr = vortexGo.GetComponent<MeshRenderer>();
-                vMr.sharedMaterial = stage.ChargedHalo;
-                vMr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                vMr.receiveShadows = false;
-                rightGauntletVortex = vortexGo.transform;
-
-                rightGauntletCore = stage.Shape(rightGauntlet, PrimitiveType.Sphere, new Vector3(0f, 0f, 0.068f),
-                    Vector3.one * 0.032f, stage.Halo).GetComponent<MeshRenderer>();
-                rightGauntletCore.name = "Gauntlet Charge Core";
+                stage.CreateGauntletEmitter(rightGauntlet, stage.VrWall);
+                rightGauntletFins = stage.CreateEmitterFins(rightGauntlet);
+                rightGauntletCore = stage.CreateEmitterCore(rightGauntlet);
             }
             if (!rightGauntlet)
                 return;
-            if (rightGauntlet.gameObject.activeSelf != show)
-                rightGauntlet.gameObject.SetActive(show);
+            rightGauntlet.gameObject.SetActive(show);
             if (!show)
+            {
+                wasFullyCharged = false;
                 return;
+            }
 
             float ratio = ChargeRatio;
-            bool chargeReady = charging && chargeElapsed >= ChargeMinTime;
-            bool ultReady = ultMeter >= 100f;
-            float spinSpeed = charging ? Mathf.Lerp(140f, 520f, ratio) : (ultReady ? 160f : 70f);
-
-            rightGauntlet.position = worldOrigin;
-            rightGauntlet.rotation = ArenaSpace.SafeLookRotation(worldDir, Vector3.up, rightGauntlet.rotation)
-                * Quaternion.Euler(0f, 0f, stageTime * spinSpeed);
-
-            if (rightGauntletVortex)
-            {
-                rightGauntletVortex.Rotate(Vector3.forward, -spinSpeed * 1.45f * Time.deltaTime, Space.Self);
-                float vScale = charging ? Mathf.Lerp(0.055f, 0.115f, ratio) : (ultReady ? 0.072f : 0.048f);
-                rightGauntletVortex.localScale = Vector3.one * vScale;
-            }
-
-            Color buildCol = BuildAccentColor();
-            Color targetCol = chargeReady
-                ? Color.Lerp(PracticeStage.Amber, PracticeStage.Gold, 0.5f + 0.5f * Mathf.Sin(stageTime * 24f))
-                : charging ? Color.Lerp(buildCol, PracticeStage.Amber, ratio)
-                : ultReady ? Color.Lerp(buildCol, PracticeStage.Gold, 0.45f + 0.35f * Mathf.Sin(stageTime * 7f))
-                : buildCol;
-            gauntletCurrentColor = Color.Lerp(gauntletCurrentColor, targetCol, Mathf.Clamp01(Time.deltaTime * 12f));
+            bool fullCharge = charging && ratio >= 1f;
+            if (fullCharge && !wasFullyCharged)
+                fullChargeFlashUntil = stageTime + 0.15f;
+            wasFullyCharged = fullCharge;
+            bool flash = charging && stageTime < fullChargeFlashUntil;
+            rightGauntlet.SetPositionAndRotation(worldOrigin, ArenaSpace.SafeLookRotation(worldDir, Vector3.up, rightGauntlet.rotation));
+            stage.PoseEmitterFins(rightGauntletFins, ratio, stageTime, LocalPrismRed);
+            float pulse = fullCharge ? 1f + Mathf.Sin(stageTime * 34f) * 0.095f : 1f;
+            Transform core = rightGauntletCore.transform;
+            core.localPosition = PracticeStage.EmitterCoreOffset(ratio);
+            core.localRotation = Quaternion.Euler(41f, -16f, 25f);
+            core.localScale = Vector3.one * (Mathf.Lerp(0.035f, 0.132f, ratio) * pulse);
             juiceProps ??= new MaterialPropertyBlock();
-
-            if (rightGauntletRing)
-            {
-                float ringPulse = chargeReady ? (1f + Mathf.Sin(stageTime * 22f) * 0.12f)
-                    : (1f + Mathf.Sin(stageTime * 5f) * 0.04f);
-                float ringScale = Mathf.Lerp(0.075f, 0.115f, ratio) * ringPulse;
-                rightGauntletRing.transform.localScale = Vector3.one * ringScale;
-                Color ringCol = gauntletCurrentColor;
-                ringCol.a = charging ? Mathf.Lerp(0.72f, 0.96f, ratio) : 0.72f;
-                juiceProps.SetColor(JuiceColorId, ringCol);
-                rightGauntletRing.SetPropertyBlock(juiceProps);
-            }
-
-            if (rightGauntletCore)
-            {
-                float breath = Mathf.Sin(stageTime * (chargeReady ? 26f : 6f)) * (chargeReady ? 0.012f : 0.004f);
-                float coreScale = charging
-                    ? Mathf.Lerp(0.036f, 0.098f, ratio) + breath
-                    : (ultReady ? 0.046f : 0.028f) + breath;
-                rightGauntletCore.transform.localScale = Vector3.one * Mathf.Max(0.015f, coreScale);
-                Color coreCol = gauntletCurrentColor;
-                coreCol.a = charging ? Mathf.Lerp(0.45f, 0.92f, ratio) : (ultReady ? 0.65f : 0.35f);
-                juiceProps.SetColor(JuiceColorId, coreCol);
-                rightGauntletCore.SetPropertyBlock(juiceProps);
-            }
+            juiceProps.Clear();
+            juiceProps.SetColor(JuiceColorId, flash ? PracticeStage.Burst : PracticeStage.Titanium);
+            rightGauntletCore.SetPropertyBlock(juiceProps);
         }
 
         private void UpdateLeftWristHud(bool show, Vector3 worldOrigin, Quaternion worldRot)
         {
             if (!leftWristHud && show)
             {
-                leftWristHud = new GameObject("HADO Left Wrist HUD").transform;
+                leftWristHud = new GameObject("Aero-Prism wrist display").transform;
                 leftWristHud.SetParent(stage.Root, false);
-                stage.Shape(leftWristHud, PrimitiveType.Cube, new Vector3(0f, 0.09f, 0f), new Vector3(0.20f, 0.088f, 0.008f), stage.VrFloor);
-                leftWristText = CreateWorldLabel(leftWristHud, "", new Vector3(0f, 0.095f, -0.006f), 0.023f, PracticeStage.Cyan);
-
-                // Shield HP bar ticks along lower edge of Wrist HUD (supports up to 6 online/Aegis ticks)
-                leftWristShieldTicks = new MeshRenderer[6];
-                for (int i = 0; i < 6; i++)
-                {
-                    var tick = stage.Shape(leftWristHud, PrimitiveType.Cube, new Vector3(0f, 0.056f, -0.006f),
-                        new Vector3(0.024f, 0.011f, 0.004f), stage.ShieldEdge).GetComponent<MeshRenderer>();
-                    tick.name = $"WristShieldTick_{i}";
-                    leftWristShieldTicks[i] = tick;
-                }
-
-                // ULT progress bar along upper edge of Wrist HUD
-                var ultObj = stage.Shape(leftWristHud, PrimitiveType.Cube, new Vector3(0f, 0.128f, -0.006f),
-                    new Vector3(0.17f, 0.007f, 0.004f), stage.ChargedHalo);
-                ultObj.name = "WristUltBar";
-                leftWristUltBar = ultObj.transform;
-                leftWristUltRenderer = ultObj.GetComponent<MeshRenderer>();
+                stage.TacticalPanel(leftWristHud, new Vector3(0f, 0.092f, 0f), new Vector3(0.264f, 0.136f, 0.008f), stage.VrAccent);
+                leftWristText = CreateWorldLabel(leftWristHud, "", new Vector3(0f, 0.096f, -0.012f), 0.040f, PracticeStage.Titanium);
+                leftWristLifeTicks = MakeWristRow("Life wing", 8);
+                leftWristShieldTicks = MakeWristRow("Shield capacity", 6);
+                leftWristProgressTicks = MakeWristRow("Charge progress", 10);
             }
             if (!leftWristHud)
                 return;
-            if (leftWristHud.gameObject.activeSelf != show)
-                leftWristHud.gameObject.SetActive(show);
+            leftWristHud.gameObject.SetActive(show);
             if (!show)
                 return;
 
             leftWristHud.position = worldOrigin;
             if (view)
-            {
-                leftWristHud.rotation = ArenaSpace.SafeLookRotation(
-                    leftWristHud.position - view.transform.position,
-                    Vector3.up,
-                    leftWristHud.rotation);
-            }
-            string hpStr = localPetals > 0 ? new string('♥', localPetals) : "阵亡";
-            string ultStr = ultMeter >= 100f ? "大招就绪!" : $"大招 {Mathf.FloorToInt(ultMeter)}%";
-            leftWristText.text = $"{hpStr} | {BuildDisplayName}\n护盾 {shieldHp}/{EffectiveMaxShield} · {ultStr}";
-            leftWristText.color = ultMeter >= 100f ? PracticeStage.Gold : BuildAccentColor();
+                leftWristHud.rotation = ArenaSpace.SafeLookRotation(leftWristHud.position - view.transform.position, Vector3.up, worldRot);
+
+            float remaining = AuthoritativeCombat ? Mathf.Max(0f, onlineShieldReadyAt - stageTime) : ShieldRechargeTime - (stageTime - shieldBrokenAt);
+            float shieldLevel = shieldHp <= 0 ? Mathf.Clamp01(1f - remaining / ShieldRechargeTime) * EffectiveMaxShield : shieldHp;
+            Color team = BuildAccentColor();
+            leftWristText.text = localPetals > 0
+                ? $"翼 {localPetals:00}   盾 {shieldHp:00}"
+                : "复活中";
+            DrawWristRow(leftWristLifeTicks, CurrentMaxPetals, localPetals, 0.132f, team);
+            DrawWristRow(leftWristShieldTicks, EffectiveMaxShield, shieldLevel, 0.060f, team);
+            float progress = OnlineOverdrive ? Mathf.Clamp01((onlineOverdriveUntil - stageTime) / 6f) : charging ? ChargeRatio : ultMeter / 100f;
+            Color progressTint = OnlineOverdrive ? Color.Lerp(PracticeStage.Titanium, PracticeStage.Burst,
+                0.72f + 0.28f * Mathf.Sin(stageTime * 19f)) : PracticeStage.Titanium;
+            DrawWristRow(leftWristProgressTicks, 10, progress * 10f, 0.039f, progressTint);
+        }
+
+        private MeshRenderer[] MakeWristRow(string name, int count)
+        {
+            var row = new MeshRenderer[count];
+            for (int i = 0; i < count; i++)
+                row[i] = stage.WristSegment(leftWristHud, name, stage.ShieldEdge);
+            return row;
+        }
+
+        private void DrawWristRow(MeshRenderer[] row, int count, float level, float height, Color lit)
+        {
+            const float width = 0.186f;
+            count = Mathf.Clamp(count, 1, row.Length);
+            float step = width / count;
             juiceProps ??= new MaterialPropertyBlock();
-
-            // Update Shield HP bar ticks
-            if (leftWristShieldTicks != null)
+            juiceProps.Clear();
+            for (int i = 0; i < row.Length; i++)
             {
-                int maxShd = Mathf.Clamp(EffectiveMaxShield, 1, leftWristShieldTicks.Length);
-                const float totalWidth = 0.172f;
-                const float gap = 0.006f;
-                float tickWidth = (totalWidth - gap * (maxShd - 1)) / maxShd;
-                float startX = -totalWidth * 0.5f + tickWidth * 0.5f;
-                float rechargeProgress = shieldHp <= 0
-                    ? Mathf.Clamp01((stageTime - shieldBrokenAt) / ShieldRechargeTime)
-                    : 1f;
-
-                for (int i = 0; i < leftWristShieldTicks.Length; i++)
-                {
-                    MeshRenderer tick = leftWristShieldTicks[i];
-                    if (!tick)
-                        continue;
-                    bool visible = i < maxShd;
-                    if (tick.gameObject.activeSelf != visible)
-                        tick.gameObject.SetActive(visible);
-                    if (!visible)
-                        continue;
-
-                    tick.transform.localPosition = new Vector3(startX + i * (tickWidth + gap), 0.056f, -0.006f);
-                    bool filled = i < shieldHp;
-                    Color tickCol;
-                    if (filled)
-                    {
-                        tickCol = currentBuild == HadoBuild.Aegis
-                            ? Color.Lerp(PracticeStage.ShieldBlue, PracticeStage.Cyan, 0.35f + 0.25f * Mathf.Sin(stageTime * 6f))
-                            : PracticeStage.ShieldBlue;
-                        tickCol.a = 0.92f;
-                        tick.transform.localScale = new Vector3(tickWidth, 0.011f, 0.004f);
-                    }
-                    else if (shieldHp <= 0)
-                    {
-                        float segFilled = Mathf.Clamp01(rechargeProgress * maxShd - i);
-                        float pulse = 0.45f + 0.35f * Mathf.Sin(stageTime * 10f);
-                        tickCol = Color.Lerp(PracticeStage.Crimson, PracticeStage.Amber, segFilled);
-                        tickCol.a = Mathf.Lerp(0.18f, 0.72f * pulse, segFilled);
-                        tick.transform.localScale = new Vector3(tickWidth, 0.008f + segFilled * 0.003f, 0.004f);
-                    }
-                    else
-                    {
-                        tickCol = new Color(0.18f, 0.32f, 0.45f, 0.22f);
-                        tick.transform.localScale = new Vector3(tickWidth, 0.007f, 0.004f);
-                    }
-                    juiceProps.SetColor(JuiceColorId, tickCol);
-                    tick.SetPropertyBlock(juiceProps);
-                }
-            }
-
-            // Update ULT progress bar
-            if (leftWristUltBar && leftWristUltRenderer)
-            {
-                float u = Mathf.Clamp01(ultMeter / 100f);
-                bool ready = ultMeter >= 100f;
-                float barWidth = Mathf.Max(0.006f, 0.172f * u);
-                leftWristUltBar.localPosition = new Vector3(-0.086f + barWidth * 0.5f, 0.128f, -0.006f);
-                leftWristUltBar.localScale = new Vector3(barWidth, ready ? 0.009f : 0.0065f, 0.004f);
-                Color ultCol = ready
-                    ? Color.Lerp(PracticeStage.Amber, PracticeStage.Gold, 0.5f + 0.5f * Mathf.Sin(stageTime * 14f))
-                    : Color.Lerp(BuildAccentColor(), PracticeStage.NeonPurple, u);
-                ultCol.a = ready ? 0.95f : (0.35f + u * 0.5f);
-                juiceProps.SetColor(JuiceColorId, ultCol);
-                leftWristUltRenderer.SetPropertyBlock(juiceProps);
+                MeshRenderer tick = row[i];
+                tick.gameObject.SetActive(i < count);
+                if (i >= count)
+                    continue;
+                float side = (i + 0.5f) / count * 2f - 1f;
+                tick.transform.localPosition = new Vector3(side * width * 0.5f, height + side * side * 0.008f, -0.011f);
+                tick.transform.localRotation = Quaternion.Euler(0f, 0f, side * 18f);
+                tick.transform.localScale = new Vector3(step * 0.72f, 0.008f, 0.004f);
+                juiceProps.SetColor(JuiceColorId, PracticeStage.WithAlpha(lit, Mathf.Lerp(0.24f, 0.99f, Mathf.Clamp01(level - i))));
+                tick.SetPropertyBlock(juiceProps);
             }
         }
 
@@ -468,9 +388,23 @@ namespace PicoArena
             Material mat = powerUpKind == PowerUpKind.Overclock ? stage.ChargedPulse
                 : powerUpKind == PowerUpKind.Restore ? stage.ShieldEdge
                 : stage.PowerupMat;
-            var go = stage.Shape(stage.Root, PrimitiveType.Cube, pos, Vector3.one * 0.28f, mat);
+            Material auraMat = powerUpKind == PowerUpKind.Overclock ? stage.ChargedHalo
+                : powerUpKind == PowerUpKind.Restore ? stage.Halo
+                : stage.EnemyHalo;
+            var go = stage.CreateCrystalVisual(stage.Root, pos, Vector3.one * 0.28f, mat);
             go.name = "PowerUp Crystal";
-            stage.Shape(go.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 1.55f, stage.Halo);
+            stage.Shape(go.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.4f, auraMat);
+            var gyro = new GameObject("PowerUp Gyro", typeof(MeshFilter), typeof(MeshRenderer));
+            gyro.transform.SetParent(go.transform, false);
+            gyro.transform.localScale = Vector3.one * 1.15f;
+            gyro.GetComponent<MeshFilter>().sharedMesh = stage.EnergyRingMesh;
+            var gMr = gyro.GetComponent<MeshRenderer>();
+            gMr.sharedMaterial = stage.ShieldEdge;
+            gMr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            gMr.receiveShadows = false;
+            var spinner = gyro.AddComponent<OrbRingSpinner>();
+            spinner.Axis = new Vector3(0.4f, 0.9f, 0.2f).normalized;
+            spinner.Speed = 220f;
             powerUpBody = go.transform;
             audioFx?.PlayDodge();
             ShowCallout("中场强化水晶已刷新！", PracticeStage.NeonPurple, 1.2f);
@@ -505,7 +439,7 @@ namespace PicoArena
                 shieldHp = EffectiveMaxShield;
                 localPetals = CurrentMaxPetals;
                 SpawnPopup3D("护盾生命全满!", PracticeStage.ShieldBlue, pos);
-                ShowCallout("护盾与花瓣生命已回满！", PracticeStage.ShieldBlue, 1.6f);
+                ShowCallout("护盾与护翼已补满！", PracticeStage.ShieldBlue, 1.6f);
                 ShowImpact(pos, PracticeStage.ShieldBlue, 1.5f);
             }
             else
@@ -595,6 +529,7 @@ namespace PicoArena
                 prevHoveredButtonAudio = hoveredButton;
                 prevDummyHpAudio = practiceDummyHp;
                 prevDifficultyAudio = practiceDifficulty;
+                prevExtraDistanceAudio = practiceExtraDistance;
                 prevFlowStateAudio = flowState;
                 prevCountdownIntAudio = lastCountdownInt;
                 prevOverdriveAudio = IsOverdrive;
@@ -624,11 +559,12 @@ namespace PicoArena
                 prevHoveredButtonAudio = hoveredButton;
             }
 
-            if (practiceDummyHp != prevDummyHpAudio || practiceDifficulty != prevDifficultyAudio)
+            if (practiceDummyHp != prevDummyHpAudio || practiceDifficulty != prevDifficultyAudio || practiceExtraDistance != prevExtraDistanceAudio)
             {
                 audioFx.PlayUiSlider();
                 prevDummyHpAudio = practiceDummyHp;
                 prevDifficultyAudio = practiceDifficulty;
+                prevExtraDistanceAudio = practiceExtraDistance;
             }
 
             FlowState priorFlowState = prevFlowStateAudio;
@@ -787,11 +723,17 @@ namespace PicoArena
 
         private string BuildHudExtraLine()
         {
+            if (MatchPaused)
+            {
+                return lanSync != null && lanSync.HasRoomTraffic
+                    ? "比赛已暂停 · 等待设备恢复定位"
+                    : "连接已中断 · 正在重新连接";
+            }
             string ultStr = ultMeter >= 100f ? "大招就绪!" : $"大招 {Mathf.FloorToInt(ultMeter)}%";
             if (lanSync != null && lanSync.InRoom)
                 return $"3v3 击倒 {pveKoCount} · 生命 {localPetals}/{CurrentMaxPetals} · {BuildDisplayName} · {ultStr}";
             if (flowState == FlowState.PracticeSetup)
-                return $"布阵模式 · 已放假人 {PlacedDummyCount}/3 · 血量 {practiceDummyHp}格 · 难度 {PracticeDifficultyName}";
+                return $"布阵模式 · 已放假人 {PlacedDummyCount}/3 · 血量 {practiceDummyHp}格 · 难度 {PracticeDifficultyName} · 加距 +{practiceExtraDistance}米";
             if (pveMode)
                 return $"单人训练({PracticeDifficultyName}) · 剩余假人 {PlacedDummyCount} · 生命 {localPetals}/{CurrentMaxPetals} · {BuildDisplayName} · {ultStr}";
             return $"{BuildDisplayName} · {ultStr}";

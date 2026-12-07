@@ -33,7 +33,7 @@ MonoBehaviour:
   spatialAnchor: 1
   sceneCapture: 0
   sharedAnchor: 0
-  spatialMesh: 0
+  spatialMesh: 1
   planeDetection: 0
   secureMR: 0
   meshLod: 0

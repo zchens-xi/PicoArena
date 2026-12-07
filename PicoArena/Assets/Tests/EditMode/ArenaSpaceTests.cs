@@ -6,6 +6,47 @@ namespace PicoArena.Tests.EditMode
     public sealed class ArenaSpaceTests
     {
         [Test]
+        public void HorizontalViewRotation_KeepsTheReportedOpposingHeadYaw()
+        {
+            Quaternion red = Quaternion.Euler(37f, 180f, 7f);
+            Vector3 forward = ArenaSpace.HorizontalViewRotation(red, Quaternion.identity) * Vector3.forward;
+            Assert.That(Vector3.Dot(forward, Vector3.back), Is.GreaterThan(.999f));
+
+            var fallback = Quaternion.Euler(0f, 96f, 0f);
+            Quaternion vertical = ArenaSpace.HorizontalViewRotation(Quaternion.Euler(90f, 0f, 0f), fallback);
+            Assert.That(Quaternion.Angle(vertical, fallback), Is.LessThan(.05f));
+        }
+
+        [Test]
+        public void ContactOutline_HasAnOpenCenterAndStaysInsideTheVisualCap()
+        {
+            Mesh outline = HadoMeshFactory.CreatePrismContactOutline();
+            try
+            {
+                Assert.That(outline.triangles.Length, Is.EqualTo(96));
+                Assert.That(PrismContactMark.Duration, Is.LessThanOrEqualTo(.28f));
+                foreach (Vector3 point in outline.vertices)
+                    Assert.That(point.magnitude * PrismContactMark.MaxRadius, Is.InRange(.10f, .45f));
+            }
+            finally
+            {
+                Object.DestroyImmediate(outline);
+            }
+        }
+
+        [Test]
+        public void ApplyLocalAdjustment_ComposesInAnchorAxesAndResetsExactly()
+        {
+            var anchor = new Pose(new Vector3(5f, 1f, 3f), Quaternion.Euler(0f, 90f, 0f));
+            var adjusted = ArenaSpace.ApplyLocalAdjustment(anchor, new Vector3(.05f, 0f, -.05f), 2f);
+            Assert.That(Vector3.Distance(new Vector3(4.95f, 1f, 2.95f), adjusted.position), Is.LessThan(.0001f));
+            Assert.That(Quaternion.Angle(Quaternion.Euler(0f, 92f, 0f), adjusted.rotation), Is.LessThan(.05f));
+            var reset = ArenaSpace.ApplyLocalAdjustment(anchor, Vector3.zero, 0f);
+            Assert.That(reset.position, Is.EqualTo(anchor.position));
+            Assert.That(Quaternion.Angle(reset.rotation, anchor.rotation), Is.LessThan(.05f));
+        }
+
+        [Test]
         public void Intersect_HitsSphereInFrontWithinLimit()
         {
             var ray = new Ray(new Vector3(0f, 1.5f, 0f), Vector3.forward);
@@ -131,5 +172,123 @@ namespace PicoArena.Tests.EditMode
             Assert.That(downPos.z, Is.EqualTo(2.0f).Within(1e-4f));
             Assert.That(Vector3.Distance(downRot * Vector3.forward, Vector3.forward), Is.LessThan(1e-4f));
         }
+
+        [Test]
+        public void PracticeSidebarDirection_RotatesHeading25DegAndFallsBackOnInvalidInputs()
+        {
+            float rad = 25f * Mathf.Deg2Rad;
+            Vector3 expectedForward = new Vector3(Mathf.Sin(rad), 0f, Mathf.Cos(rad));
+
+            Vector3 dirFwd = ArenaSpace.PracticeSidebarDirection(Vector3.forward);
+            Assert.That(Vector3.Distance(dirFwd, expectedForward), Is.LessThan(1e-4f));
+
+            Vector3 expectedRight = new Vector3(Mathf.Cos(rad), 0f, -Mathf.Sin(rad));
+            Vector3 dirRight = ArenaSpace.PracticeSidebarDirection(Vector3.right);
+            Assert.That(Vector3.Distance(dirRight, expectedRight), Is.LessThan(1e-4f));
+
+            // Zero, NaN, and Infinity inputs fall back safely to Vector3.forward rotated 25 deg
+            Vector3 dirZero = ArenaSpace.PracticeSidebarDirection(Vector3.zero);
+            Assert.That(Vector3.Distance(dirZero, expectedForward), Is.LessThan(1e-4f));
+
+            Vector3 dirNaN = ArenaSpace.PracticeSidebarDirection(new Vector3(float.NaN, 0f, 1f));
+            Assert.That(Vector3.Distance(dirNaN, expectedForward), Is.LessThan(1e-4f));
+
+            Vector3 dirInf = ArenaSpace.PracticeSidebarDirection(new Vector3(0f, 0f, float.PositiveInfinity));
+            Assert.That(Vector3.Distance(dirInf, expectedForward), Is.LessThan(1e-4f));
+        }
+
+        [Test]
+        public void ProjectPracticeFloor_ProjectsDownwardRayAppliesExtraDistanceAndRejectsInvalidRays()
+        {
+            var player = new Vector3(0f, 1.6f, 0f);
+            var downRay = new Ray(new Vector3(0f, 1.5f, 0f), new Vector3(0f, -1f, 1f));
+
+            Assert.IsTrue(ArenaSpace.ProjectPracticeFloor(downRay, player, 0f, out Vector3 baseSpot));
+            Assert.That(baseSpot.y, Is.EqualTo(0f).Within(1e-5f));
+            Assert.That(baseSpot.x, Is.EqualTo(0f).Within(1e-4f));
+            Assert.That(baseSpot.z, Is.EqualTo(1.5f).Within(1e-4f));
+
+            Assert.IsTrue(ArenaSpace.ProjectPracticeFloor(downRay, player, 2f, out Vector3 extendedSpot));
+            Assert.That(extendedSpot.y, Is.EqualTo(0f).Within(1e-5f));
+            Assert.That(extendedSpot.z, Is.EqualTo(3.5f).Within(1e-4f));
+
+            // Upward ray and horizontal ray must fail cleanly
+            var upRay = new Ray(new Vector3(0f, 1.5f, 0f), new Vector3(0f, 0.5f, 1f));
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(upRay, player, 2f, out Vector3 upSpot));
+            Assert.AreEqual(Vector3.zero, upSpot);
+
+            var horizRay = new Ray(new Vector3(0f, 1.5f, 0f), Vector3.forward);
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(horizRay, player, 0f, out _));
+
+            // Origin at or below floor must fail
+            var floorRay = new Ray(new Vector3(0f, 0f, 0f), Vector3.down);
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(floorRay, player, 0f, out _));
+
+            // NaN / Infinity inputs must fail with finite default point
+            var nanRay = new Ray(new Vector3(float.NaN, 1.5f, 0f), new Vector3(0f, -1f, 1f));
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(nanRay, player, 0f, out Vector3 nanSpot));
+            Assert.IsFalse(float.IsNaN(nanSpot.x) || float.IsNaN(nanSpot.y) || float.IsNaN(nanSpot.z));
+
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(downRay, new Vector3(float.NaN, 0f, 0f), 2f, out _));
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(downRay, player, float.NaN, out _));
+            Assert.IsFalse(ArenaSpace.ProjectPracticeFloor(downRay, player, float.PositiveInfinity, out _));
+        }
+
+        [Test]
+        public void IntersectShield_ChecksCenterEdgeParallelBehindLimitAndNaN()
+        {
+            var center = new Vector3(0f, 1.3f, 2.5f);
+            Vector3 normal = Vector3.back;
+
+            // Center hit
+            var centerRay = new Ray(new Vector3(0f, 1.3f, 0f), Vector3.forward);
+            Assert.IsTrue(ArenaSpace.IntersectShield(centerRay, center, normal, 5f, out float centerDist));
+            Assert.That(centerDist, Is.EqualTo(2.5f).Within(1e-4f));
+
+            // Match the visible shield face at 0.54 m.
+            var innerEdgeRay = new Ray(new Vector3(0.53f, 1.3f, 0f), Vector3.forward);
+            Assert.IsTrue(ArenaSpace.IntersectShield(innerEdgeRay, center, normal, 5f, out float edgeDist));
+            Assert.That(edgeDist, Is.EqualTo(2.5f).Within(1e-4f));
+
+            var outerMissRay = new Ray(new Vector3(0.55f, 1.3f, 0f), Vector3.forward);
+            Assert.IsFalse(ArenaSpace.IntersectShield(outerMissRay, center, normal, 5f, out float missDist));
+            Assert.AreEqual(0f, missDist);
+
+            // Parallel ray
+            var parallelRay = new Ray(new Vector3(0f, 1.3f, 2.5f), Vector3.right);
+            Assert.IsFalse(ArenaSpace.IntersectShield(parallelRay, center, normal, 5f, out _));
+
+            // Shield behind ray origin
+            var behindRay = new Ray(new Vector3(0f, 1.3f, 4.0f), Vector3.forward);
+            Assert.IsFalse(ArenaSpace.IntersectShield(behindRay, center, normal, 5f, out _));
+
+            // Beyond limit and negative limit
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, center, normal, 2.0f, out _));
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, center, normal, -1.0f, out _));
+
+            // NaN / Infinity inputs
+            var nanOriginRay = new Ray(new Vector3(float.NaN, 1.3f, 0f), Vector3.forward);
+            Assert.IsFalse(ArenaSpace.IntersectShield(nanOriginRay, center, normal, 5f, out float nanDist));
+            Assert.AreEqual(0f, nanDist);
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, new Vector3(0f, float.NaN, 2.5f), normal, 5f, out _));
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, center, new Vector3(0f, 0f, float.NaN), 5f, out _));
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, center, normal, float.NaN, out _));
+            Assert.IsFalse(ArenaSpace.IntersectShield(centerRay, center, normal, float.PositiveInfinity, out _));
+        }
+        [Test]
+        public void SafetyUsesGroundProjectionAndRespectsTheCalibratedMidline()
+        {
+            ArenaSpace.NearestSafetyEdge(new Vector3(0f, 1.75f, 1.35f), out Vector3 edge, out Vector3 along, out float distance);
+            Assert.AreEqual(Vector3.right, along);
+            Assert.AreEqual(0f, edge.y);
+            Assert.AreEqual(ArenaSpace.CourtMidline, edge.z);
+            Assert.That(distance, Is.EqualTo(0.2f).Within(0.0001f));
+            Assert.IsFalse(ArenaSpace.InOpposingHalf(1.55f, false));
+            Assert.IsTrue(ArenaSpace.InOpposingHalf(1.56f, false));
+            Assert.IsTrue(ArenaSpace.InOpposingHalf(1.54f, true));
+            Assert.IsTrue(ArenaSpace.InOnlineOrbBounds(new Vector3(4.6f, 0.05f, 5.8f)));
+            Assert.IsFalse(ArenaSpace.InOnlineOrbBounds(new Vector3(4.6f, 0.05f, 5.81f)));
+        }
+
     }
 }

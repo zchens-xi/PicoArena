@@ -658,6 +658,7 @@ def solve_markerless_camera_calibration(
     height: int,
     min_delay_ms: int = 0,
     max_delay_ms: int = 420,
+    verify_scan: bool = False,
 ) -> Dict[str, Any]:
     """
     End-to-end markerless YOLO-Seg sideline camera calibration solver.
@@ -691,6 +692,13 @@ def solve_markerless_camera_calibration(
         return {"ok": False, "error": "玩家 3D 轨迹样本不足（请确保所选头显在线并走动 5~8 秒）。"}
     if not observations or len(observations) < 10:
         return {"ok": False, "error": "YOLO 人像采样帧不足（请确保画面中仅 1 名目标玩家完整出镜）。"}
+
+    holdout = []
+    if verify_scan:
+        ordered = [obs for obs in observations if isinstance(obs, dict)
+                   and isinstance(obs.get("tMs"), (int, float)) and math.isfinite(obs["tMs"])]
+        holdout = ordered[1::4]
+        observations = [obs for index, obs in enumerate(ordered) if index % 4 != 1]
 
     # Check spatial spread of player walk to warn against standing still
     xs = [p[1][0] for p in parsed_poses]
@@ -811,6 +819,24 @@ def solve_markerless_camera_calibration(
     else:
         quality = "FAIR"
 
+    holdout_count = 0
+    holdout_rms = None
+    if verify_scan:
+        right, up, forward = euler_to_basis(pitch_deg, yaw_deg, roll_deg)
+        fy = .5 / math.tan(math.radians(fov_deg) * .5)
+        verification = []
+        for head, u, v, _, kind in _build_correspondences(parsed_poses, holdout, delay_ms):
+            point = (head[0], head[1] + crown_off if kind == "crown" else 0., head[2])
+            projected = project_pinhole(point, pos, right, up, forward, fy / aspect, fy)
+            if projected is not None:
+                verification.append(math.hypot((projected[0] - u) * w, (projected[1] - v) * h))
+        holdout_count = len(verification)
+        if holdout_count < 8:
+            return {"ok": False, "error": "用于复核的同步画面不足，请保持全身入镜并重新扫场。"}
+        holdout_rms = round(math.sqrt(sum(error * error for error in verification) / holdout_count), 2)
+        if holdout_rms > max(18., math.hypot(w, h) * .015) or quality == "FAIR":
+            return {"ok": False, "error": f"留出的画面帧误差过大（{holdout_rms:.1f} px），机位未保存。"}
+
     return {
         "ok": True,
         "method": "yolo-seg-markerless",
@@ -837,4 +863,5 @@ def solve_markerless_camera_calibration(
         "inlierRatio": round(inlier_ratio, 3),
         "coverage": round(coverage, 3),
         "quality": quality,
+        **({"holdoutRmsPx": holdout_rms, "holdoutPoints": holdout_count} if verify_scan else {}),
     }

@@ -1,9 +1,14 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Unity.XR.PXR;
 using UnityEngine;
 using UnityEngine.XR;
+#if UNITY_ANDROID && !UNITY_EDITOR
+using Unity.XR.PICO.TOBSupport;
+#endif
 
 namespace PicoArena
 {
@@ -112,9 +117,297 @@ namespace PicoArena
         internal bool IsCombatActive => CombatActiveProvider != null && CombatActiveProvider();
         internal Transform ArenaRoot => arenaRoot;
         internal bool AnchorLocated { get; private set; }
+        internal bool SharedAnchorLocated { get; private set; }
+        internal string PublishedAnchorId { get; private set; } = "";
+        internal string SharedAnchorStatus { get; private set; } = "";
+        internal bool SharingAnchor { get; private set; }
+        internal bool IsOfflineMarkerMode => offlineMarkerMode;
+        internal bool IsLbeOriginMode => lbeOriginMode;
+        internal bool MarkerAligned => markerFilter.IsLocked;
+        internal int TargetMarkerId => markerFilter.TargetMarkerId;
+        internal int LockedMarkerId => markerFilter.LockedMarkerId;
+        internal float MarkerScanProgress => markerFilter.Progress;
 
         private readonly HoldDeployTracker holdTracker = new HoldDeployTracker();
+        private readonly MarkerLockFilter markerFilter = new MarkerLockFilter();
+        private bool offlineMarkerMode;
+        private bool lbeOriginMode;
+        private bool lbeEnabled;
+        private string currentRoomAnchor = "";
+        internal bool IsLbeOriginRequested => ArenaMarkerAligner.IsLbeOriginAnchorId(currentRoomAnchor);
         private bool passthroughDesired = true;
+        internal bool PassthroughActive { get; private set; }
+        private UnityEngine.Pose trackedArenaPose = new UnityEngine.Pose(Vector3.zero, Quaternion.identity);
+        private Vector3 directorTranslation;
+        private float directorYaw;
+        private bool hasTrackedPose;
+
+        internal void SetDirectorAdjustment(float x, float z, float yaw)
+        {
+            var translation = new Vector3(x, 0f, z);
+            if (translation == directorTranslation && Mathf.Approximately(directorYaw, yaw))
+                return;
+            directorTranslation = translation;
+            directorYaw = yaw;
+            if (hasTrackedPose)
+                SetTrackedArenaPose(trackedArenaPose.position, trackedArenaPose.rotation);
+        }
+
+        private void SetTrackedArenaPose(Vector3 position, Quaternion rotation)
+        {
+            trackedArenaPose = new UnityEngine.Pose(position, rotation);
+            hasTrackedPose = true;
+            UnityEngine.Pose adjusted = lbeOriginMode
+                ? trackedArenaPose
+                : ArenaSpace.ApplyLocalAdjustment(trackedArenaPose, directorTranslation, directorYaw);
+            arenaRoot.SetPositionAndRotation(adjusted.position, adjusted.rotation);
+        }
+
+        internal void SetRoomAnchor(string anchorId)
+        {
+            bool wasLbeRequested = IsLbeOriginRequested;
+            currentRoomAnchor = anchorId ?? "";
+            if (IsLbeOriginRequested)
+            {
+                if (lbeEnabled)
+                    EnableLbeOriginMode(autoDetected: false);
+                else if (!wasLbeRequested || lbeOriginMode)
+                {
+                    ClearLbeAlignment();
+                    offlineMarkerMode = false;
+                    markerFilter.ResetLock();
+                    holdTracker.Reset();
+#if UNITY_ANDROID && !UNITY_EDITOR
+                    CancelCloudSharedRequests();
+                    CancelAnchorPublication();
+                    roomAnchorId = Guid.Empty;
+                    isAligning = false;
+                    if (chargeIndicatorRoot)
+                        chargeIndicatorRoot.gameObject.SetActive(false);
+#endif
+                    SharedAnchorStatus = "等待大空间定位 · 请在 PICO 系统中启用同一份场馆地图";
+                }
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(currentRoomAnchor) && lbeEnabled &&
+                (lbeOriginMode || wasLbeRequested || (!markerFilter.IsLocked && !AnchorLocated && !offlineMarkerMode)))
+            {
+                EnableLbeOriginMode(autoDetected: true);
+                return;
+            }
+
+            if (lbeOriginMode || wasLbeRequested)
+                ClearLbeAlignment();
+            if (ArenaMarkerAligner.TryParseMarkerAnchorId(anchorId, out int targetMarkerId))
+            {
+                offlineMarkerMode = true;
+                markerFilter.SetTargetMarkerId(targetMarkerId);
+#if UNITY_ANDROID && !UNITY_EDITOR
+                CancelCloudSharedRequests();
+                roomAnchorId = Guid.Empty;
+                EnsureMarkerCallbackRegistered();
+                if (markerFilter.IsLocked && markerFilter.LockedMarkerId == targetMarkerId)
+                {
+                    SharedAnchorLocated = true;
+                    AnchorLocated = true;
+                    PublishedAnchorId = ArenaMarkerAligner.FormatMarkerAnchorId(targetMarkerId);
+                    SharedAnchorStatus = $"离线标定码 #{targetMarkerId} 已精准对齐";
+                    if (arenaRoot)
+                        SetTrackedArenaPose(markerFilter.LockedPosition, markerFilter.LockedRotation);
+                }
+                else
+                {
+                    SharedAnchorLocated = false;
+                    SharedAnchorStatus = $"请看向实体标定码 #{targetMarkerId}（免外网）";
+                }
+#else
+                SharedAnchorStatus = $"离线标定码 #{targetMarkerId}";
+#endif
+                return;
+            }
+
+            offlineMarkerMode = false;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            Guid.TryParse(anchorId, out Guid wanted);
+            if (wanted == Guid.Empty)
+            {
+                // Empty room anchor: stay ready for instant offline marker scan of any printed ID
+                markerFilter.SetTargetMarkerId(-1);
+                CancelCloudSharedRequests();
+                roomAnchorId = Guid.Empty;
+                if (markerFilter.IsLocked)
+                {
+                    SharedAnchorLocated = true;
+                    AnchorLocated = true;
+                    PublishedAnchorId = ArenaMarkerAligner.FormatMarkerAnchorId(markerFilter.LockedMarkerId);
+                    SharedAnchorStatus = $"离线标定码 #{markerFilter.LockedMarkerId} 已精准对齐";
+                }
+                else
+                {
+                    SharedAnchorLocated = false;
+                    PublishedAnchorId = "";
+                }
+                return;
+            }
+
+            if (wanted == roomAnchorId)
+                return;
+            CancelCloudSharedRequests();
+            roomAnchorId = wanted;
+            SharedAnchorLocated = false;
+            nextSharedAttempt = 0f;
+            if (wanted.ToString() == PublishedAnchorId)
+                sharedHandle = anchorHandle;
+#endif
+        }
+
+        internal void ClearRoomAnchor()
+        {
+            SetDirectorAdjustment(0f, 0f, 0f);
+            offlineMarkerMode = false;
+            markerFilter.SetTargetMarkerId(-1);
+            SetRoomAnchor("");
+#if UNITY_ANDROID && !UNITY_EDITOR
+            CancelAnchorPublication();
+#endif
+            if (!lbeOriginMode && !markerFilter.IsLocked)
+            {
+                PublishedAnchorId = "";
+                SharedAnchorStatus = "";
+            }
+        }
+
+        internal void ApplyEnterpriseLargeSpaceStatus(bool enabled)
+        {
+            lbeEnabled = enabled;
+            if (enabled || lbeOriginMode || IsLbeOriginRequested)
+                SetRoomAnchor(currentRoomAnchor);
+        }
+
+        private void ClearLbeAlignment()
+        {
+            lbeOriginMode = false;
+            AnchorLocated = false;
+            SharedAnchorLocated = false;
+            PublishedAnchorId = "";
+            SharedAnchorStatus = "";
+        }
+
+        private void EnableLbeOriginMode(bool autoDetected)
+        {
+            if (lbeOriginMode)
+                return;
+            lbeOriginMode = true;
+            offlineMarkerMode = false;
+            markerFilter.ResetLock();
+            markerFilter.SetTargetMarkerId(-1);
+            holdTracker.Reset();
+#if UNITY_ANDROID && !UNITY_EDITOR
+            isAligning = false;
+            if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
+                chargeIndicatorRoot.gameObject.SetActive(false);
+            CancelCloudSharedRequests();
+            CancelAnchorPublication();
+            roomAnchorId = Guid.Empty;
+            while (pendingMarkerSamples.TryDequeue(out _)) { }
+#endif
+            AnchorLocated = true;
+            SharedAnchorLocated = true;
+            PublishedAnchorId = ArenaMarkerAligner.LbeOriginAnchorId;
+            SharedAnchorStatus = autoDetected
+                ? "检测到企业版大空间模式 · 系统原点 (0,0,0) 已自动锁定"
+                : "企业版大空间直连 · 系统原点 (0,0,0) 已锁定（免码/跳过长按A）";
+            if (arenaRoot)
+                SetTrackedArenaPose(Vector3.zero, Quaternion.identity);
+#if UNITY_ANDROID && !UNITY_EDITOR
+            PlayDomainDeployVfx();
+#endif
+            NotifyDomainDeployed(Vector3.zero);
+            NotifyDomainAligned();
+            Debug.Log($"[PicoArena][LBE] Engaged Enterprise LBE direct origin mode (auto={autoDetected}).");
+        }
+
+        internal void RescanOfflineMarker(int preferredMarkerId = -1)
+        {
+            if (lbeOriginMode || IsLbeOriginRequested)
+                return;
+            markerFilter.ResetLock();
+            if (preferredMarkerId >= 0)
+            {
+                offlineMarkerMode = true;
+                markerFilter.SetTargetMarkerId(preferredMarkerId);
+            }
+            else
+            {
+                markerFilter.SetTargetMarkerId(-1);
+            }
+            SharedAnchorLocated = false;
+            if (ArenaMarkerAligner.TryParseMarkerAnchorId(PublishedAnchorId, out _))
+                PublishedAnchorId = "";
+            SharedAnchorStatus = preferredMarkerId >= 0
+                ? $"请看向实体标定码 #{preferredMarkerId}（免外网）"
+                : "请看向地面/墙面实体标定码（免外网）";
+#if UNITY_ANDROID && !UNITY_EDITOR
+            EnsureMarkerCallbackRegistered();
+#endif
+        }
+
+        internal void PublishOfflineMarkerMode(int markerId = ArenaMarkerAligner.DefaultMarkerId)
+        {
+            int targetId = Mathf.Clamp(markerId, ArenaMarkerAligner.MinMarkerId, ArenaMarkerAligner.MaxMarkerId);
+            offlineMarkerMode = true;
+            markerFilter.SetTargetMarkerId(targetId);
+            if (markerFilter.IsLocked && markerFilter.LockedMarkerId == targetId)
+            {
+                PublishedAnchorId = ArenaMarkerAligner.FormatMarkerAnchorId(targetId);
+                SharedAnchorLocated = true;
+                AnchorLocated = true;
+                SharedAnchorStatus = $"离线标定码 #{targetId} 已精准对齐";
+                return;
+            }
+            SharedAnchorLocated = false;
+            SharedAnchorStatus = $"请看向实体标定码 #{targetId}（免外网）";
+#if UNITY_ANDROID && !UNITY_EDITOR
+            CancelCloudSharedRequests();
+            roomAnchorId = Guid.Empty;
+            EnsureMarkerCallbackRegistered();
+#endif
+        }
+
+        internal void PublishRoomAnchor()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (lbeOriginMode || IsLbeOriginRequested)
+                return;
+            if (markerFilter.IsLocked)
+            {
+                PublishedAnchorId = ArenaMarkerAligner.FormatMarkerAnchorId(markerFilter.LockedMarkerId);
+                SharedAnchorLocated = true;
+                SharedAnchorStatus = $"离线标定码 #{markerFilter.LockedMarkerId} 已精准对齐";
+                return;
+            }
+            if (!SharingAnchor && roomAnchorId == Guid.Empty && lifetime != null && !lifetime.IsCancellationRequested)
+            {
+                publishRequest?.Cancel();
+                publishRequest = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                PublishAnchorAsync(publishRequest);
+            }
+#endif
+        }
+
+        internal void EnsureLocalAnchor()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (lbeOriginMode || IsLbeOriginRequested)
+                return;
+            if (anchorHandle == 0 && !anchorRequested && lifetime != null && !lifetime.IsCancellationRequested)
+            {
+                ComputeForwardFloorPose(out Vector3 lockPos, out Quaternion lockRot);
+                RequestAnchor(lockPos, lockRot, isRecalibrate: false);
+            }
+#endif
+        }
 
         internal void HideMarker()
         {
@@ -125,6 +418,7 @@ namespace PicoArena
         internal void SetPassthrough(bool enabled)
         {
             passthroughDesired = enabled;
+            if (!enabled) PassthroughActive = false;
 #if UNITY_ANDROID && !UNITY_EDITOR
             ApplyPassthroughAndBoundary();
 #endif
@@ -137,9 +431,9 @@ namespace PicoArena
 
 #if UNITY_ANDROID && !UNITY_EDITOR
         private static readonly int ColorId = Shader.PropertyToID("_Color");
-        private static readonly Color CyanColor = new Color(0.24f, 0.96f, 0.90f, 1f);
-        private static readonly Color GoldColor = new Color(1.00f, 0.85f, 0.34f, 1f);
-        private static readonly Color SoftBlueColor = new Color(0.32f, 0.82f, 1.00f, 1f);
+        private static readonly Color CyanColor = PracticeStage.WithAlpha(PracticeStage.Cyan, 1f);
+        private static readonly Color GoldColor = PracticeStage.Titanium;
+        private static readonly Color SoftBlueColor = PracticeStage.Cyan;
 
         private readonly List<Mesh> ownedMeshes = new List<Mesh>();
         private readonly List<Material> ownedMaterials = new List<Material>();
@@ -149,6 +443,11 @@ namespace PicoArena
         private CancellationTokenSource lifetime;
         private Camera mainCam;
         private ulong anchorHandle;
+        private ulong sharedHandle;
+        private Guid roomAnchorId;
+        private CancellationTokenSource sharedRequest;
+        private CancellationTokenSource publishRequest;
+        private float nextSharedAttempt;
         private bool anchorRequested;
         private float reapplyBoundaryAt = -1f;
         private float lastReportedProgress = -1f;
@@ -190,10 +489,169 @@ namespace PicoArena
         private bool deployVfxPlaying;
         private float deployVfxElapsed;
 
+        private struct MarkerSample
+        {
+            internal int Id;
+            internal Vector3 Pos;
+            internal Quaternion Rot;
+        }
+
+        private readonly ConcurrentQueue<MarkerSample> pendingMarkerSamples = new ConcurrentQueue<MarkerSample>();
+        private bool enterpriseMarkerAcquired;
+        private TaskCompletionSource<bool> lbeStatusRequest;
+        private bool lbeStatusRead;
+        private bool markerCallbackRegistered;
+        private float nextMarkerRegisterAttempt;
+
+        private void CancelCloudSharedRequests()
+        {
+            if (sharedRequest != null)
+            {
+                sharedRequest.Cancel();
+                sharedRequest = null;
+            }
+            if (sharedHandle != 0 && sharedHandle != anchorHandle)
+                PXR_MixedReality.DestroyAnchor(sharedHandle);
+            sharedHandle = 0;
+        }
+
+        private void CancelAnchorPublication()
+        {
+            publishRequest?.Cancel();
+            publishRequest = null;
+            SharingAnchor = false;
+        }
+
         private void OnEnable()
         {
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
+            AcquireEnterpriseMarkerService();
+        }
+
+        private void AcquireEnterpriseMarkerService()
+        {
+            if (enterpriseMarkerAcquired)
+                return;
+            enterpriseMarkerAcquired = true;
+            PicoEnterpriseBridge.Acquire(null);
+        }
+
+        private void ProbeEnterpriseLargeSpaceStatus()
+        {
+            if (!PicoEnterpriseBridge.IsBound || lbeStatusRequest != null)
+                return;
+            var request = new TaskCompletionSource<bool>();
+            lbeStatusRequest = request;
+            try
+            {
+                PXR_Enterprise.GetSwitchLargeSpaceStatus(status =>
+                {
+                    string s = (status ?? "").Trim();
+                    request.TrySetResult(s == "1" || string.Equals(s, "true", StringComparison.OrdinalIgnoreCase));
+                });
+            }
+            catch (Exception ex)
+            {
+                request.TrySetResult(false);
+                Debug.LogWarning($"[PicoArena][LBE] GetSwitchLargeSpaceStatus skipped: {ex.Message}");
+            }
+        }
+
+        private void EnsureMarkerCallbackRegistered()
+        {
+            if (markerCallbackRegistered || !PicoEnterpriseBridge.IsBound)
+                return;
+            if (Time.unscaledTime < nextMarkerRegisterAttempt)
+                return;
+            nextMarkerRegisterAttempt = Time.unscaledTime + 2.0f;
+            try
+            {
+                try
+                {
+                    PXR_Enterprise.SwitchSystemFunction(
+                        SystemFunctionSwitchEnum.SFS_TRACKING_ENABLE_DYNAMIC_MARKER, SwitchEnum.S_ON);
+                }
+                catch (Exception swEx)
+                {
+                    Debug.LogWarning($"[PicoArena][Marker] SFS_TRACKING_ENABLE_DYNAMIC_MARKER skipped: {swEx.Message}");
+                }
+
+                int ret = PXR_Enterprise.SetMarkerInfoCallback(
+                    TrackingOriginModeFlags.Floor, 0f, OnEnterpriseMarkersReceived);
+                if (ret == 0)
+                {
+                    markerCallbackRegistered = true;
+                    Debug.Log("[PicoArena][Marker] Registered PICO Enterprise offline ArUco marker callback (Floor mode).");
+                }
+                else
+                {
+                    Debug.LogWarning($"[PicoArena][Marker] SetMarkerInfoCallback returned {ret}; will retry.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[PicoArena][Marker] SetMarkerInfoCallback exception: {ex.Message}");
+            }
+        }
+
+        private void OnEnterpriseMarkersReceived(List<MarkerInfo> markers)
+        {
+            if (lbeOriginMode || IsLbeOriginRequested || markers == null || markers.Count == 0)
+                return;
+            for (int i = 0; i < markers.Count; i++)
+            {
+                MarkerInfo m = markers[i];
+                if (m == null || m.validFlag != 1)
+                    continue;
+                pendingMarkerSamples.Enqueue(new MarkerSample
+                {
+                    Id = m.iMarkerId,
+                    Pos = new Vector3((float)m.posX, (float)m.posY, (float)m.posZ),
+                    Rot = new Quaternion((float)m.rotationX, (float)m.rotationY, (float)m.rotationZ, (float)m.rotationW)
+                });
+            }
+        }
+
+        private void DrainOfflineMarkerSamples()
+        {
+            if (!markerCallbackRegistered && PicoEnterpriseBridge.IsBound)
+                EnsureMarkerCallbackRegistered();
+
+            bool allowScan = !IsCombatActive && !markerFilter.IsLocked && roomAnchorId == Guid.Empty;
+            float now = Time.unscaledTime;
+            while (pendingMarkerSamples.TryDequeue(out MarkerSample sample))
+            {
+                if (!allowScan)
+                    continue;
+                if (!markerFilter.FeedSample(sample.Id, sample.Pos, sample.Rot, now, out bool justLocked))
+                    continue;
+
+                if (justLocked)
+                {
+                    string markerAnchor = ArenaMarkerAligner.FormatMarkerAnchorId(markerFilter.LockedMarkerId);
+                    PublishedAnchorId = markerAnchor;
+                    SharedAnchorLocated = true;
+                    AnchorLocated = true;
+                    SharedAnchorStatus = $"离线标定码 #{markerFilter.LockedMarkerId} 已精准对齐（{(markerFilter.LockedIsFloor ? "地面" : "墙面")}）";
+                    if (arenaRoot)
+                    {
+                        alignStartPos = trackedArenaPose.position;
+                        alignStartRot = trackedArenaPose.rotation;
+                        alignElapsed = 0f;
+                        isAligning = true;
+                    }
+                    PlayDomainDeployVfx();
+                    NotifyDomainDeployed(markerFilter.LockedPosition);
+                    Debug.Log($"[PicoArena][Marker] Locked offline marker #{markerFilter.LockedMarkerId} pos={markerFilter.LockedPosition} yaw={markerFilter.LockedRotation.eulerAngles.y:0.1} floor={markerFilter.LockedIsFloor}");
+                    allowScan = false;
+                }
+                else
+                {
+                    int pct = Mathf.Clamp(Mathf.RoundToInt(markerFilter.Progress * 100f), 1, 99);
+                    SharedAnchorStatus = $"正在识别离线标定码 #{markerFilter.ActiveCandidateId}（{pct}%）· 请保持稳定";
+                }
+            }
         }
 
         private void Start()
@@ -221,6 +679,11 @@ namespace PicoArena
         {
             if (focused)
             {
+                if (lbeStatusRead)
+                {
+                    lbeStatusRequest = null;
+                    lbeStatusRead = false;
+                }
                 ApplyPassthroughAndBoundary();
                 reapplyBoundaryAt = Time.unscaledTime + 0.25f;
             }
@@ -231,10 +694,7 @@ namespace PicoArena
             PXR_Manager.EnableVideoSeeThrough = passthroughDesired;
             PXR_Plugin.Boundary.UPxr_SetSeeThroughBackground(passthroughDesired);
             if (passthroughDesired)
-            {
-                PXR_Boundary.SetVisible(false);
-                PXR_Boundary.SetGuardianSystemDisable(true);
-            }
+                PXR_Boundary.SetGuardianSystemDisable(false);
             if (mainCam)
             {
                 mainCam.clearFlags = CameraClearFlags.SolidColor;
@@ -250,6 +710,93 @@ namespace PicoArena
                 ApplyPassthroughAndBoundary();
             }
 
+            ProbeEnterpriseLargeSpaceStatus();
+            if (!lbeStatusRead && lbeStatusRequest != null && lbeStatusRequest.Task.IsCompleted)
+            {
+                lbeStatusRead = true;
+                ApplyEnterpriseLargeSpaceStatus(lbeStatusRequest.Task.Result);
+            }
+
+            // Enterprise LBE shared-map direct origin mode (zero marker, zero Hold-A, zero cloud)
+            if (lbeOriginMode || IsLbeOriginRequested)
+            {
+                if (lbeOriginMode && arenaRoot)
+                    SetTrackedArenaPose(Vector3.zero, Quaternion.identity);
+                UpdateDomainDeployVfx(Time.unscaledDeltaTime);
+                return;
+            }
+
+            DrainOfflineMarkerSamples();
+
+            // Offline Enterprise ArUco marker co-location (zero cloud / zero App ID)
+            if (offlineMarkerMode || (roomAnchorId == Guid.Empty && markerFilter.IsLocked))
+            {
+                holdTracker.Reset();
+                if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
+                    chargeIndicatorRoot.gameObject.SetActive(false);
+
+                if (markerFilter.IsLocked)
+                {
+                    SharedAnchorLocated = true;
+                    AnchorLocated = true;
+                    if (arenaRoot)
+                    {
+                        if (isAligning)
+                        {
+                            alignElapsed += Time.unscaledDeltaTime;
+                            float t = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(alignElapsed / AlignDuration));
+                            SetTrackedArenaPose(
+                                Vector3.Lerp(alignStartPos, markerFilter.LockedPosition, t),
+                                Quaternion.Slerp(alignStartRot, markerFilter.LockedRotation, t));
+                            if (alignElapsed >= AlignDuration)
+                            {
+                                SetTrackedArenaPose(markerFilter.LockedPosition, markerFilter.LockedRotation);
+                                isAligning = false;
+                                NotifyDomainAligned();
+                            }
+                        }
+                        else
+                        {
+                            SetTrackedArenaPose(markerFilter.LockedPosition, markerFilter.LockedRotation);
+                        }
+                    }
+                }
+                else
+                {
+                    SharedAnchorLocated = false;
+                }
+
+                UpdateDomainDeployVfx(Time.unscaledDeltaTime);
+                return;
+            }
+
+            if (roomAnchorId != Guid.Empty)
+            {
+                AnchorLocated = false;
+                isAligning = false;
+                holdTracker.Reset();
+                if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
+                    chargeIndicatorRoot.gameObject.SetActive(false);
+
+                if (sharedHandle != 0)
+                {
+                    SharedAnchorLocated = PXR_MixedReality.LocateAnchor(
+                        sharedHandle, out Vector3 position, out Quaternion rotation) == PxrResult.SUCCESS;
+                    if (SharedAnchorLocated && arenaRoot)
+                        SetTrackedArenaPose(position, rotation);
+                }
+                else
+                {
+                    SharedAnchorLocated = false;
+                    if (sharedRequest == null && Time.unscaledTime >= nextSharedAttempt)
+                        RequestSharedAnchor();
+                }
+
+                UpdateDomainDeployVfx(Time.unscaledDeltaTime);
+                return;
+            }
+
+            SharedAnchorLocated = false;
             if (anchorHandle != 0)
             {
                 AnchorLocated = PXR_MixedReality.LocateAnchor(
@@ -260,19 +807,19 @@ namespace PicoArena
                     {
                         alignElapsed += Time.unscaledDeltaTime;
                         float t = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(alignElapsed / AlignDuration));
-                        arenaRoot.SetPositionAndRotation(
+                        SetTrackedArenaPose(
                             Vector3.Lerp(alignStartPos, position, t),
                             Quaternion.Slerp(alignStartRot, rotation, t));
                         if (alignElapsed >= AlignDuration)
                         {
-                            arenaRoot.SetPositionAndRotation(position, rotation);
+                            SetTrackedArenaPose(position, rotation);
                             isAligning = false;
                             NotifyDomainAligned();
                         }
                     }
                     else
                     {
-                        arenaRoot.SetPositionAndRotation(position, rotation);
+                        SetTrackedArenaPose(position, rotation);
                     }
                 }
             }
@@ -336,11 +883,159 @@ namespace PicoArena
             if (!arenaRoot || !mainCam)
                 return;
             ComputeForwardFloorPose(out Vector3 floorSpot, out Quaternion floorRot);
-            arenaRoot.SetPositionAndRotation(floorSpot, floorRot);
+            SetTrackedArenaPose(floorSpot, floorRot);
+        }
+
+        private void RequestSharedAnchor()
+        {
+            if (lifetime == null || lifetime.IsCancellationRequested)
+                return;
+            Guid targetAnchorId = roomAnchorId;
+            var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            sharedRequest = request;
+            PXR_PermissionRequest.RequestUserPermissionMR(
+                _ => FinishSharedRequest(request, "请在系统设置中授予空间数据权限"),
+                _ => DownloadAnchorAsync(targetAnchorId, request),
+                _ => FinishSharedRequest(request, "请在系统设置中授予空间数据权限"));
+        }
+
+        private void FinishSharedRequest(CancellationTokenSource request, string status)
+        {
+            if (sharedRequest == request)
+            {
+                sharedRequest = null;
+                nextSharedAttempt = Time.unscaledTime + 4f;
+                SharedAnchorStatus = status;
+            }
+            request.Dispose();
+        }
+
+        private async void DownloadAnchorAsync(Guid anchorId, CancellationTokenSource request)
+        {
+            string status = "正在下载场地锚点";
+            if (sharedRequest == request)
+                SharedAnchorStatus = status;
+            try
+            {
+                CancellationToken token = request.Token;
+                token.ThrowIfCancellationRequested();
+                if (!await StartAnchorProvider(token))
+                {
+                    status = "空间服务未就绪，稍后重试";
+                    return;
+                }
+
+                PxrResult downloaded = await PXR_MixedReality.DownloadSharedSpatialAnchorAsync(anchorId, token);
+                if (downloaded != PxrResult.SUCCESS)
+                {
+                    status = "下载失败，请检查头显网络，稍后重试";
+                    Debug.LogWarning($"[PicoArena] Download shared anchor: {downloaded}");
+                    return;
+                }
+
+                var query = await PXR_MixedReality.QuerySpatialAnchorAsync(new[] { anchorId }, token);
+                if (query.result != PxrResult.SUCCESS || query.anchorHandleList == null || query.anchorHandleList.Count == 0)
+                {
+                    status = "未找到下载的场地锚点，稍后重试";
+                    return;
+                }
+
+                bool assigned = false;
+                for (int i = 0; i < query.anchorHandleList.Count; i++)
+                {
+                    ulong handle = query.anchorHandleList[i];
+                    if (i == 0 && !token.IsCancellationRequested && sharedRequest == request && roomAnchorId == anchorId && this && isActiveAndEnabled)
+                    {
+                        sharedHandle = handle;
+                        assigned = true;
+                    }
+                    else if (handle != anchorHandle)
+                    {
+                        PXR_MixedReality.DestroyAnchor(handle);
+                    }
+                }
+                status = assigned ? "请看向场地以完成定位" : "";
+            }
+            catch (OperationCanceledException)
+            {
+                status = "";
+            }
+            catch (Exception error)
+            {
+                status = "共享锚点服务暂不可用，稍后重试";
+                Debug.LogException(error, this);
+            }
+            finally
+            {
+                FinishSharedRequest(request, status);
+            }
+        }
+
+        private async void PublishAnchorAsync(CancellationTokenSource request)
+        {
+            CancellationToken token = request.Token;
+            SharingAnchor = true;
+            SharedAnchorStatus = "正在建立并上传场地锚点";
+            try
+            {
+                EnsureLocalAnchor();
+                float expires = Time.realtimeSinceStartup + 20f;
+                while (!AnchorLocated && Time.realtimeSinceStartup < expires)
+                    await System.Threading.Tasks.Task.Delay(150, token);
+
+                if (!AnchorLocated || anchorHandle == 0)
+                {
+                    SharedAnchorStatus = "场地定位失败，请检查权限后重试";
+                    return;
+                }
+
+                var share = await PXR_MixedReality.UploadSpatialAnchorAsync(anchorHandle, token);
+                token.ThrowIfCancellationRequested();
+                if (roomAnchorId != Guid.Empty)
+                    return;
+                if (share.result == PxrResult.SUCCESS && share.uuid != Guid.Empty)
+                {
+                    PublishedAnchorId = share.uuid.ToString();
+                    SharedAnchorStatus = "场地锚点已上传";
+                }
+                else
+                {
+                    SharedAnchorStatus = "上传失败，请检查头显网络后重试";
+                    Debug.LogWarning($"[PicoArena] Upload shared anchor: {share.result}");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception error)
+            {
+                SharedAnchorStatus = "上传失败，请稍后重试";
+                Debug.LogException(error, this);
+            }
+            finally
+            {
+                if (publishRequest == request)
+                {
+                    publishRequest = null;
+                    SharingAnchor = false;
+                }
+                request.Dispose();
+            }
+        }
+
+        private static async System.Threading.Tasks.Task<bool> StartAnchorProvider(CancellationToken token)
+        {
+            var provider = PxrSenseDataProviderType.SpatialAnchor;
+            if (PXR_MixedReality.GetSenseDataProviderState(provider, out var state) == PxrResult.SUCCESS
+                && state == PxrSenseDataProviderState.Running)
+                return true;
+            return await PXR_MixedReality.StartSenseDataProvider(provider, token) == PxrResult.SUCCESS;
         }
 
         private void RequestAnchor(Vector3 targetPos, Quaternion targetRot, bool isRecalibrate)
         {
+            if (lifetime == null || lifetime.IsCancellationRequested)
+                return;
             anchorRequested = true;
             permissionErrorText = null;
             if (anchorGuideLabel)
@@ -351,7 +1046,8 @@ namespace PicoArena
                 _ => ReportSpatialPermissionDenied(cancellation),
                 _ =>
                 {
-                    if (!cancellation.IsCancellationRequested && this && isActiveAndEnabled)
+                    if (!cancellation.IsCancellationRequested && this && isActiveAndEnabled &&
+                        !lbeOriginMode && !IsLbeOriginRequested)
                     {
                         Debug.Log("[PicoArena] Spatial data permission granted.");
                         CreateAnchor(cancellation, targetPos, targetRot, isRecalibrate);
@@ -393,7 +1089,8 @@ namespace PicoArena
                 lockRot = Quaternion.Euler(0f, lockRot.eulerAngles.y, 0f);
 
                 var anchor = await PXR_MixedReality.CreateSpatialAnchorAsync(lockPos, lockRot, cancellation);
-                if (cancellation.IsCancellationRequested || !this || !isActiveAndEnabled)
+                if (cancellation.IsCancellationRequested || !this || !isActiveAndEnabled ||
+                    lbeOriginMode || IsLbeOriginRequested)
                 {
                     if (anchor.result == PxrResult.SUCCESS && anchor.anchorHandle != 0)
                         PXR_MixedReality.DestroyAnchor(anchor.anchorHandle);
@@ -418,8 +1115,8 @@ namespace PicoArena
                 {
                     if (isRecalibrate && oldHandle != 0)
                     {
-                        alignStartPos = arenaRoot.position;
-                        alignStartRot = arenaRoot.rotation;
+                        alignStartPos = trackedArenaPose.position;
+                        alignStartRot = trackedArenaPose.rotation;
                         alignElapsed = 0f;
                         isAligning = true;
                         deferredAlignment = true;
@@ -427,14 +1124,14 @@ namespace PicoArena
                     else
                     {
                         isAligning = false;
-                        arenaRoot.SetPositionAndRotation(lockPos, lockRot);
+                        SetTrackedArenaPose(lockPos, lockRot);
                     }
                 }
 
                 if (marker)
                 {
                     markerBlock ??= new MaterialPropertyBlock();
-                    markerBlock.SetColor(ColorId, new Color(0.2f, 0.9f, 0.46f));
+                    markerBlock.SetColor(ColorId, PracticeStage.Cyan);
                     marker.SetPropertyBlock(markerBlock);
                 }
                 HideMarker();
@@ -612,7 +1309,7 @@ namespace PicoArena
             var rootGo = new GameObject("HADO Deploy Charge Indicator");
             chargeIndicatorRoot = rootGo.transform;
 
-            Material ringMat = CreateGlowMaterial(new Color(0.24f, 0.96f, 0.90f, 0.45f), 0.35f);
+            Material ringMat = CreateGlowMaterial(PracticeStage.WithAlpha(PracticeStage.Cyan, 0.45f), 0.35f);
             trackRingRenderer = CreateMeshPart(
                 chargeIndicatorRoot, "TrackRing", BuildRingMesh(0.48f, 0.54f, RingSegments), ringMat, new Vector3(0f, 0.014f, 0f));
 
@@ -776,7 +1473,7 @@ namespace PicoArena
             deployVfxRoot.localPosition = Vector3.zero;
             deployVfxRoot.localRotation = Quaternion.identity;
 
-            Material vfxMat = CreateGlowMaterial(new Color(0.24f, 0.96f, 0.90f, 0.7f), 1.1f);
+            Material vfxMat = CreateGlowMaterial(PracticeStage.WithAlpha(PracticeStage.Cyan, 0.7f), 1.1f);
             Mesh ringMesh = BuildRingMesh(0.84f, 1.00f, 64);
             Mesh quadMesh = BuildQuadMesh();
             Mesh cornerMesh = BuildCornerBracketMesh(0.75f, 0.055f);
@@ -956,19 +1653,45 @@ namespace PicoArena
             ringRenderer.SetPropertyBlock(sharedProps);
         }
 
-        private static void ReportPassthrough(PxrVstStatus status)
+        private void ReportPassthrough(PxrVstStatus status)
         {
+            PassthroughActive = passthroughDesired && status == PxrVstStatus.Enabled;
             Debug.Log($"[PicoArena] Passthrough: {status}");
         }
 
         private void OnDisable()
         {
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
+            if (enterpriseMarkerAcquired)
+            {
+                enterpriseMarkerAcquired = false;
+                markerCallbackRegistered = false;
+                PicoEnterpriseBridge.Release(null);
+            }
+            lbeStatusRequest = null;
+            lbeStatusRead = false;
+            lbeEnabled = false;
+            while (pendingMarkerSamples.TryDequeue(out _)) { }
             AnchorLocated = false;
             isAligning = false;
             anchorRequested = false;
             deployVfxPlaying = false;
             holdTracker.Reset();
+            SetRoomAnchor("");
+            if (sharedRequest != null)
+            {
+                sharedRequest.Cancel();
+                sharedRequest = null;
+            }
+            if (publishRequest != null)
+            {
+                publishRequest.Cancel();
+                publishRequest = null;
+            }
+            SharedAnchorLocated = false;
+            SharingAnchor = false;
+            PublishedAnchorId = "";
+            SharedAnchorStatus = "";
             if (lifetime != null)
             {
                 lifetime.Cancel();

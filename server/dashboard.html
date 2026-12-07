@@ -663,6 +663,8 @@
         <h1>节目画面 <span class="on-air" id="programLabel">全场</span></h1>
         <div class="output-actions" role="group" aria-label="独立转播输出">
           <button class="btn" id="programOutput" type="button">节目输出 ↗</button>
+          <button class="btn" id="scanMapOutput" type="button">扫场地图 ↗</button>
+          <a class="btn" id="scanDemoOutput" href="/scan-demo" target="_blank" rel="noopener" hidden>实扫演示 ↗</a>
           <div class="record-indicator" id="recordIndicator">
             <span id="recordStatus" role="status">自动录制 · 等待开赛</span>
             <span id="recordClock" aria-hidden="true"></span>
@@ -685,8 +687,13 @@
           <div class="sideline-actions">
             <select id="sidelineDevice" aria-label="场边摄像头"><option value="">默认摄像头</option></select>
             <button class="btn btn-xs btn-primary" id="sidelineStart">开启摄像头</button>
+            <button class="btn btn-xs" id="sidelineFieldCalibrate" type="button">新场地标定</button>
+            <button class="btn btn-xs" id="sidelineFieldPhoto" type="button" hidden>现场标定照片</button>
+            <button class="btn btn-xs" id="sidelineDemoPhoto" type="button" hidden>已标定底图</button>
             <button class="btn btn-xs" id="sidelineFloorStart" disabled>拖框标定</button>
             <button class="btn btn-xs" id="sidelineCalibrate" disabled>标定八个点</button>
+            <button class="btn btn-xs" id="sidelineScanAlign" disabled>扫场自动对齐</button>
+            <button class="btn btn-xs" id="sidelineScanAssist" type="button" disabled>扫场同步标定</button>
             <button class="btn btn-xs" id="sidelineUndo" hidden>撤回一点</button>
             <button class="btn btn-xs btn-gold" id="sidelineLive" disabled>进入转播</button>
             <select id="sidelineOverlayMode" aria-label="OBS 输出模式">
@@ -1018,6 +1025,8 @@
   let sseRetryTimer = null;
   const pageParams = new URLSearchParams(location.search);
   const cameraOutput = pageParams.get("view") === "camera";
+  let pendingCalibratedBackdrop = cameraOutput && ["calibrated-photo", "field-photo"].includes(pageParams.get("source"))
+    ? pageParams.get("source") : null;
   const fpvOutput = pageParams.get("view") === "fpv";
   const fpvPlayerParam = (pageParams.get("player") || "").trim();
   const broadcastOnly = cameraOutput || fpvOutput || pageParams.get("view") === "broadcast";
@@ -1188,9 +1197,15 @@
   const sidelineVideo = $("sidelineVideo");
   const sidelineViewport = canvas.closest(".viewport-wrap");
   let sidelineStream = null;
+  let sidelinePhotoMatrix = null;
+  let sidelinePhotoRoom = null;
+  let fieldCalibrationScope = null;
+  let fieldCalibration = null;
   let sidelineWhep = null;
   let sidelineCameraId = "";
   let sidelineKey = "";
+  let sidelineScanBusy = false;
+  let scanAssist = null;
   let sidelineCalibration = null;
   let sidelineClicks = null;
   let sidelineFloorDraft = null;
@@ -1391,6 +1406,8 @@
     }
     sidelineStream?.getTracks().forEach((track) => track.stop());
     sidelineStream = null;
+    sidelinePhotoMatrix = null;
+    sidelinePhotoRoom = null;
     sidelineViewport.classList.remove("camera-has-video");
     sidelineCameraId = "";
     sidelineVideo.srcObject = null;
@@ -1400,10 +1417,108 @@
     sidelineSnapshots.length = 0;
     $("sidelineControls").hidden = false;
     $("sidelineCalibrate").disabled = true;
+    $("sidelineScanAlign").disabled = true;
     const yoloBtn = $("sidelineYoloCalib");
     if (yoloBtn) yoloBtn.disabled = true;
     $("sidelineLive").disabled = true;
     resetSidelineMarks();
+  }
+
+  function readFieldCalibration() {
+    if (!roomState) return null;
+    const scope = JSON.stringify([roomState.code, roomState.anchorId || ""]);
+    if (scope === fieldCalibrationScope) return fieldCalibration;
+    fieldCalibrationScope = scope;
+    fieldCalibration = null;
+    try {
+      const result = JSON.parse(localStorage.getItem(`pico-field-calibration:${roomState.code}`));
+      if (result?.roomCode === roomState.code && (result.anchorId || "") === (roomState.anchorId || "")
+          && result.matrix?.length === 3 && result.matrix.every(row => row.length === 4 && row.every(Number.isFinite))) fieldCalibration = result;
+    } catch (_) {}
+    return fieldCalibration;
+  }
+
+  function openFieldCalibration() {
+    if (!roomState) return;
+    const key = sidelineGeometry();
+    let source = "";
+    if (key && !sidelinePhotoRoom && sidelineVideo.readyState >= 2) {
+      try {
+        const frame = document.createElement("canvas");
+        const scale = Math.min(1, 1280 / sidelineVideo.videoWidth, 960 / sidelineVideo.videoHeight);
+        frame.width = Math.round(sidelineVideo.videoWidth * scale);
+        frame.height = Math.round(sidelineVideo.videoHeight * scale);
+        frame.getContext("2d").drawImage(sidelineVideo, 0, 0, frame.width, frame.height);
+        localStorage.setItem(`pico-field-draft:${roomState.code}`, JSON.stringify({pixels:frame.toDataURL("image/jpeg", .84), cameraGeometry:key}));
+        source = "&source=director";
+      } catch (_) { sidelineMessage("无法截取画面，请在标定页选择同机位照片。"); }
+    }
+    window.open(`/scan-map?code=${encodeURIComponent(roomState.code)}&calibrate=1${source}`, "_blank", "noopener");
+  }
+
+  async function openSidelineDemoPhoto(field = false) {
+    if (sidelineOpening) return;
+    const fieldFit = field ? readFieldCalibration() : null;
+    if (field && !fieldFit?.photo) {
+      sidelineMessage("请先完成现场照片标定并应用机位。");
+      return;
+    }
+    stopSideline();
+    const request = sidelineRequest;
+    sidelineOpening = true;
+    $("sidelineDemoPhoto").disabled = true;
+    try {
+      let source;
+      if (field) {
+        const snapshot = await api("GET", `/api/rooms/${encodeURIComponent(fieldFit.roomCode)}/sideline-scan/map`);
+        if (snapshot?.mapId !== fieldFit.mapId || snapshot?.previous) throw Error("扫场地图已变更，请重新标定现场照片。");
+        source = {room:fieldFit.roomCode, matrix:fieldFit.matrix, map:snapshot, projectionPhoto:fieldFit.photo};
+      } else {
+        const reply = await fetch("/scan-demo", {cache: "no-store"});
+        if (!reply.ok) throw new Error("本机实拍素材不可用。");
+        const doc = new DOMParser().parseFromString(await reply.text(), "text/html");
+        source = JSON.parse(doc.getElementById("scanDemoData")?.textContent || "null");
+      }
+      const backdrop = source?.projectionPhoto;
+      if (!backdrop?.startsWith("data:image/jpeg;base64,") || source.matrix?.length !== 3 ||
+          !source.matrix.every(row => row?.length === 4 && row.every(Number.isFinite))) {
+        throw new Error("实拍素材缺少与机位矩阵配套的去畸变照片。");
+      }
+      const anchor = source.map?.anchorId || "";
+      if (roomState?.code !== source.room || (roomState?.anchorId || "") !== anchor) {
+        throw new Error(`照片机位属于房间 #${source.room} 的场地原点，请切到相同房间后重试。`);
+      }
+      const photo = new Image();
+      photo.src = backdrop;
+      await photo.decode();
+      if (request !== sidelineRequest) return;
+      if (roomState?.code !== source.room || (roomState?.anchorId || "") !== anchor) {
+        throw new Error("房间或场地原点已变更，请重新接入底图。");
+      }
+      const frame = document.createElement("canvas");
+      frame.width = photo.naturalWidth;
+      frame.height = photo.naturalHeight;
+      const paint = frame.getContext("2d");
+      sidelineStream = frame.captureStream(1);
+      paint.drawImage(photo, 0, 0);
+      sidelineCameraId = "demo-photo";
+      sidelinePhotoMatrix = source.matrix;
+      sidelinePhotoRoom = {code: source.room, anchor, field, simulated: source.map?.simulated === true};
+      sidelineVideo.srcObject = sidelineStream;
+      await sidelineVideo.play();
+      if (request !== sidelineRequest) return;
+      refreshSidelineCalibration();
+      if (cameraOutput) $("sidelineControls").hidden = true;
+      sidelineMessage(sidelinePhotoRoom.simulated ? "仿真场馆已接入。按解算机位实时投影选手和特效。"
+        : "实拍照片已接入。按实测机位实时投影选手和特效。");
+    } catch (err) {
+      if (request !== sidelineRequest) return;
+      stopSideline();
+      sidelineMessage(`已标定底图未接入：${err.message}`);
+    } finally {
+      sidelineOpening = false;
+      $("sidelineDemoPhoto").disabled = false;
+    }
   }
 
   async function openSidelineNetworkStream() {
@@ -1760,6 +1875,8 @@
     const p = (snap?.players || []).find((pl) => pl.id === yoloCalib.playerId);
     if (!p || !Array.isArray(p.headPos) || p.headPos.length < 3) return;
     if (snap.anchorId === "lbe:origin" && !isLbeCalibPlayer(p)) return;
+    if (scanAssist && (p.online !== true || p.located !== true ||
+        nowMs - (yoloCalib.poseTrack.at(-1)?.tMs ?? -Infinity) < 55)) return;
     const [x, y, z] = p.headPos;
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
     yoloCalib.poseTrack.push({ tMs: nowMs, headPos: [x, y, z] });
@@ -1774,9 +1891,9 @@
     const finBtn = $("sidelineYoloFinish");
     const cancelBtn = $("sidelineYoloCancel");
     const manualBtn = $("sidelineCalibrate");
-    if (startBtn) startBtn.disabled = running || !sidelineKey || !roomState;
+    if (startBtn) startBtn.disabled = running || !!scanAssist || !sidelineKey || !roomState;
     if (manualBtn) manualBtn.disabled = running || !sidelineKey || !roomState;
-    if (finBtn) finBtn.hidden = !running;
+    if (finBtn) finBtn.hidden = !running || !!scanAssist;
     if (cancelBtn) cancelBtn.hidden = !running;
     updateSidelineFloorControls();
   }
@@ -1789,6 +1906,7 @@
     yoloCalib.poseTrack = [];
     yoloCalib.observations = [];
     yoloCalib.lastPersons = [];
+    clearScanAssist();
     setYoloCalibUi(false);
     if (!silent && wasActive) {
       sidelineMessage("已取消 YOLO 自动标定。");
@@ -1796,13 +1914,14 @@
     updateYoloMetaBadge();
   }
 
-  async function startYoloAutoCalibration() {
-    if (yoloCalib.active || yoloCalib.solving) return;
+  async function startYoloAutoCalibration(scanTarget = null) {
+    if (yoloCalib.active || yoloCalib.solving || (scanAssist && !scanTarget)) return;
+    const assist = scanTarget ? scanAssist : null;
     if (!sidelineKey || !roomState) {
       sidelineMessage("请先开启场边摄像头并加入比赛房间。");
       return;
     }
-    const target = pickYoloCalibPlayer();
+    const target = scanTarget || pickYoloCalibPlayer();
     if (!target) {
       sidelineMessage(roomState.anchorId === "lbe:origin"
         ? "请至少接入 1 台已完成大空间定位的 PICO 头显。"
@@ -1824,7 +1943,7 @@
       return;
     }
 
-    if (!geometry || geometry !== sidelineGeometry()) {
+    if ((assist && scanAssist !== assist) || !geometry || geometry !== sidelineGeometry()) {
       setYoloCalibUi(false);
       sidelineMessage("采集期间房间或摄像头已切换，请重新开始标定。");
       return;
@@ -1835,6 +1954,7 @@
     yoloCalib.playerId = target.id;
     yoloCalib.playerName = target.name || target.id;
     yoloCalib.startedAt = performance.now();
+    yoloCalib.durationMs = assist ? 55000 : 8500;
     yoloCalib.poseTrack = [];
     yoloCalib.observations = [];
     yoloCalib.lastPersons = [];
@@ -1843,7 +1963,8 @@
     yoloCalib.minZ = Infinity;
     yoloCalib.maxZ = -Infinity;
     yoloCalib.multiPersonFrames = 0;
-    sidelineMessage(`YOLO 标定已开始（跟踪 ${yoloCalib.playerName}）：请确保画面中仅此 1 人，手臂自然下垂慢走绕场 8 秒…`);
+    sidelineMessage(scanAssist ? "正在同步采集。保持全身入镜，扫过前后左右后在 PICO 结束扫场。"
+      : `YOLO 标定已开始（跟踪 ${yoloCalib.playerName}）：请确保画面中仅此 1 人，手臂自然下垂慢走绕场 8 秒…`);
     updateYoloMetaBadge();
     pumpYoloCalibrationLoop();
   }
@@ -1876,6 +1997,11 @@
         }
         const elapsed = performance.now() - yoloCalib.startedAt;
         if (elapsed >= yoloCalib.durationMs) {
+          if (scanAssist) {
+            cancelYoloAutoCalibration(true);
+            sidelineMessage("扫场同步采集超时。请在 55 秒内完成扫场，或使用已验证的机位。");
+            return;
+          }
           yoloCalib.pumping = false;
           await finishYoloAutoCalibration();
           return;
@@ -1906,6 +2032,7 @@
     const track = yoloCalib.poseTrack.slice();
     const playerId = yoloCalib.playerId;
     const multiWarns = yoloCalib.multiPersonFrames;
+    const synchronizedScan = scanAssist;
     const width = sidelineVideo.videoWidth || 1280;
     const height = sidelineVideo.videoHeight || 720;
     const finBtn = $("sidelineYoloFinish");
@@ -1914,6 +2041,9 @@
     updateYoloMetaBadge();
 
     try {
+      if (synchronizedScan && obs.filter(item => item.crown && item.foot).length < 18) {
+        throw Error("完整人像帧不足。扫场时请让场边镜头拍到全身，画面里只留一人。");
+      }
       const res = await api("POST", "/api/sideline/calibrate", {
         poseTrack: track,
         observations: obs,
@@ -1923,13 +2053,27 @@
         roomCode: roomState?.code || "",
         anchorId: roomState?.anchorId || "",
         playerId,
-        save: true,
+        save: !synchronizedScan,
+        verifyScan: !!synchronizedScan,
       });
-      if (calibrationGeometry !== sidelineGeometry()) return;
+      if (calibrationGeometry !== sidelineGeometry() || (synchronizedScan &&
+          (scanAssist !== synchronizedScan || roomState?.state !== "WAITING"))) return;
       if (!res || !res.ok || !Array.isArray(res.matrix)) {
         const extra = multiWarns > 8 ? "（检测到多帧有多人入镜，请清空背景人员）" : "";
         sidelineMessage(`YOLO 自动标定未收敛：${res?.error || "样本质量不足"}${extra}`);
         return;
+      }
+      if (synchronizedScan) {
+        if (res.quality !== "EXCELLENT" && res.quality !== "GOOD") {
+          throw Error(`复核误差 ${res.rmsPx.toFixed(1)} px，本次机位未保存。`);
+        }
+        if (yoloCalib.maxX - yoloCalib.minX < .9 || yoloCalib.maxZ - yoloCalib.minZ < .9) {
+          throw Error("扫场轨迹在前后或左右方向跨度不足，本次机位未保存。");
+        }
+        Object.assign(res, {method:"pico-scan-synchronized-yolo", cameraKey: calibrationGeometry,
+          roomCode:roomState.code, anchorId:roomState.anchorId || ""});
+        await api("POST", "/api/sideline/calibration", res);
+        if (calibrationGeometry !== sidelineGeometry() || scanAssist !== synchronizedScan) return;
       }
       sidelineCalibration = res.matrix;
       if (Number.isFinite(res.delayMs)) {
@@ -1949,17 +2093,89 @@
       const u = res.unity;
       const poseDesc = u ? ` · 机位(${u.posX.toFixed(1)}, ${u.posY.toFixed(1)}, ${u.posZ.toFixed(1)})m FOV ${u.fov.toFixed(0)}°` : "";
       sidelineMessage(
-        `YOLO 自动标定成功 (${res.quality}) · 误差 ${res.rmsPx.toFixed(1)} px · 自动测得视频延迟 ${res.delayMs} ms${poseDesc} · 已同步至 Unity 实景机位！`
+        `${synchronizedScan ? "扫场同步标定成功" : "YOLO 自动标定成功"} (${res.quality}) · ${synchronizedScan ? "独立复核 " : "误差 "}${(res.holdoutRmsPx ?? res.rmsPx).toFixed(1)} px · 视频延迟 ${res.delayMs} ms${poseDesc}`
       );
     } catch (err) {
       sidelineMessage(`YOLO 标定求解失败：${err.message || err}`);
     } finally {
       yoloCalib.solving = false;
+      if (synchronizedScan && scanAssist === synchronizedScan) clearScanAssist();
       yoloCalib.lastPersons = [];
       if (finBtn) finBtn.disabled = false;
       setYoloCalibUi(false);
       updateYoloMetaBadge();
     }
+  }
+
+  function setScanAssistButton() {
+    const button = $("sidelineScanAssist");
+    button.textContent = scanAssist ? "取消同步标定" : "扫场同步标定";
+    button.disabled = !scanAssist && (!sidelineKey || !!sidelinePhotoRoom || roomState?.state !== "WAITING" || yoloCalib.active || yoloCalib.solving);
+    $("sidelineYoloCalib").disabled = !!scanAssist || !sidelineKey || !roomState || yoloCalib.active || yoloCalib.solving;
+  }
+
+  function clearScanAssist() {
+    if (scanAssist) clearTimeout(scanAssist.timer);
+    scanAssist = null;
+    setScanAssistButton();
+  }
+
+  async function armScanAssist() {
+    if (scanAssist) {
+      cancelYoloAutoCalibration(true);
+      sidelineMessage("已取消扫场同步标定。");
+      return;
+    }
+    if (!sidelineKey || sidelinePhotoRoom || roomState?.state !== "WAITING" || yoloCalib.active || yoloCalib.solving) return;
+    const assist = {geometry:sidelineGeometry(), code:roomState.code, started:performance.now(), id:null, timer:0};
+    scanAssist = assist;
+    setScanAssistButton();
+    const statusPath = `/api/rooms/${encodeURIComponent(assist.code)}/sideline-scan/status`;
+    try {
+      const engine = await loadYoloEngineAsync();
+      await engine.init(msg => { if (scanAssist === assist) sidelineMessage(msg); });
+      if (scanAssist !== assist) return;
+      sidelineMessage("同步标定已就绪。现在在 PICO 开始扫场，确保只有佩戴 PICO 的人全身入镜。");
+    } catch (err) {
+      if (scanAssist === assist) {
+        clearScanAssist();
+        sidelineMessage(`同步标定未启动：${err.message}`);
+      }
+      return;
+    }
+    async function follow() {
+      if (scanAssist !== assist) return;
+      if (assist.geometry !== sidelineGeometry() || roomState?.state !== "WAITING" || performance.now() - assist.started > 135000) {
+        cancelYoloAutoCalibration(true);
+        sidelineMessage("同步标定已停止。请保持房间、摄像头不变并在开赛前完成扫场。");
+        return;
+      }
+      try {
+        const progress = await api("GET", statusPath);
+        if (scanAssist !== assist) return;
+        if (!assist.id && progress.status === "scanning") {
+          const target = roomState.players.find(player => player.id === progress.owner && player.device === "PICO"
+            && !player.isBot && player.online === true && player.located === true);
+          if (target) {
+            assist.id = progress.id;
+            await startYoloAutoCalibration(target);
+            if (scanAssist !== assist) return;
+            if (!yoloCalib.active) { clearScanAssist(); return; }
+          }
+        } else if (assist.id && progress.id === assist.id && progress.status === "ready") {
+          await finishYoloAutoCalibration();
+          return;
+        } else if (assist.id && progress.id !== assist.id) {
+          cancelYoloAutoCalibration(true);
+          sidelineMessage("扫场已重新开始或取消。请重新启动同步标定。");
+          return;
+        }
+      } catch (_) {
+        if (scanAssist !== assist) return;
+      }
+      assist.timer = setTimeout(follow, 600);
+    }
+    follow();
   }
 
   function ensureYoloOcclusionPump() {
@@ -2005,6 +2221,10 @@
   }
 
   function isSidelineCalibrationCompatible(cal) {
+    if (cal?.method === "pico-room-scan" || cal?.method === "pico-scan-synchronized-yolo") {
+      return cal.roomCode === roomState?.code && (cal.anchorId || "") === (roomState?.anchorId || "")
+        && (!sidelineKey || cal.cameraKey === sidelineKey);
+    }
     return (cal?.anchorId === "lbe:origin") === (roomState?.anchorId === "lbe:origin");
   }
 
@@ -2030,7 +2250,9 @@
         applySidelineOverlayClass();
         if (!sidelineFloorDraft) {
           const hint = sidelineKey ? "可直接进入转播。" : "开启摄像头后可叠加实景。";
-          if (cal.method === "4-point-floor") {
+          if (cal.method === "pico-room-scan") {
+            sidelineMessage(`已载入扫场机位。${hint}`);
+          } else if (cal.method === "4-point-floor") {
             sidelineMessage(`已同步地面框快速标定。${hint}`);
           } else {
             const errPx = Number.isFinite(cal.rmsPx) ? cal.rmsPx : (Number.isFinite(cal.rms) ? cal.rms : 0);
@@ -2044,6 +2266,12 @@
   }
 
   function refreshSidelineCalibration() {
+    if (sidelinePhotoRoom && (roomState?.code !== sidelinePhotoRoom.code ||
+        (roomState?.anchorId || "") !== sidelinePhotoRoom.anchor)) {
+      stopSideline();
+      sidelineMessage("房间或场地原点已变更，请重新连接对应的场边画面。");
+      return;
+    }
     const key = sidelineGeometry();
     if (key === sidelineKey) return;
     sidelineKey = key;
@@ -2053,10 +2281,21 @@
     let savedMethod = "";
     resetSidelineMarks();
     $("sidelineControls").hidden = false;
-    if (key && roomState) {
+    if (key && sidelinePhotoMatrix) {
+      sidelineCalibration = sidelinePhotoMatrix;
+      sidelineCalibDims = [sidelineVideo.videoWidth, sidelineVideo.videoHeight];
+      savedMethod = "demo-photo";
+    } else if (key && roomState) {
+      const fit = readFieldCalibration();
+      if (fit?.cameraGeometry === key) {
+        sidelineCalibration = fit.matrix;
+        sidelineCalibDims = [sidelineVideo.videoWidth, sidelineVideo.videoHeight];
+        savedMethod = fit.method;
+        savedError = fit.rmsPx;
+      }
       try {
         const saved = JSON.parse(localStorage.getItem(`pico-sideline-v1:${key}`));
-        if (saved?.matrix?.length === 3 && isSidelineCalibrationCompatible(saved)
+        if (!sidelineCalibration && saved?.matrix?.length === 3 && isSidelineCalibrationCompatible(saved)
             && saved.matrix.every((row) => row.length === 4 && row.every(Number.isFinite))) {
           sidelineCalibration = saved.matrix;
           savedMethod = saved.method;
@@ -2068,12 +2307,14 @@
       } catch (_) {}
     }
     applySidelineOverlayClass();
-    $("sidelineCalibrate").disabled = !key || !roomState || yoloCalib.active;
+    $("sidelineCalibrate").disabled = !key || !roomState || yoloCalib.active || !!sidelinePhotoMatrix;
+    $("sidelineScanAlign").disabled = !key || !roomState || sidelineScanBusy || !!sidelinePhotoMatrix;
+    setScanAssistButton();
     const yoloBtn = $("sidelineYoloCalib");
     if (yoloBtn) yoloBtn.disabled = !key || !roomState || yoloCalib.active;
     $("sidelineLive").disabled = !sidelineCalibration;
     if (sidelineCalibration && key) {
-      sidelineMessage(savedMethod === "4-point-floor" ? "已载入地面框快速标定。相机或场地移动后请重新标定。"
+      sidelineMessage(savedMethod === "demo-photo" ? "底图机位已载入。" : savedMethod === "4-point-floor" ? "已载入地面框快速标定。相机或场地移动后请重新标定。"
         : `已载入标定，重投影误差 ${savedError.toFixed(1)} px。相机或场地移动后请重新标定。`);
     } else if (key) {
       sidelineMessage(roomState ? "摄像头已连接。无头显时点「拖框标定」，也可选八点或 YOLO 标定。" : "摄像头已连接，等待比赛房间。");
@@ -2367,6 +2608,50 @@
       (event.clientY - bounds.top - rect.y) / rect.h] };
   }
 
+  async function alignSidelineFromRoomScan() {
+    if (!sidelineKey || !roomState || sidelineScanBusy || yoloCalib.active || sidelineFloorDraft || sidelineClicks) return;
+    const key = sidelineKey;
+    const roomCode = roomState.code;
+    const previous = sidelineCalibration;
+    const width = sidelineVideo.videoWidth;
+    const height = sidelineVideo.videoHeight;
+    if (width <= 0 || height <= 0) return;
+    sidelineScanBusy = true;
+    $("sidelineScanAlign").disabled = true;
+    try {
+      const frame = document.createElement("canvas");
+      const scale = Math.min(1, 1280 / width, 960 / height);
+      frame.width = Math.round(width * scale);
+      frame.height = Math.round(height * scale);
+      frame.getContext("2d").drawImage(sidelineVideo, 0, 0, frame.width, frame.height);
+      const image = frame.toDataURL("image/jpeg", .76).split(",")[1];
+      sidelineMessage("正在将当前机位画面与 PICO 扫场照片对齐…");
+      const result = await api("POST", `/api/rooms/${encodeURIComponent(roomCode)}/sideline-scan/align`, { image });
+      if (sidelineKey !== key || sidelineGeometry() !== key || sidelineCalibration !== previous) return;
+      if (!result?.ok || !result.matrix) throw new Error(result?.error || "未找到可靠机位");
+      let delayMs = 0;
+      try {
+        const stored = JSON.parse(localStorage.getItem(`pico-sideline-v1:${key}`));
+        if (Number.isFinite(stored?.delayMs)) delayMs = stored.delayMs;
+      } catch (_) {}
+      const payload = { ...result, width, height, cameraKey: key, delayMs };
+      await api("POST", "/api/sideline/calibration", payload);
+      if (sidelineKey !== key || sidelineGeometry() !== key) return;
+      sidelineCalibration = result.matrix;
+      sidelineCalibDims = [width, height];
+      try { localStorage.setItem(`pico-sideline-v1:${key}`, JSON.stringify(payload)); } catch (_) {}
+      $("sidelineDelay").value = String(delayMs);
+      $("sidelineLive").disabled = false;
+      applySidelineOverlayClass();
+      sidelineMessage(`扫场对齐已保存 · ${result.roomScanCheckPoints} 个独立核对点 · 误差 ${result.rmsPx.toFixed(1)} px（解算画面）。请在预监核对特效延迟。`);
+    } catch (error) {
+      if (sidelineKey === key) sidelineMessage(`扫场对齐失败：${error.message}`);
+    } finally {
+      sidelineScanBusy = false;
+      $("sidelineScanAlign").disabled = !sidelineKey || !roomState;
+    }
+  }
+
   function grabSidelineFloor(event) {
     const draft = sidelineFloorDraft;
     if (!draft || draft.saving || draft.drag || event.button !== 0) return;
@@ -2430,7 +2715,22 @@
   function bindSidelineControls() {
     applySidelineOverlayClass();
     $("sidelineStart").addEventListener("click", openSideline);
+    $("sidelineDemoPhoto").addEventListener("click", () => openSidelineDemoPhoto());
+    $("sidelineFieldPhoto").addEventListener("click", () => openSidelineDemoPhoto(true));
+    $("sidelineFieldCalibrate").addEventListener("click", openFieldCalibration);
+    window.addEventListener("storage", event => {
+      if (!roomState || event.key !== `pico-field-calibration:${roomState.code}`) return;
+      fieldCalibrationScope = null;
+      const fit = readFieldCalibration();
+      $("sidelineFieldPhoto").hidden = !fit?.photo;
+      if (fit?.cameraGeometry && fit.cameraGeometry === sidelineGeometry()) {
+        sidelineKey = "";
+        refreshSidelineCalibration();
+      }
+    });
     $("sidelineFloorStart").addEventListener("click", beginSidelineFloor);
+    $("sidelineScanAlign").addEventListener("click", alignSidelineFromRoomScan);
+    $("sidelineScanAssist").addEventListener("click", armScanAssist);
     $("sidelineFloorSave").addEventListener("click", saveSidelineFloor);
     $("sidelineFloorCancel").addEventListener("click", cancelSidelineFloor);
     const editorCanvas = sidelineEditorCanvas();
@@ -2694,6 +2994,8 @@
     try {
       const info = await api("GET", "/api/info");
       directorJoinEnabled = info.directorJoinEnabled === true;
+      $("scanDemoOutput").hidden = info.scanDemoReady !== true;
+      $("sidelineDemoPhoto").hidden = info.scanDemoReady !== true;
       renderWaitingRoster();
       renderDevicesPanel();
       const ip = (info.lanIps && info.lanIps[0]) ? info.lanIps[0] : location.hostname;
@@ -3031,8 +3333,16 @@
     playPrismCombatSound(snap);
     recordFinalReplay(snap, arrived);
     const previouslyLbe = roomState?.anchorId === "lbe:origin";
+    const previousPhase = roomState?.state;
     roomState = snap;
-    if (cameraOutput && !sidelineKey) {
+    if (previousPhase !== snap.state) setScanAssistButton();
+    $("sidelineFieldPhoto").hidden = !readFieldCalibration()?.photo;
+    if (pendingCalibratedBackdrop) {
+      const field = pendingCalibratedBackdrop === "field-photo";
+      pendingCalibratedBackdrop = null;
+      if (!field) $("sidelineDemoPhoto").hidden = false;
+      openSidelineDemoPhoto(field);
+    } else if (cameraOutput && !sidelineKey && !sidelineOpening) {
       if (previouslyLbe !== (snap.anchorId === "lbe:origin")) {
         sidelineCalibration = null;
         applySidelineOverlayClass();
@@ -3989,7 +4299,9 @@
     for (const [id, view] of [["broadcastOutput", "broadcast"], ["sidelineOutput", "camera"]]) {
       const output = $(id);
       output.hidden = !activeCode;
-      const href = activeCode ? `?view=${view}&code=${encodeURIComponent(activeCode)}` : null;
+      const source = view === "camera" && sidelinePhotoRoom
+        ? (sidelinePhotoRoom.field ? "&source=field-photo" : "&source=calibrated-photo") : "";
+      const href = activeCode ? `?view=${view}&code=${encodeURIComponent(activeCode)}${source}` : null;
       if (output.getAttribute("href") === href) continue;
       if (href) output.setAttribute("href", href);
       else output.removeAttribute("href");
@@ -4106,7 +4418,8 @@
       $("povSubText").textContent = "选择选手、设备，或采集头显投屏。";
     } else if (camMode === "sideline") {
       $("povTitleText").textContent = "场边实景";
-      $("povSubText").textContent = sidelineCalibration ? "已标定 · 实景 + AR" : "通过「摄像头设置」连接并标定";
+      $("povSubText").textContent = sidelinePhotoRoom ? (sidelinePhotoRoom.simulated ? "仿真场馆 · 解算机位" : "实拍照片输入 · 实测机位")
+        : sidelineCalibration ? "已标定 · 实景 + AR" : "通过「摄像头设置」连接并标定";
     } else if (camMode === "tactical") {
       $("povTitleText").textContent = "自由战术";
       $("povSubText").textContent = "拖拽旋转 · 滚轮缩放 · 双击复位";
@@ -7139,9 +7452,10 @@ void main() {
   }
 
   function firstPersonSlate() {
-    if (getDeviceCastUrl(watchPlayerId) && !getDeviceWhepUrl(watchPlayerId)) return "采集 PICO 投屏后可合成";
     const player = roomState?.players?.find((p) => p.id === watchPlayerId);
-    return !player || (!player.isBot && player.device === "PICO") ? "等待头显投屏" : "";
+    if (player && (player.isBot || (player.online && player.located && player.freshness !== "STALE"))) return "";
+    if (getDeviceCastUrl(watchPlayerId) && !getDeviceWhepUrl(watchPlayerId)) return "采集 PICO 投屏后可合成";
+    return "等待头显投屏";
   }
 
   function updateFpvSignal() {
@@ -7587,6 +7901,10 @@ void main() {
 
   function bindRecordingControls() {
     $("programOutput").addEventListener("click", openProgramWindow);
+    $("scanMapOutput").addEventListener("click", () => {
+      const code = roomState?.code || $("roomSelect").value;
+      if (code) window.open(`/scan-map?code=${encodeURIComponent(code)}`, "_blank", "noopener");
+    });
     $("recordLibrary").addEventListener("click", () => {
       replayDialog.showModal();
       refreshRecordingLibrary();
@@ -7793,7 +8111,7 @@ void main() {
     bindSidelineControls();
     $("sidelineDialog").addEventListener("close", () => {
       resetSidelineMarks();
-      cancelYoloAutoCalibration(true);
+      if (!scanAssist) cancelYoloAutoCalibration(true);
     });
     bindRecordingControls();
     syncControlsEnabled(false);

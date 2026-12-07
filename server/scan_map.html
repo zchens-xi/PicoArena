@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script type="application/json" id="scanDemoData"></script>
+  <title>PICO 扫场地图</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: #10171d; color: #e8f0f5; font: 15px system-ui, sans-serif; }
+    main { max-width: 1200px; margin: auto; padding: clamp(16px, 4vw, 42px); }
+    main.field-calibration { max-width: 1620px; }
+    h1 { margin: 0; font-size: 27px; }
+    header, footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    p, footer { color: #a7b5c2; }
+    canvas { display: block; width: 100%; height: min(66vh, 700px); border: 1px solid #32434e; border-radius: 12px; touch-action: none; background: #151f28; }
+    footer { margin-top: 12px; }
+    button { padding: 8px 12px; border-radius: 7px; border: 1px solid #51616c; background: #22303b; color: inherit; font: inherit; }
+    button:disabled { opacity: .45; }
+    .landmark { color: #6eebdc; }
+    .headset { color: #ffc574; }
+    .camera { color: #ff8db9; }
+    button[aria-pressed="true"] { background: #713b5b; border-color: #ff8db9; }
+    .calibration-tools { margin: 14px 0; }
+    .calibration-tools > * { margin-right: 8px; margin-bottom: 6px; }
+    .calibration-grid.active { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .calibration-grid.active canvas { height: min(61vh, 650px); }
+    .calibration-grid.active canvas:hover { cursor: crosshair; }
+    @media (max-width: 850px) { .calibration-grid.active { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>PICO 扫场地图</h1>
+    <div>
+      <button type="button" id="cameraView" hidden aria-pressed="false">相机视角</button>
+      <button type="button" id="photoOverlay" hidden aria-pressed="false">显示照片</button>
+      <button type="button" id="fullscreen" hidden>全屏</button>
+      <button type="button" id="reset">重置视角</button>
+      <button type="button" id="download" disabled>下载点云 PLY</button>
+    </div>
+  </header>
+  <p id="status" role="status">正在读取扫场状态…</p>
+  <div class="calibration-tools" id="calibrationTools" hidden>
+    <label>场边照片 <input id="calibrationPhoto" type="file" accept="image/*"></label>
+    <button id="undoPair" type="button" disabled>撤销上一点</button>
+    <button id="solvePairs" type="button" disabled>解算机位</button>
+    <button id="applyPairs" type="button" disabled>应用到导播台</button>
+    <p id="pairStatus" role="status"></p>
+  </div>
+  <div id="calibrationGrid" class="calibration-grid">
+    <canvas id="map" aria-label="场地 3D 点云"></canvas>
+    <canvas id="calibrationImage" aria-label="场边标定照片" hidden></canvas>
+  </div>
+  <footer><span><span class="landmark">● 场地特征点</span>　<span class="headset">● PICO 采集位置</span>　<span class="camera" id="cameraLegend" hidden>◇ 照片机位（初步解算）</span></span><span id="mapControls">拖动旋转 · 滚轮缩放 · 单位为米</span></footer>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("map");
+const paint = canvas.getContext("2d");
+const demo = JSON.parse($("scanDemoData").textContent || "null");
+const params = new URLSearchParams(location.search);
+const code = demo?.room || params.get("code");
+const calibrating = !demo && !!code && params.get("calibrate") === "1";
+const cameraKey = `pico-scan-camera:${code}`;
+const draftKey = `pico-field-draft:${code}`;
+const resultKey = `pico-field-calibration:${code}`;
+let cameraMark;
+try {
+  const encoded = new URLSearchParams(location.hash.slice(1)).get("camera");
+  const candidate = demo?.camera || (encoded ? JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")))
+    : JSON.parse(localStorage.getItem(cameraKey)));
+  if (candidate?.room === code && typeof candidate.mapKey === "string"
+      && candidate.pose?.length === 3
+      && candidate.pose.every(row => row.length === 4 && row.every(Number.isFinite))
+      && [candidate.hfov, candidate.vfov].every(fov => Number.isFinite(fov) && fov > 1 && fov < 175)) {
+    cameraMark = candidate;
+  }
+} catch (_) {}
+let map, center, span, camera;
+let viewingCamera = false;
+let photoVisible = !!demo;
+let photoReady = false;
+let photo = demo?.photo && new Image();
+let yaw = -.45, pitch = .36, zoom = 1;
+const pairs = [];
+let selectedPoint = null;
+let pickProjection = [];
+let calibrationFrame, calibrationRect, solved, saving = false;
+
+function resetOrbit() {
+  yaw = camera ? 1.05 : -.45;
+  pitch = camera ? .82 : .36;
+  zoom = camera ? 1.3 : 1;
+}
+
+function useCameraView(active) {
+  viewingCamera = !!camera && active;
+  $("cameraView").setAttribute("aria-pressed", String(viewingCamera));
+  $("cameraView").textContent = viewingCamera ? "返回地图" : "相机视角";
+  $("photoOverlay").hidden = !viewingCamera || !photoReady;
+  $("mapControls").textContent = viewingCamera ? "按照片机位查看点云" : "拖动旋转 · 滚轮缩放 · 单位为米";
+}
+
+function drawCameraFrustum(project) {
+  const depth = Math.min(1.4, span * .26);
+  const w = Math.tan(camera.hfov * Math.PI / 360) * depth;
+  const h = Math.tan(camera.vfov * Math.PI / 360) * depth;
+  const apex = project(camera.pose.map(row => row[3]));
+  const corners = [[-w, h], [w, h], [w, -h], [-w, -h]].map(([u, v]) =>
+    project(camera.pose.map(([right, up, forward, pos]) => pos + u * right + v * up + depth * forward)));
+  paint.fillStyle = "#ff8db925";
+  paint.strokeStyle = "#ff8db9";
+  paint.lineWidth = 1.5;
+  paint.beginPath();
+  corners.forEach(([x, y], i) => i ? paint.lineTo(x, y) : paint.moveTo(x, y));
+  paint.closePath();
+  paint.fill();
+  paint.stroke();
+  for (const [x, y] of corners) {
+    paint.beginPath();
+    paint.moveTo(apex[0], apex[1]);
+    paint.lineTo(x, y);
+    paint.stroke();
+  }
+  paint.beginPath();
+  paint.arc(apex[0], apex[1], 5, 0, 2 * Math.PI);
+  paint.fillStyle = "#ff8db9";
+  paint.fill();
+  paint.font = "600 13px system-ui";
+  paint.fillText("照片机位", apex[0] + 9, apex[1] - 10);
+}
+
+function drawCameraPerspective(width, height) {
+  const tanX = Math.tan(camera.hfov * Math.PI / 360);
+  const tanY = Math.tan(camera.vfov * Math.PI / 360);
+  const scale = .92 * Math.min(width / (2 * tanX), height / (2 * tanY));
+  if (photoVisible && photoReady) {
+    paint.drawImage(photo, width / 2 - tanX * scale, height / 2 - tanY * scale, tanX * scale * 2, tanY * scale * 2);
+  }
+  paint.strokeStyle = "#ff8db9";
+  paint.strokeRect(width / 2 - tanX * scale, height / 2 - tanY * scale, tanX * scale * 2, tanY * scale * 2);
+  paint.fillStyle = "#6eebdc";
+  for (const point of map.points) {
+    const d = point.map((value, i) => value - camera.pose[i][3]);
+    const [right, up, forward] = [0, 1, 2].map(axis =>
+      d.reduce((sum, value, i) => sum + value * camera.pose[i][axis], 0));
+    if (forward <= .05) continue;
+    const x = right / forward, y = up / forward;
+    const lens = 1 + (camera.k1 || 0) * (x * x + y * y);
+    if (Math.abs(x * lens) > tanX || Math.abs(y * lens) > tanY) continue;
+    paint.fillRect(width / 2 + scale * x * lens - 1, height / 2 - scale * y * lens - 1, 2.5, 2.5);
+  }
+}
+
+function draw() {
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const dpi = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpi);
+  canvas.height = Math.round(height * dpi);
+  paint.setTransform(dpi, 0, 0, dpi, 0, 0);
+  if (!map) return;
+  if (viewingCamera) {
+    drawCameraPerspective(width, height);
+    return;
+  }
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const scale = Math.min(width, height) * .77 * zoom / span;
+  const project = ([x, y, z]) => {
+    x -= center[0]; y -= center[1]; z -= center[2];
+    const across = cy * x - sy * z, depth = sy * x + cy * z;
+    return [width / 2 + across * scale, height / 2 - (cp * y - sp * depth) * scale, sp * y + cp * depth];
+  };
+  for (const [x, y, depth] of map.points.map(project).sort((a, b) => a[2] - b[2])) {
+    paint.fillStyle = `rgba(110,235,220,${Math.max(.28, Math.min(.9, .62 + depth / span * .4))})`;
+    paint.fillRect(x - 1, y - 1, 2, 2);
+  }
+  const views = map.views.map(project);
+  paint.strokeStyle = "#aa8152";
+  paint.beginPath();
+  views.forEach(([x, y], index) => index === 0 ? paint.moveTo(x, y) : paint.lineTo(x, y));
+  paint.stroke();
+  paint.fillStyle = "#ffc574";
+  for (const [x, y] of views) {
+    paint.beginPath();
+    paint.arc(x, y, 3.5, 0, 2 * Math.PI);
+    paint.fill();
+  }
+  if (camera) drawCameraFrustum(project);
+  if (calibrating) {
+    pickProjection = map.points.map(project);
+    pairs.forEach(({index}, n) => drawPointLabel(paint, pickProjection[index], n + 1, "#ffcd7d"));
+    if (selectedPoint !== null) drawPointLabel(paint, pickProjection[selectedPoint], pairs.length + 1, "#ffe8a6");
+  }
+}
+
+function drawPointLabel(ctx, [x, y], number, color) {
+  ctx.beginPath();
+  ctx.arc(x, y, 5, 0, Math.PI * 2);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = "600 14px system-ui";
+  ctx.fillText(number, x + 8, y - 6);
+}
+
+function scanMapKey(data) {
+  return data?.points?.length && [data.anchorId || "", data.points.length,
+    ...data.points[0].map(x => Math.round(x * 10000)), ...data.points.at(-1).map(x => Math.round(x * 10000))].join(",");
+}
+
+function show(data) {
+  const lastMapId = map?.mapId;
+  map = data.status === "ready" ? data : null;
+  if (calibrating && lastMapId !== map?.mapId && lastMapId) {
+    pairs.length = 0;
+    selectedPoint = solved = null;
+    useCameraView(false);
+    updatePairControls("扫场地图已变化，请在新地图上选点。");
+    drawCalibrationImage();
+  }
+  const mapKey = scanMapKey(map);
+  const hadCamera = !!camera;
+  camera = mapKey && cameraMark?.mapKey === mapKey ? cameraMark : null;
+  if (!hadCamera && camera) resetOrbit();
+  if (camera && !demo) {
+    try { localStorage.setItem(cameraKey, JSON.stringify(camera)); } catch (_) {}
+  }
+  $("cameraLegend").hidden = $("cameraView").hidden = !camera;
+  if (!camera) useCameraView(false);
+  $("download").disabled = !map;
+  if (map) {
+    const axes = [0, 1, 2].map(i => map.points.map(point => point[i]).sort((a, b) => a - b));
+    const bounds = axes.map(axis => [axis[Math.floor(axis.length * .015)], axis[Math.floor(axis.length * .985)]]);
+    center = bounds.map(([low, high]) => (low + high) / 2);
+    span = Math.max(1, ...bounds.map(([low, high]) => high - low));
+    const label = map.source === "mesh" ? "空间网格点" : "RGB 特征点";
+    const previous = map.previous ? " · 上一次完成的地图" : "";
+    const prefix = demo ? (map.simulated ? "校准仿真" : "实扫演示") : `房间 #${code}`;
+    $("status").textContent = `${prefix} · ${map.points.length} 个${label} · ${map.frames} 个采集位置${previous}`;
+  } else {
+    const status = {
+      empty: "请在 PICO 等待室开始扫场。",
+      scanning: `已收到 ${data.frames} 帧。请在 PICO 内结束扫场。`,
+      building: `已收到 ${data.frames} 帧，正在生成 3D 点云…`,
+      failed: data.error,
+    };
+    $("status").textContent = status[data.status] || "无法读取扫场状态。";
+  }
+  if (calibrating && lastMapId !== map?.mapId && !lastMapId) updatePairControls();
+  draw();
+}
+
+async function refresh() {
+  if (!code) {
+    $("status").textContent = "请从导播台打开当前房间的扫场地图。";
+    return;
+  }
+  try {
+    const response = await fetch(`/api/rooms/${encodeURIComponent(code)}/sideline-scan/map`, {cache: "no-store"});
+    if (!response.ok) throw Error(response.status);
+    show(await response.json());
+  } catch (_) {
+    $("status").textContent = "无法连接扫场服务，正在重试…";
+  }
+  setTimeout(refresh, map ? 4000 : 1000);
+}
+
+let press;
+canvas.addEventListener("pointerdown", event => {
+  press = [event.clientX, event.clientY];
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener("pointermove", event => {
+  if (viewingCamera || !canvas.hasPointerCapture(event.pointerId)) return;
+  if (calibrating && press && Math.hypot(event.clientX - press[0], event.clientY - press[1]) < 4) return;
+  press = null;
+  yaw += event.movementX * .008;
+  pitch = Math.max(-1.55, Math.min(1.55, pitch + event.movementY * .008));
+  draw();
+});
+canvas.addEventListener("pointerup", event => {
+  if (!press) return;
+  press = null;
+  if (!calibrating || viewingCamera || !calibrationFrame || !map?.mapId || saving) return;
+  const bounds = canvas.getBoundingClientRect();
+  const x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+  let best = 13;
+  selectedPoint = null;
+  pickProjection.forEach(([px, py], index) => {
+    const distance = Math.hypot(px - x, py - y);
+    if (distance < best && !pairs.some(pair => pair.index === index)) {
+      selectedPoint = index;
+      best = distance;
+    }
+  });
+  updatePairControls(selectedPoint === null ? "请靠近一个清楚的点云角点，可先放大。" : "在右侧画面上点对应位置。");
+  draw();
+});
+canvas.addEventListener("wheel", event => {
+  if (viewingCamera) return;
+  event.preventDefault();
+  zoom = Math.max(.35, Math.min(7, zoom * Math.exp(-event.deltaY * .001)));
+  draw();
+}, {passive: false});
+$("cameraView").onclick = () => { useCameraView(!viewingCamera); draw(); };
+$("photoOverlay").onclick = () => {
+  photoVisible = !photoVisible;
+  $("photoOverlay").setAttribute("aria-pressed", String(photoVisible));
+  $("photoOverlay").textContent = photoVisible ? "隐藏照片" : "显示照片";
+  draw();
+};
+$("fullscreen").onclick = async () => {
+  if (document.fullscreenElement) await document.exitFullscreen();
+  else await document.documentElement.requestFullscreen();
+};
+document.addEventListener("fullscreenchange", () => {
+  $("fullscreen").textContent = document.fullscreenElement ? "退出全屏" : "全屏";
+});
+$("reset").onclick = () => { useCameraView(false); resetOrbit(); draw(); };
+$("download").onclick = () => {
+  if (!map) return;
+  const ply = [
+    "ply", "format ascii 1.0", "comment arena coordinates in meters Y up",
+    `element vertex ${map.points.length}`, "property float x", "property float y", "property float z",
+    "end_header", ...map.points.map(point => point.join(" ")), ""
+  ].join("\n");
+  const url = URL.createObjectURL(new Blob([ply], {type: "application/octet-stream"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `pico-scan-${code}.ply`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+new ResizeObserver(draw).observe(canvas);
+
+function updatePairControls(message) {
+  $("undoPair").disabled = saving || (!pairs.length && selectedPoint === null);
+  $("solvePairs").disabled = saving || pairs.length < 8 || !map?.mapId;
+  $("applyPairs").disabled = saving || !solved;
+  const hint = !map?.mapId ? "请先在 PICO 内结束扫场。" : !calibrationFrame ? "请选择场边照片，或从导播台截取当前镜头。"
+    : "在左侧点选一个 3D 角点，再在右侧画面点同一位置。选至少 8 对，分布在近处、远处和不同高度。";
+  $("pairStatus").textContent = `${pairs.length}/18 对 · ${message || hint}`;
+}
+
+function drawCalibrationImage() {
+  const target = $("calibrationImage"), ctx = target.getContext("2d");
+  const w = target.clientWidth, h = target.clientHeight;
+  if (!w || !h) return;
+  const dpi = window.devicePixelRatio || 1;
+  target.width = Math.round(w * dpi);
+  target.height = Math.round(h * dpi);
+  ctx.setTransform(dpi, 0, 0, dpi, 0, 0);
+  const image = calibrationFrame?.image;
+  if (!image) return;
+  const scale = Math.min(w / image.naturalWidth, h / image.naturalHeight);
+  const x = (w - image.naturalWidth * scale) / 2, y = (h - image.naturalHeight * scale) / 2;
+  calibrationRect = {x, y, scale};
+  ctx.drawImage(image, x, y, image.naturalWidth * scale, image.naturalHeight * scale);
+  pairs.forEach(({pixel}, i) => {
+    const measured = [x + pixel[0] * scale, y + pixel[1] * scale];
+    if (solved?.projected?.[i]) {
+      const [u, v] = solved.projected[i];
+      const fitted = [x + u * scale, y + v * scale];
+      ctx.beginPath();
+      ctx.moveTo(...measured);
+      ctx.lineTo(...fitted);
+      ctx.strokeStyle = "#ff8db9";
+      ctx.stroke();
+    }
+    drawPointLabel(ctx, measured, i + 1, "#ffcd7d");
+  });
+}
+
+async function setCalibrationImage(url, cameraGeometry = null) {
+  const input = new Image();
+  input.src = url;
+  await input.decode();
+  const ratio = Math.min(1, 1280 / input.naturalWidth, 960 / input.naturalHeight);
+  const frame = document.createElement("canvas");
+  frame.width = Math.round(input.naturalWidth * ratio);
+  frame.height = Math.round(input.naturalHeight * ratio);
+  if (frame.width < 160 || frame.height < 120) throw Error("画面尺寸太小。");
+  frame.getContext("2d").drawImage(input, 0, 0, frame.width, frame.height);
+  const image = new Image();
+  const pixels = frame.toDataURL("image/jpeg", .8);
+  image.src = pixels;
+  await image.decode();
+  calibrationFrame = {image, pixels, cameraGeometry};
+  pairs.length = 0;
+  selectedPoint = solved = null;
+  useCameraView(false);
+  draw();
+  drawCalibrationImage();
+  updatePairControls();
+}
+
+function startFieldCalibration() {
+  canvas.closest("main").classList.add("field-calibration");
+  $("calibrationTools").hidden = false;
+  $("calibrationGrid").classList.add("active");
+  const target = $("calibrationImage");
+  target.hidden = false;
+  new ResizeObserver(drawCalibrationImage).observe(target);
+  updatePairControls();
+  $("calibrationPhoto").onchange = async (event) => {
+    const file = event.target.files[0];
+    if (!file || saving) return;
+    const url = URL.createObjectURL(file);
+    try { await setCalibrationImage(url); } catch (err) { updatePairControls(err.message); }
+    finally { URL.revokeObjectURL(url); }
+  };
+  target.onclick = (event) => {
+    if (selectedPoint === null || !calibrationRect || saving || pairs.length >= 18) return;
+    const bounds = target.getBoundingClientRect();
+    const {x,y,scale} = calibrationRect;
+    const u = (event.clientX - bounds.left - x) / scale, v = (event.clientY - bounds.top - y) / scale;
+    const {image} = calibrationFrame;
+    if (u < 0 || u >= image.naturalWidth || v < 0 || v >= image.naturalHeight) return;
+    pairs.push({index: selectedPoint, pixel: [u,v]});
+    selectedPoint = solved = null;
+    updatePairControls();
+    drawCalibrationImage();
+    draw();
+  };
+  $("undoPair").onclick = () => {
+    if (selectedPoint !== null) selectedPoint = null;
+    else pairs.pop();
+    solved = null;
+    updatePairControls();
+    drawCalibrationImage();
+    draw();
+  };
+  $("solvePairs").onclick = async () => {
+    if (!calibrationFrame || !map?.mapId || saving) return;
+    const currentMap = map.mapId;
+    saving = true;
+    solved = null;
+    updatePairControls("正在解算并复核机位…");
+    let message;
+    try {
+      const {image} = calibrationFrame;
+      const response = await fetch(`/api/rooms/${encodeURIComponent(code)}/sideline-scan/align-marked`, {
+        method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({
+          mapId: currentMap, width: image.naturalWidth, height: image.naturalHeight,
+          indices: pairs.map(p=>p.index), pixels: pairs.map(p=>p.pixel),
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || "机位解算失败。");
+      if (map?.mapId !== currentMap) throw Error("扫场地图已更新，请重新选点。");
+      solved = result;
+      cameraMark = {room:code, mapKey:scanMapKey(map), pose:result.cameraToArena,
+        hfov:result.horizontalFov, vfov:result.unity.fov};
+      photo = image;
+      photoReady = photoVisible = true;
+      $("photoOverlay").setAttribute("aria-pressed", "true");
+      $("photoOverlay").textContent = "隐藏照片";
+      show(map);
+      drawCalibrationImage();
+      message = `复核误差 ${result.rmsPx.toFixed(1)} px。确认左右两侧角点对齐后应用到导播台。`;
+    } catch (err) { message = err.message; }
+    finally { saving = false; updatePairControls(message); }
+  };
+  $("applyPairs").onclick = () => {
+    if (!solved || map?.mapId !== solved.mapId) return;
+    try {
+      const {pixels, cameraGeometry} = calibrationFrame;
+      localStorage.setItem(resultKey, JSON.stringify({...solved, cameraGeometry, photo: cameraGeometry ? null : pixels}));
+      updatePairControls(cameraGeometry ? "机位已应用到导播台的当前摄像头。" : "机位已保存。在导播台选择「现场标定照片」使用。");
+    } catch (_) { updatePairControls("浏览器存储不可用，机位未保存。"); }
+  };
+  if (params.get("source") === "director") {
+    try {
+      const draft = JSON.parse(localStorage.getItem(draftKey) || "null");
+      if (draft?.pixels) setCalibrationImage(draft.pixels, draft.cameraGeometry).catch(err => updatePairControls(err.message));
+    } catch (_) {}
+  }
+}
+
+if (demo) {
+  $("fullscreen").hidden = !document.fullscreenEnabled;
+  if (photo) {
+    photo.onload = () => {
+      photoReady = true;
+      $("photoOverlay").setAttribute("aria-pressed", "true");
+      $("photoOverlay").textContent = "隐藏照片";
+      useCameraView(viewingCamera);
+      draw();
+    };
+    photo.src = demo.photo;
+  }
+  show(demo.map);
+} else {
+  if (calibrating) startFieldCalibration();
+  refresh();
+}
+</script>
+</body>
+</html>

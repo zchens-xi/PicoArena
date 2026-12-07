@@ -18,7 +18,63 @@ namespace PicoArena
         FreeCruise = 0,
         PlayerFpv = 1,
         OverShoulder = 2,
-        MultiWall = 3
+        MultiWall = 3,
+        SidelineAR = 4
+    }
+
+    internal enum SidelineBackdropMode
+    {
+        LiveCamera = 0,
+        ChromaGreen = 1,
+        ChromaBlue = 2,
+        DarkVirtual = 3
+    }
+
+    [Serializable, Preserve]
+    internal sealed class SidelineCameraCalibrationDto
+    {
+        public float posX = -4.2f;
+        public float posY = 1.65f;
+        public float posZ = 1.55f;
+        public float yaw = 90f;
+        public float pitch = 6f;
+        public float roll;
+        public float fov = 58f;
+        public int backdropMode;
+        public int deviceIndex;
+        public bool hideVirtualRoom = true;
+        public string anchorId = "";
+    }
+
+    [Serializable, Preserve]
+    internal sealed class ServerSidelineUnityPoseDto
+    {
+        public float posX;
+        public float posY;
+        public float posZ;
+        public float pitch;
+        public float yaw;
+        public float roll;
+        public float fov = 58f;
+    }
+
+    [Serializable, Preserve]
+    internal sealed class ServerSidelineCalibrationEntryDto
+    {
+        public bool ok;
+        public string method = "";
+        public string anchorId = "";
+        public float rmsPx;
+        public int delayMs;
+        public string quality = "";
+        public ServerSidelineUnityPoseDto unity;
+    }
+
+    [Serializable, Preserve]
+    internal sealed class ServerSidelineCalibrationResponseDto
+    {
+        public bool ok;
+        public ServerSidelineCalibrationEntryDto calibration;
     }
 
     [Serializable, Preserve]
@@ -85,6 +141,7 @@ namespace PicoArena
     {
         public string error = "";
         public string code = "";
+        public string anchorId = "";
         public string state = "WAITING";
         public float countdown;
         public float timeLeft;
@@ -120,10 +177,10 @@ namespace PicoArena
 
     internal sealed class ArenaDirectorMonitor : MonoBehaviour
     {
-        private static readonly Color Ink = new Color32(8, 18, 29, 238);
-        private static readonly Color InkSoft = new Color32(12, 26, 42, 212);
-        private static readonly Color Line = new Color32(45, 78, 98, 255);
-        private static readonly Color Muted = new Color32(151, 179, 193, 255);
+        private static readonly Color Ink = PracticeStage.WithAlpha(PracticeStage.Obsidian, 0.96f);
+        private static readonly Color InkSoft = PracticeStage.WithAlpha(PracticeStage.Obsidian, 0.88f);
+        private static readonly Color Line = Color.Lerp(PracticeStage.Obsidian, PracticeStage.Titanium, 0.24f);
+        private static readonly Color Muted = Color.Lerp(PracticeStage.Obsidian, PracticeStage.Titanium, 0.76f);
         private static readonly int ColorId = Shader.PropertyToID("_Color");
 
         private Camera viewCam;
@@ -132,6 +189,7 @@ namespace PicoArena
         private Action onExitRequested;
 
         private bool active;
+        private bool desktopControls;
         private bool destroyed;
         private string serverHost = "127.0.0.1";
         private int serverHttpPort = ArenaLanSync.DefaultHttpPort;
@@ -153,6 +211,19 @@ namespace PicoArena
         private Quaternion chaseCamRot = Quaternion.identity;
         private bool chaseInitialized;
 
+        // Sideline Real-Camera / OBS Chroma-Key AR Overlay state (Mode 5)
+        private SidelineCameraCalibrationDto sidelineCalib = new SidelineCameraCalibrationDto();
+        private bool sidelineCalibLoaded;
+        private bool obsPureOutputHudHidden;
+        private CameraClearFlags savedCamClearFlags = CameraClearFlags.SolidColor;
+        private Color savedCamBgColor = PracticeStage.Obsidian;
+        private float savedCamFov = 60f;
+        private bool camStateSaved;
+        private WebCamTexture sidelineWebCam;
+        private GameObject sidelineBackdropQuad;
+        private Material sidelineBackdropMat;
+        private readonly List<Renderer> hiddenStageRenderers = new List<Renderer>();
+
         // Room creator form fields
         private string createCodeInput = "5100";
         private int rulePetals = 4;
@@ -164,15 +235,19 @@ namespace PicoArena
 
         // Network & SSE state
         private HttpClient apiClient;
+        private HttpClient fpvClient;
         private HttpClient sseClient;
+        private float nextFpvWatchPushAt;
+        private string lastFpvWatchKey = "";
         private CancellationTokenSource streamCts;
-        private int streamGeneration;
+        private volatile int streamGeneration;
         private readonly object stateLock = new object();
         private string latestSseJson;
         private string latestRoomsJson;
         private string latestDevicesJson;
         private volatile bool sseConnected;
         private SpectatorStateDto currentSnapshot;
+        private float lastRoomListAt = float.NegativeInfinity;
         private readonly List<MonitorRoomEntryDto> roomsList = new List<MonitorRoomEntryDto>();
         private readonly List<DeviceInfoDto> devicesList = new List<DeviceInfoDto>();
         private readonly Dictionary<string, DeviceInfoDto> deviceById = new Dictionary<string, DeviceInfoDto>();
@@ -188,7 +263,7 @@ namespace PicoArena
         private readonly Dictionary<int, MonitorImpactSlot> impactSlots = new Dictionary<int, MonitorImpactSlot>();
         private readonly List<int> staleImpactIds = new List<int>();
         private Material arLineMaterial;
-        private readonly MaterialPropertyBlock sharedProps = new MaterialPropertyBlock();
+        private MaterialPropertyBlock sharedProps;
 
         // FPV live image textures
         private readonly Dictionary<string, FpvTextureEntry> fpvTextures = new Dictionary<string, FpvTextureEntry>();
@@ -206,16 +281,44 @@ namespace PicoArena
 
         internal bool IsActive => active;
         internal string CurrentRoomCode => currentRoomCode;
+        internal IReadOnlyList<MonitorRoomEntryDto> Rooms => roomsList;
+        internal SpectatorStateDto Snapshot => currentSnapshot;
+        internal bool HasRecentRoomList => Time.unscaledTime - lastRoomListAt < 6f;
+        internal string ServerAddress => string.IsNullOrEmpty(serverHost) ? "" : $"{serverHost}:{serverHttpPort}";
+
+        internal void FollowLanEndpoint(string host, int httpPort)
+        {
+            if (!string.IsNullOrEmpty(host) && (host != serverHost || httpPort != serverHttpPort))
+                SetEndpoint(host, httpPort);
+        }
+
+        internal void OpenWebDashboard()
+        {
+            if (!string.IsNullOrEmpty(serverHost))
+                Application.OpenURL($"http://{serverHost}:{serverHttpPort}/");
+        }
+
+        internal void SelectRoom(string roomCode)
+        {
+            if (string.IsNullOrEmpty(roomCode) || roomCode == currentRoomCode)
+                return;
+            currentRoomCode = roomCode;
+            RestartBackgroundLoops();
+        }
 
         internal void Initialize(Camera cam, PracticeStage practiceStage, Shader practiceGlowShader, Action onExit)
         {
+            PicoAndroidWifiLock.EnsureNetDefaults();
             viewCam = cam;
             stage = practiceStage;
             glowShader = practiceGlowShader;
             onExitRequested = onExit;
+            sharedProps ??= new MaterialPropertyBlock();
 
             if (apiClient == null)
                 apiClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(2200) };
+            if (fpvClient == null)
+                fpvClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1800) };
             if (sseClient == null)
                 sseClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             if (arLineMaterial == null && glowShader != null)
@@ -227,8 +330,13 @@ namespace PicoArena
             }
         }
 
-        internal void SetEndpoint(string host, int httpPort, string roomCode = null)
+        private void SetEndpoint(string host, int httpPort, string roomCode = null)
         {
+            if ((!string.IsNullOrEmpty(host) && host.Trim() != serverHost) || (httpPort > 0 && httpPort != serverHttpPort))
+            {
+                roomsList.Clear();
+                lastRoomListAt = float.NegativeInfinity;
+            }
             if (!string.IsNullOrEmpty(host))
             {
                 serverHost = host.Trim();
@@ -246,21 +354,13 @@ namespace PicoArena
                 RestartBackgroundLoops();
         }
 
-        internal void EnterMonitor(string host, int httpPort, string roomCode = null)
+        internal void EnterMonitor(string host, int httpPort, string roomCode, bool useDesktopControls)
         {
-            if (!string.IsNullOrEmpty(host))
-            {
-                serverHost = host.Trim();
-                serverHostInput = serverHost;
-            }
-            if (httpPort > 0)
-            {
-                serverHttpPort = httpPort;
-                serverPortInput = serverHttpPort.ToString(CultureInfo.InvariantCulture);
-            }
-            if (!string.IsNullOrEmpty(roomCode))
-                currentRoomCode = roomCode.Trim();
-
+            desktopControls = useDesktopControls;
+            serverHost = host?.Trim() ?? "";
+            SetEndpoint(serverHost, httpPort, roomCode);
+            roomsList.Clear();
+            lastRoomListAt = float.NegativeInfinity;
             active = true;
             cameraMode = DirectorCameraMode.FreeCruise;
             fpvFullscreen = false;
@@ -268,49 +368,59 @@ namespace PicoArena
             cruiseYaw = 0f;
             cruisePitch = 23f;
             chaseInitialized = false;
-            Cursor.lockState = CursorLockMode.None;
-            Cursor.visible = true;
-            SetToast($"导播监控台已连接 {serverHost}:{serverHttpPort}", PracticeStage.Cyan, 2.5f);
+            if (desktopControls)
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Cursor.visible = true;
+                SetToast($"正在连接导播服务器 {ServerAddress}", PracticeStage.Cyan, 2.5f);
+            }
             RestartBackgroundLoops();
         }
 
         internal void ExitMonitor()
         {
+            if (!string.IsNullOrEmpty(lastFpvWatchKey))
+            {
+                lastFpvWatchKey = "";
+                PostFpvWatchAsync(Array.Empty<string>(), 0);
+            }
             active = false;
+            RestoreSidelineEnvironment();
             StopBackgroundLoops();
             ClearAll3DVisuals();
             ClearFpvTextures();
             while (pendingRestActions.TryDequeue(out _)) { }
-            lock (stateLock)
-            {
-                latestSseJson = null;
-                latestRoomsJson = null;
-                latestDevicesJson = null;
-            }
             currentSnapshot = null;
-            sseConnected = false;
         }
 
         private void RestartBackgroundLoops()
         {
             StopBackgroundLoops();
-            if (!active || destroyed)
+            currentSnapshot = null;
+            if (!active || destroyed || string.IsNullOrEmpty(serverHost))
                 return;
 
             streamCts = new CancellationTokenSource();
-            int gen = ++streamGeneration;
+            int gen = streamGeneration;
             CancellationToken token = streamCts.Token;
             string host = serverHost;
             int port = serverHttpPort;
             string code = currentRoomCode;
 
             Task.Run(() => RunSseLoopAsync(gen, host, port, code, token), token);
-            Task.Run(() => RunMetaPollLoopAsync(gen, host, port, token), token);
+            Task.Run(() => RunMetaPollLoopAsync(gen, host, port, code, token), token);
         }
 
         private void StopBackgroundLoops()
         {
-            streamGeneration++;
+            lock (stateLock)
+            {
+                streamGeneration++;
+                latestSseJson = null;
+                latestRoomsJson = null;
+                latestDevicesJson = null;
+                sseConnected = false;
+            }
             if (streamCts != null)
             {
                 try { streamCts.Cancel(); } catch { }
@@ -331,7 +441,9 @@ namespace PicoArena
                     using (HttpResponseMessage resp = await sseClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
                     {
                         resp.EnsureSuccessStatusCode();
-                        sseConnected = true;
+                        lock (stateLock)
+                            if (gen == streamGeneration)
+                                sseConnected = true;
                         using (Stream stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false))
                         using (var reader = new StreamReader(stream, Encoding.UTF8))
                         {
@@ -346,7 +458,8 @@ namespace PicoArena
                                     if (!string.IsNullOrEmpty(json))
                                     {
                                         lock (stateLock)
-                                            latestSseJson = json;
+                                            if (gen == streamGeneration)
+                                                latestSseJson = json;
                                     }
                                 }
                             }
@@ -355,17 +468,18 @@ namespace PicoArena
                 }
                 catch
                 {
-                    sseConnected = false;
                 }
 
+                lock (stateLock)
+                    if (gen == streamGeneration)
+                        sseConnected = false;
                 if (token.IsCancellationRequested || destroyed || gen != streamGeneration)
                     break;
                 try { await Task.Delay(750, token).ConfigureAwait(false); } catch { break; }
             }
-            sseConnected = false;
         }
 
-        private async Task RunMetaPollLoopAsync(int gen, string host, int port, CancellationToken token)
+        private async Task RunMetaPollLoopAsync(int gen, string host, int port, string roomCode, CancellationToken token)
         {
             while (!token.IsCancellationRequested && !destroyed && gen == streamGeneration)
             {
@@ -375,35 +489,25 @@ namespace PicoArena
                     if (!string.IsNullOrEmpty(roomsJson))
                     {
                         lock (stateLock)
-                            latestRoomsJson = roomsJson;
+                            if (gen == streamGeneration)
+                                latestRoomsJson = roomsJson;
                     }
                 }
                 catch
                 {
                 }
 
-                try
-                {
-                    string devJson = await apiClient.GetStringAsync($"http://{host}:{port}/api/devices").ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(devJson))
-                    {
-                        lock (stateLock)
-                            latestDevicesJson = devJson;
-                    }
-                }
-                catch
-                {
-                }
-
-                if (!sseConnected && !string.IsNullOrEmpty(currentRoomCode))
+                // Skip redundant /api/devices polling while SSE is already streaming devices at 30Hz
+                if (!sseConnected)
                 {
                     try
                     {
-                        string stJson = await apiClient.GetStringAsync($"http://{host}:{port}/api/state?code={Uri.EscapeDataString(currentRoomCode)}").ConfigureAwait(false);
-                        if (!string.IsNullOrEmpty(stJson))
+                        string devJson = await apiClient.GetStringAsync($"http://{host}:{port}/api/devices").ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(devJson))
                         {
                             lock (stateLock)
-                                latestSseJson = stJson;
+                                if (gen == streamGeneration)
+                                    latestDevicesJson = devJson;
                         }
                     }
                     catch
@@ -411,7 +515,24 @@ namespace PicoArena
                     }
                 }
 
-                try { await Task.Delay(900, token).ConfigureAwait(false); } catch { break; }
+                if (!sseConnected && !string.IsNullOrEmpty(roomCode))
+                {
+                    try
+                    {
+                        string stJson = await apiClient.GetStringAsync($"http://{host}:{port}/api/state?code={Uri.EscapeDataString(roomCode)}").ConfigureAwait(false);
+                        if (!string.IsNullOrEmpty(stJson))
+                        {
+                            lock (stateLock)
+                                if (gen == streamGeneration)
+                                    latestSseJson = stJson;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                try { await Task.Delay(sseConnected ? 2000 : 900, token).ConfigureAwait(false); } catch { break; }
             }
         }
 
@@ -422,12 +543,15 @@ namespace PicoArena
 
             DrainPendingRestActions();
             DrainNetworkPayloads();
-            DrainCompletedFpvTextures();
-            HandleHotkeys();
             Update3DPlayersAndArOverlays(Time.deltaTime);
             Update3DOrbsAndImpacts();
-            UpdateDirectorCamera(Time.deltaTime);
-            PollVisibleFpvFrames();
+            if (desktopControls)
+            {
+                DrainCompletedFpvTextures();
+                HandleHotkeys();
+                UpdateDirectorCamera(Time.deltaTime);
+                PollVisibleFpvFrames();
+            }
         }
 
         private void DrainNetworkPayloads()
@@ -461,6 +585,7 @@ namespace PicoArena
                     MonitorRoomsResponseDto dto = JsonUtility.FromJson<MonitorRoomsResponseDto>(roomsJson);
                     if (dto != null && dto.rooms != null)
                     {
+                        lastRoomListAt = Time.unscaledTime;
                         roomsList.Clear();
                         for (int i = 0; i < dto.rooms.Length; i++)
                             if (dto.rooms[i] != null && !string.IsNullOrEmpty(dto.rooms[i].code))
@@ -480,8 +605,8 @@ namespace PicoArena
                             }
                             if (!found)
                             {
-                                currentRoomCode = roomsList[0].code;
-                                RestartBackgroundLoops();
+                                SelectRoom(roomsList[0].code);
+                                sseJson = null;
                             }
                         }
                     }
@@ -516,8 +641,16 @@ namespace PicoArena
 
                         if (string.IsNullOrEmpty(snap.error) && !string.IsNullOrEmpty(snap.code))
                         {
+                            bool anchorModeChanged = currentSnapshot == null
+                                || ArenaMarkerAligner.IsLbeOriginAnchorId(currentSnapshot.anchorId)
+                                    != ArenaMarkerAligner.IsLbeOriginAnchorId(snap.anchorId);
                             currentSnapshot = snap;
                             EnsureValidSelectedPlayer();
+                            if (anchorModeChanged && cameraMode == DirectorCameraMode.SidelineAR)
+                            {
+                                CheckSidelineCalibrationFrame();
+                                PullSidelineCalibrationFromServer(quietIfEmpty: true);
+                            }
                         }
                         else if (snap.error == "no_room")
                         {
@@ -543,21 +676,69 @@ namespace PicoArena
                 devicesList.Add(d);
                 deviceById[d.id] = d;
             }
+            if (string.IsNullOrEmpty(selectedPlayerId))
+                EnsureValidSelectedPlayer();
         }
 
         private void EnsureValidSelectedPlayer()
         {
-            if (currentSnapshot == null || currentSnapshot.players == null || currentSnapshot.players.Length == 0)
+            if (currentSnapshot != null && currentSnapshot.players != null && currentSnapshot.players.Length > 0)
             {
-                selectedPlayerId = "";
+                for (int i = 0; i < currentSnapshot.players.Length; i++)
+                {
+                    if (currentSnapshot.players[i] != null && currentSnapshot.players[i].id == selectedPlayerId)
+                        return;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(selectedPlayerId) &&
+                deviceById.TryGetValue(selectedPlayerId, out DeviceInfoDto curDev) &&
+                curDev != null && curDev.role != "director" && curDev.hasFpv)
+            {
                 return;
             }
-            for (int i = 0; i < currentSnapshot.players.Length; i++)
+
+            // Prefer real PICO players with FPV, then any player in room, then any pre-room FPV headset
+            if (currentSnapshot != null && currentSnapshot.players != null && currentSnapshot.players.Length > 0)
             {
-                if (currentSnapshot.players[i] != null && currentSnapshot.players[i].id == selectedPlayerId)
-                    return;
+                for (int i = 0; i < currentSnapshot.players.Length; i++)
+                {
+                    SpectatorPlayerDto p = currentSnapshot.players[i];
+                    if (p != null && !p.isBot && p.hasFpv)
+                    {
+                        selectedPlayerId = p.id;
+                        return;
+                    }
+                }
+                for (int i = 0; i < currentSnapshot.players.Length; i++)
+                {
+                    SpectatorPlayerDto p = currentSnapshot.players[i];
+                    if (p != null && !string.IsNullOrEmpty(p.id))
+                    {
+                        selectedPlayerId = p.id;
+                        return;
+                    }
+                }
             }
-            selectedPlayerId = currentSnapshot.players[0].id;
+
+            DeviceInfoDto fallbackFpv = FindPreferredFpvDevice();
+            selectedPlayerId = fallbackFpv != null ? fallbackFpv.id : "";
+        }
+
+        private DeviceInfoDto FindPreferredFpvDevice()
+        {
+            DeviceInfoDto firstFpv = null;
+            for (int i = 0; i < devicesList.Count; i++)
+            {
+                DeviceInfoDto d = devicesList[i];
+                if (d == null || string.IsNullOrEmpty(d.id) || d.role == "director" || !d.hasFpv)
+                    continue;
+                if (string.Equals(d.device, "PICO", StringComparison.OrdinalIgnoreCase))
+                    return d;
+                if (firstFpv == null)
+                    firstFpv = d;
+            }
+            return firstFpv;
         }
 
         private void HandleHotkeys()
@@ -579,8 +760,12 @@ namespace PicoArena
                 SetCameraMode(DirectorCameraMode.OverShoulder);
             else if (Input.GetKeyDown(KeyCode.Alpha4))
                 SetCameraMode(DirectorCameraMode.MultiWall);
+            else if (Input.GetKeyDown(KeyCode.Alpha5))
+                SetCameraMode(DirectorCameraMode.SidelineAR);
             else if (Input.GetKeyDown(KeyCode.Tab))
-                SetCameraMode((DirectorCameraMode)(((int)cameraMode + 1) % 4));
+                SetCameraMode((DirectorCameraMode)(((int)cameraMode + 1) % 5));
+            else if (Input.GetKeyDown(KeyCode.H))
+                obsPureOutputHudHidden = !obsPureOutputHudHidden;
             else if (Input.GetKeyDown(KeyCode.LeftBracket) || Input.GetKeyDown(KeyCode.LeftArrow))
                 CycleSelectedPlayer(-1);
             else if (Input.GetKeyDown(KeyCode.RightBracket) || Input.GetKeyDown(KeyCode.RightArrow))
@@ -594,15 +779,19 @@ namespace PicoArena
             }
             else if (Input.GetKeyDown(KeyCode.Escape))
             {
-                onExitRequested?.Invoke();
+                if (obsPureOutputHudHidden)
+                    obsPureOutputHudHidden = false;
+                else
+                    onExitRequested?.Invoke();
             }
         }
 
         private void SetCameraMode(DirectorCameraMode mode)
         {
+            if (cameraMode == DirectorCameraMode.SidelineAR && mode != DirectorCameraMode.SidelineAR)
+                RestoreSidelineEnvironment();
             cameraMode = mode;
-            if (mode != DirectorCameraMode.PlayerFpv)
-                fpvFullscreen = false;
+            fpvFullscreen = mode == DirectorCameraMode.PlayerFpv;
             if ((mode == DirectorCameraMode.PlayerFpv || mode == DirectorCameraMode.OverShoulder) &&
                 !string.IsNullOrEmpty(autoLockedPlayerId))
             {
@@ -610,6 +799,8 @@ namespace PicoArena
             }
             EnsureValidSelectedPlayer();
             chaseInitialized = false;
+            if (mode == DirectorCameraMode.SidelineAR)
+                EnterSidelineArMode();
         }
 
         private void CycleSelectedPlayer(int delta)
@@ -700,14 +891,10 @@ namespace PicoArena
                     stage.AnimateHumanoid(slot.Root, now * 6f, slot.SmoothedSpeed, crouchRatio, 0f, 0f);
 
                 if (slot.PetalRing)
-                    slot.PetalRing.localRotation = Quaternion.Euler(0f, 0f, now * 68f);
-
-                if (slot.VisiblePetals != p.petals)
-                {
-                    slot.VisiblePetals = p.petals;
-                    for (int k = 0; k < slot.Petals.Length; k++)
-                        if (slot.Petals[k]) slot.Petals[k].SetActive(k < p.petals);
-                }
+                    slot.PetalRing.localPosition = Vector3.up * (slot.SmoothedHeadPos.y - footPos.y + 0.08f);
+                stage.UpdateLifeWings(slot.Petals, p.petals, slot.VisiblePetals,
+                    !hideSelfHeadModel && currentSnapshot.state == "PLAYING", now, isRed);
+                slot.VisiblePetals = p.petals;
 
                 if (slot.Core)
                 {
@@ -789,10 +976,10 @@ namespace PicoArena
             slot.FovFrustum.SetPosition(11, bl);
 
             Color frustumCol = arColor;
-            frustumCol.a = isLocked ? 0.72f : 0.34f;
+            frustumCol.a = isLocked ? 0.36f : 0.14f;
             sharedProps.SetColor(ColorId, frustumCol);
             slot.FovFrustum.SetPropertyBlock(sharedProps);
-            slot.FovFrustum.widthMultiplier = isLocked ? 0.018f : 0.011f;
+            slot.FovFrustum.widthMultiplier = isLocked ? 0.010f : 0.006f;
 
             // 2) Sight Ray + Target Hit Reticle
             var sightRay = new Ray(head + fwd * 0.14f, fwd);
@@ -902,13 +1089,9 @@ namespace PicoArena
                     staleOrbIds.Remove(o.id);
                     if (!orbSlots.TryGetValue(o.id, out MonitorOrbSlot slot))
                     {
-                        Material coreMat = o.charged ? stage.ChargedPulse : (o.team == 1 ? stage.EnemyOrb : stage.Pulse);
-                        Material haloMat = o.charged ? stage.ChargedHalo : (o.team == 1 ? stage.EnemyHalo : stage.Halo);
-                        GameObject go = stage.Shape(stage.Root, PrimitiveType.Sphere, Vector3.zero,
-                            Vector3.one * (o.charged ? 0.24f : 0.18f), coreMat);
+                        GameObject go = stage.CreatePrismDart(ToVec3(o.pos, Vector3.zero), ToVec3(o.dir, Vector3.forward),
+                            o.charged ? 0.24f : 0.18f, o.charged, o.team == 1);
                         go.name = $"MonitorOrb_{o.id}";
-                        stage.Shape(go.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.1f, haloMat);
-                        stage.AttachOrbRings(go.transform, o.charged);
                         slot = new MonitorOrbSlot(go.transform);
                         orbSlots[o.id] = slot;
                     }
@@ -974,6 +1157,11 @@ namespace PicoArena
 
         private void UpdateDirectorCamera(float deltaTime)
         {
+            if (cameraMode == DirectorCameraMode.SidelineAR)
+            {
+                UpdateSidelineArCamera(deltaTime);
+                return;
+            }
             if (cameraMode == DirectorCameraMode.FreeCruise || cameraMode == DirectorCameraMode.MultiWall)
             {
                 UpdateFreeCruiseCamera(deltaTime);
@@ -1061,6 +1249,425 @@ namespace PicoArena
             viewCam.transform.rotation = stage.Root.rotation * Quaternion.Euler(cruisePitch, cruiseYaw, 0f);
         }
 
+        private string SidelineCalibrationFilePath =>
+            Path.Combine(Application.persistentDataPath, "picoarena_sideline_ar_cam.json");
+
+        private void LoadSidelineCalibration()
+        {
+            if (sidelineCalibLoaded)
+                return;
+            sidelineCalibLoaded = true;
+            try
+            {
+                string path = SidelineCalibrationFilePath;
+                if (File.Exists(path))
+                {
+                    string json = File.ReadAllText(path, Encoding.UTF8);
+                    SidelineCameraCalibrationDto loaded = JsonUtility.FromJson<SidelineCameraCalibrationDto>(json);
+                    if (loaded != null)
+                        sidelineCalib = loaded;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void SaveSidelineCalibration(bool pushToServer = true)
+        {
+            try
+            {
+                if (pushToServer)
+                    sidelineCalib.anchorId = CurrentSidelineAnchor;
+                string json = JsonUtility.ToJson(sidelineCalib, prettyPrint: true);
+                File.WriteAllText(SidelineCalibrationFilePath, json, Encoding.UTF8);
+                if (pushToServer)
+                    PushSidelineCalibrationToServer();
+                else
+                    SetToast("已保存场边 AR 机位标定参数", PracticeStage.Cyan, 2.2f);
+            }
+            catch (Exception ex)
+            {
+                SetToast($"保存标定失败: {ex.Message}", PracticeStage.Amber, 2.5f);
+            }
+        }
+
+        private string CurrentSidelineAnchor => currentSnapshot?.code == currentRoomCode
+            ? currentSnapshot.anchorId ?? ""
+            : "";
+
+        private void CheckSidelineCalibrationFrame()
+        {
+            if (currentSnapshot?.code != currentRoomCode ||
+                ArenaMarkerAligner.IsLbeOriginAnchorId(sidelineCalib.anchorId)
+                    == ArenaMarkerAligner.IsLbeOriginAnchorId(CurrentSidelineAnchor))
+                return;
+
+            sidelineCalib = new SidelineCameraCalibrationDto
+            {
+                backdropMode = sidelineCalib.backdropMode,
+                deviceIndex = sidelineCalib.deviceIndex,
+                hideVirtualRoom = sidelineCalib.hideVirtualRoom,
+            };
+            SetToast("场边机位需同步当前房间坐标系的标定", PracticeStage.Amber, 3.5f);
+        }
+
+        private void PushSidelineCalibrationToServer()
+        {
+            if (apiClient == null || string.IsNullOrEmpty(serverHost))
+                return;
+            int w = Mathf.Max(640, Screen.width);
+            int h = Mathf.Max(360, Screen.height);
+            string body = string.Format(
+                CultureInfo.InvariantCulture,
+                "{{\"method\":\"unity-sideline-ar\",\"width\":{0},\"height\":{1},\"unity\":{{\"posX\":{2:0.####},\"posY\":{3:0.####},\"posZ\":{4:0.####},\"pitch\":{5:0.##},\"yaw\":{6:0.##},\"roll\":{7:0.##},\"fov\":{8:0.##}}},\"roomCode\":\"{9}\",\"anchorId\":\"{10}\"}}",
+                w, h,
+                sidelineCalib.posX, sidelineCalib.posY, sidelineCalib.posZ,
+                sidelineCalib.pitch, sidelineCalib.yaw, sidelineCalib.roll,
+                Mathf.Clamp(sidelineCalib.fov, 20f, 115f),
+                EscapeJson(currentRoomCode ?? ""), EscapeJson(sidelineCalib.anchorId));
+            SendRestAsync(HttpMethod.Post, "/api/sideline/calibration", body, "已保存场边 AR 机位并同步至服务器");
+        }
+
+        private void PullSidelineCalibrationFromServer(bool quietIfEmpty)
+        {
+            if (apiClient == null || string.IsNullOrEmpty(serverHost))
+                return;
+            string roomCode = currentRoomCode;
+            string url = $"http://{serverHost}:{serverHttpPort}/api/sideline/calibration";
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using (HttpResponseMessage resp = await apiClient.GetAsync(url).ConfigureAwait(false))
+                    {
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            if (!quietIfEmpty)
+                            {
+                                pendingRestActions.Enqueue(new PendingRestUiAction
+                                {
+                                    ToastMsg = $"同步标定失败 HTTP {(int)resp.StatusCode}",
+                                    ToastColor = PracticeStage.Amber,
+                                    ToastDuration = 2.4f
+                                });
+                            }
+                            return;
+                        }
+                        string text = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        ServerSidelineCalibrationResponseDto parsed = JsonUtility.FromJson<ServerSidelineCalibrationResponseDto>(text);
+                        ServerSidelineCalibrationEntryDto cal = parsed != null ? parsed.calibration : null;
+                        ServerSidelineUnityPoseDto u = cal != null ? cal.unity : null;
+                        if (u == null || float.IsNaN(u.posX) || float.IsInfinity(u.posX) || float.IsNaN(u.fov) || float.IsInfinity(u.fov) || u.fov < 15f)
+                        {
+                            if (!quietIfEmpty)
+                            {
+                                pendingRestActions.Enqueue(new PendingRestUiAction
+                                {
+                                    ToastMsg = "服务器暂无 YOLO 标定结果（请先在网页端运行 8 秒 YOLO 自动标定）",
+                                    ToastColor = PracticeStage.Amber,
+                                    ToastDuration = 3.0f
+                                });
+                            }
+                            return;
+                        }
+
+                        string methodLabel = string.Equals(cal.method, "yolo-seg-markerless", StringComparison.OrdinalIgnoreCase)
+                            ? "YOLO 自动标定"
+                            : "服务器标定";
+                        string toast = $"已同步 {methodLabel} · POS({u.posX:0.00},{u.posY:0.00},{u.posZ:0.00}) FOV {u.fov:0.0}° (误差 {cal.rmsPx:0.1}px)";
+                        pendingRestActions.Enqueue(new PendingRestUiAction
+                        {
+                            OnMainThread = () =>
+                            {
+                                if (cameraMode != DirectorCameraMode.SidelineAR || currentRoomCode != roomCode)
+                                    return;
+                                if (currentSnapshot?.code != roomCode ||
+                                    ArenaMarkerAligner.IsLbeOriginAnchorId(cal.anchorId)
+                                        != ArenaMarkerAligner.IsLbeOriginAnchorId(CurrentSidelineAnchor))
+                                {
+                                    if (!quietIfEmpty)
+                                        SetToast("服务器暂无当前房间坐标系的场边标定", PracticeStage.Amber, 3f);
+                                    return;
+                                }
+                                sidelineCalib.anchorId = cal.anchorId ?? "";
+                                sidelineCalib.posX = Mathf.Clamp(u.posX, -20f, 20f);
+                                sidelineCalib.posY = Mathf.Clamp(u.posY, 0.1f, 12f);
+                                sidelineCalib.posZ = Mathf.Clamp(u.posZ, -20f, 20f);
+                                sidelineCalib.pitch = Mathf.Clamp(u.pitch, -75f, 75f);
+                                sidelineCalib.yaw = u.yaw;
+                                sidelineCalib.roll = Mathf.Clamp(u.roll, -35f, 35f);
+                                sidelineCalib.fov = Mathf.Clamp(u.fov, 20f, 115f);
+                                ApplySidelineBackdrop();
+                                SaveSidelineCalibration(pushToServer: false);
+                                SetToast(toast, PracticeStage.Cyan, 3.2f);
+                            }
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!quietIfEmpty)
+                    {
+                        pendingRestActions.Enqueue(new PendingRestUiAction
+                        {
+                            ToastMsg = $"同步标定异常: {ex.Message}",
+                            ToastColor = PracticeStage.Amber,
+                            ToastDuration = 2.6f
+                        });
+                    }
+                }
+            });
+        }
+
+        private void EnterSidelineArMode()
+        {
+            LoadSidelineCalibration();
+            CheckSidelineCalibrationFrame();
+            if (viewCam != null && !camStateSaved)
+            {
+                savedCamClearFlags = viewCam.clearFlags;
+                savedCamBgColor = viewCam.backgroundColor;
+                savedCamFov = viewCam.fieldOfView;
+                camStateSaved = true;
+            }
+            panelCollapsed = true;
+            ApplySidelineBackdrop();
+            PullSidelineCalibrationFromServer(quietIfEmpty: true);
+            SetToast("场边实景/OBS 叠层模式 · 右键+WASD微调对齐 · 滚轮调FOV · [H]隐藏UI", PracticeStage.Cyan, 3.5f);
+        }
+
+        private void RestoreSidelineEnvironment()
+        {
+            obsPureOutputHudHidden = false;
+            StopSidelineWebCam();
+            if (sidelineBackdropQuad != null)
+            {
+                Destroy(sidelineBackdropQuad);
+                sidelineBackdropQuad = null;
+            }
+            if (sidelineBackdropMat != null)
+            {
+                Destroy(sidelineBackdropMat);
+                sidelineBackdropMat = null;
+            }
+            SetVirtualStageHidden(false);
+            if (viewCam != null && camStateSaved)
+            {
+                viewCam.clearFlags = savedCamClearFlags;
+                viewCam.backgroundColor = savedCamBgColor;
+                viewCam.fieldOfView = savedCamFov;
+                camStateSaved = false;
+            }
+        }
+
+        private bool IsMonitorOwnedTransform(Transform tr)
+        {
+            if (tr == null)
+                return false;
+            foreach (MonitorPlayerSlot s in playerSlots.Values)
+            {
+                if (s == null) continue;
+                if ((s.Root != null && tr.IsChildOf(s.Root)) ||
+                    (s.ShieldVisual != null && tr.IsChildOf(s.ShieldVisual.transform)) ||
+                    (s.ArRoot != null && tr.IsChildOf(s.ArRoot)))
+                    return true;
+            }
+            foreach (MonitorOrbSlot o in orbSlots.Values)
+            {
+                if (o != null && o.Body != null && tr.IsChildOf(o.Body))
+                    return true;
+            }
+            foreach (MonitorImpactSlot im in impactSlots.Values)
+            {
+                if (im != null && im.Body != null && tr.IsChildOf(im.Body))
+                    return true;
+            }
+            return false;
+        }
+
+        private void SetVirtualStageHidden(bool hide)
+        {
+            if (!hide)
+            {
+                for (int i = 0; i < hiddenStageRenderers.Count; i++)
+                {
+                    if (hiddenStageRenderers[i] != null)
+                        hiddenStageRenderers[i].enabled = true;
+                }
+                hiddenStageRenderers.Clear();
+                return;
+            }
+            if (stage == null || stage.Root == null)
+                return;
+            SetVirtualStageHidden(false);
+            Renderer[] all = stage.Root.GetComponentsInChildren<Renderer>(includeInactive: false);
+            for (int i = 0; i < all.Length; i++)
+            {
+                Renderer r = all[i];
+                if (r == null || !r.enabled || IsMonitorOwnedTransform(r.transform))
+                    continue;
+                r.enabled = false;
+                hiddenStageRenderers.Add(r);
+            }
+        }
+
+        private void StopSidelineWebCam()
+        {
+            if (sidelineWebCam != null)
+            {
+                try
+                {
+                    if (sidelineWebCam.isPlaying)
+                        sidelineWebCam.Stop();
+                }
+                catch
+                {
+                }
+                Destroy(sidelineWebCam);
+                sidelineWebCam = null;
+            }
+            if (sidelineBackdropQuad != null)
+                sidelineBackdropQuad.SetActive(false);
+        }
+
+        private void StartSidelineWebCam()
+        {
+            StopSidelineWebCam();
+            WebCamDevice[] devices = WebCamTexture.devices;
+            if (devices == null || devices.Length == 0)
+            {
+                SetToast("未检测到本地 USB/HDMI 采集卡，请切换 OBS 绿幕模式或连接采集卡", PracticeStage.Amber, 3.0f);
+                return;
+            }
+            int idx = Mathf.Clamp(sidelineCalib.deviceIndex, 0, devices.Length - 1);
+            sidelineCalib.deviceIndex = idx;
+            try
+            {
+                sidelineWebCam = new WebCamTexture(devices[idx].name, 1920, 1080, 30);
+                sidelineWebCam.Play();
+                EnsureSidelineBackdropQuad();
+                if (sidelineBackdropMat != null)
+                    sidelineBackdropMat.mainTexture = sidelineWebCam;
+                if (sidelineBackdropQuad != null)
+                    sidelineBackdropQuad.SetActive(true);
+                SetToast($"已接入场边采集卡: {devices[idx].name}", PracticeStage.Cyan, 2.5f);
+            }
+            catch (Exception ex)
+            {
+                SetToast($"采集卡启动失败: {ex.Message}", PracticeStage.Amber, 3.0f);
+                StopSidelineWebCam();
+            }
+        }
+
+        private void EnsureSidelineBackdropQuad()
+        {
+            if (viewCam == null)
+                return;
+            if (sidelineBackdropQuad == null)
+            {
+                sidelineBackdropQuad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                sidelineBackdropQuad.name = "SidelineLiveCameraBackdrop";
+                Collider col = sidelineBackdropQuad.GetComponent<Collider>();
+                if (col != null)
+                    Destroy(col);
+                sidelineBackdropQuad.transform.SetParent(viewCam.transform, false);
+                Shader unlit = Shader.Find("Unlit/Texture") ?? Shader.Find("Sprites/Default");
+                if (unlit != null)
+                {
+                    sidelineBackdropMat = new Material(unlit);
+                    MeshRenderer mr = sidelineBackdropQuad.GetComponent<MeshRenderer>();
+                    if (mr != null)
+                    {
+                        mr.sharedMaterial = sidelineBackdropMat;
+                        mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                        mr.receiveShadows = false;
+                    }
+                }
+            }
+            UpdateSidelineBackdropQuadTransform();
+        }
+
+        private void UpdateSidelineBackdropQuadTransform()
+        {
+            if (sidelineBackdropQuad == null || !sidelineBackdropQuad.activeSelf || viewCam == null)
+                return;
+            float dist = Mathf.Clamp(viewCam.farClipPlane * 0.90f, 12f, 90f);
+            float h = 2f * dist * Mathf.Tan(viewCam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float w = h * Mathf.Max(0.5f, viewCam.aspect);
+            sidelineBackdropQuad.transform.localPosition = new Vector3(0f, 0f, dist);
+            sidelineBackdropQuad.transform.localRotation = Quaternion.identity;
+            sidelineBackdropQuad.transform.localScale = new Vector3(w, h, 1f);
+        }
+
+        private void ApplySidelineBackdrop()
+        {
+            if (viewCam == null)
+                return;
+            SidelineBackdropMode mode = (SidelineBackdropMode)Mathf.Clamp(sidelineCalib.backdropMode, 0, 3);
+            viewCam.clearFlags = CameraClearFlags.SolidColor;
+            viewCam.fieldOfView = Mathf.Clamp(sidelineCalib.fov, 25f, 105f);
+
+            if (mode == SidelineBackdropMode.LiveCamera)
+            {
+                viewCam.backgroundColor = Color.black;
+                StartSidelineWebCam();
+            }
+            else
+            {
+                StopSidelineWebCam();
+                if (mode == SidelineBackdropMode.ChromaGreen)
+                    viewCam.backgroundColor = new Color(0f, 1f, 0f, 1f);
+                else if (mode == SidelineBackdropMode.ChromaBlue)
+                    viewCam.backgroundColor = new Color(0f, 0f, 1f, 1f);
+                else
+                    viewCam.backgroundColor = PracticeStage.Obsidian;
+            }
+
+            SetVirtualStageHidden(mode != SidelineBackdropMode.DarkVirtual && sidelineCalib.hideVirtualRoom);
+        }
+
+        private void UpdateSidelineArCamera(float deltaTime)
+        {
+            if (Application.isFocused && !obsPureOutputHudHidden)
+            {
+                bool allowDrag = Input.GetMouseButton(1) && (panelCollapsed || !IsMouseOverPanel());
+                if (allowDrag)
+                {
+                    sidelineCalib.yaw += Input.GetAxis("Mouse X") * 1.4f;
+                    sidelineCalib.pitch = Mathf.Clamp(sidelineCalib.pitch - Input.GetAxis("Mouse Y") * 1.2f, -65f, 65f);
+                }
+                float scroll = Input.mouseScrollDelta.y;
+                if (Mathf.Abs(scroll) > 0.01f && (panelCollapsed || !IsMouseOverPanel()))
+                {
+                    sidelineCalib.fov = Mathf.Clamp(sidelineCalib.fov - scroll * 1.5f, 25f, 105f);
+                }
+                if (GUIUtility.keyboardControl == 0)
+                {
+                    Quaternion rot = Quaternion.Euler(sidelineCalib.pitch, sidelineCalib.yaw, sidelineCalib.roll);
+                    Vector3 fwd = rot * Vector3.forward;
+                    Vector3 right = rot * Vector3.right;
+                    float moveX = (Input.GetKey(KeyCode.D) ? 1f : 0f) - (Input.GetKey(KeyCode.A) ? 1f : 0f);
+                    float moveZ = (Input.GetKey(KeyCode.W) ? 1f : 0f) - (Input.GetKey(KeyCode.S) ? 1f : 0f);
+                    float moveY = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+                    Vector3 delta = fwd * moveZ + right * moveX + Vector3.up * moveY;
+                    if (delta.sqrMagnitude > 1e-6f)
+                    {
+                        float spd = (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) ? 2.5f : 0.65f;
+                        sidelineCalib.posX = Mathf.Clamp(sidelineCalib.posX + delta.x * spd * deltaTime, -10f, 10f);
+                        sidelineCalib.posY = Mathf.Clamp(sidelineCalib.posY + delta.y * spd * deltaTime, 0.2f, 6.5f);
+                        sidelineCalib.posZ = Mathf.Clamp(sidelineCalib.posZ + delta.z * spd * deltaTime, -8f, 11f);
+                    }
+                }
+            }
+
+            Vector3 localPos = new Vector3(sidelineCalib.posX, sidelineCalib.posY, sidelineCalib.posZ);
+            viewCam.transform.position = stage.Root.TransformPoint(localPos);
+            viewCam.transform.rotation = stage.Root.rotation * Quaternion.Euler(sidelineCalib.pitch, sidelineCalib.yaw, sidelineCalib.roll);
+            viewCam.fieldOfView = Mathf.Clamp(sidelineCalib.fov, 25f, 105f);
+            UpdateSidelineBackdropQuadTransform();
+        }
+
         private void UpdateFreeCruiseAutoLock()
         {
             autoLockedPlayerId = "";
@@ -1098,17 +1705,39 @@ namespace PicoArena
 
         private void PollVisibleFpvFrames()
         {
-            if (Time.unscaledTime < nextFpvPollAt)
-                return;
-            nextFpvPollAt = Time.unscaledTime + 0.08f;
+            float now = Time.unscaledTime;
+            bool watchingSingle = cameraMode == DirectorCameraMode.PlayerFpv && !string.IsNullOrEmpty(selectedPlayerId);
+            bool watchingWall = cameraMode == DirectorCameraMode.MultiWall;
 
-            if (cameraMode == DirectorCameraMode.PlayerFpv && !string.IsNullOrEmpty(selectedPlayerId))
+            if (!watchingSingle && !watchingWall)
             {
-                RequestFpvFrame(selectedPlayerId);
+                if (!string.IsNullOrEmpty(lastFpvWatchKey))
+                {
+                    lastFpvWatchKey = "";
+                    PostFpvWatchAsync(Array.Empty<string>(), 0);
+                }
+                return;
             }
-            else if (cameraMode == DirectorCameraMode.MultiWall)
+
+            float pollInterval = watchingSingle ? 0.10f : 0.20f;
+            if (now < nextFpvPollAt)
+                return;
+            nextFpvPollAt = now + pollInterval;
+
+            if (watchingSingle)
             {
-                int polled = 0;
+                string key = $"2:{selectedPlayerId}";
+                if (key != lastFpvWatchKey || now >= nextFpvWatchPushAt)
+                {
+                    lastFpvWatchKey = key;
+                    nextFpvWatchPushAt = now + 2.5f;
+                    PostFpvWatchAsync(new[] { selectedPlayerId }, 2);
+                }
+                RequestFpvFrame(selectedPlayerId, isWall: false);
+            }
+            else if (watchingWall)
+            {
+                var ids = new List<string>(6);
                 var polledIds = new HashSet<string>(StringComparer.Ordinal);
                 if (currentSnapshot != null && currentSnapshot.players != null)
                 {
@@ -1116,28 +1745,65 @@ namespace PicoArena
                     for (int i = 0; i < count; i++)
                     {
                         SpectatorPlayerDto p = currentSnapshot.players[i];
-                        if (p != null && !string.IsNullOrEmpty(p.id) && p.hasFpv && polledIds.Add(p.id))
+                        if (p != null && !p.isBot && !string.IsNullOrEmpty(p.id) && polledIds.Add(p.id))
                         {
-                            RequestFpvFrame(p.id);
-                            polled++;
+                            ids.Add(p.id);
+                            RequestFpvFrame(p.id, isWall: true);
                         }
                     }
                 }
-                for (int i = 0; i < devicesList.Count && polled < 6; i++)
+                for (int i = 0; i < devicesList.Count && ids.Count < 6; i++)
                 {
                     DeviceInfoDto d = devicesList[i];
-                    if (d != null && !string.IsNullOrEmpty(d.id) && d.hasFpv && polledIds.Add(d.id))
+                    if (d != null && d.role != "director" && !string.IsNullOrEmpty(d.id) && polledIds.Add(d.id))
                     {
-                        RequestFpvFrame(d.id);
-                        polled++;
+                        ids.Add(d.id);
+                        RequestFpvFrame(d.id, isWall: true);
                     }
+                }
+                string key = $"1:{string.Join(",", ids)}";
+                if (key != lastFpvWatchKey || now >= nextFpvWatchPushAt)
+                {
+                    lastFpvWatchKey = key;
+                    nextFpvWatchPushAt = now + 2.5f;
+                    PostFpvWatchAsync(ids.ToArray(), ids.Count > 0 ? 1 : 0);
                 }
             }
         }
 
-        private void RequestFpvFrame(string clientId)
+        private void PostFpvWatchAsync(string[] ids, int level)
         {
-            if (string.IsNullOrEmpty(clientId) || apiClient == null || destroyed)
+            HttpClient client = fpvClient ?? apiClient;
+            if (client == null || destroyed)
+                return;
+            var sb = new StringBuilder("{\"ids\":[");
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(EscapeJson(ids[i])).Append('"');
+            }
+            sb.Append("],\"level\":").Append(level).Append(",\"exclusive\":true}");
+            string json = sb.ToString();
+            string url = $"http://{serverHost}:{serverHttpPort}/api/fpv-watch";
+            Task.Run(async () =>
+            {
+                try
+                {
+                    using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                    using (HttpResponseMessage _ = await client.PostAsync(url, content).ConfigureAwait(false))
+                    {
+                    }
+                }
+                catch
+                {
+                }
+            });
+        }
+
+        private void RequestFpvFrame(string clientId, bool isWall)
+        {
+            HttpClient client = fpvClient ?? apiClient;
+            if (string.IsNullOrEmpty(clientId) || client == null || destroyed)
                 return;
             if (!fpvTextures.TryGetValue(clientId, out FpvTextureEntry entry))
             {
@@ -1148,18 +1814,37 @@ namespace PicoArena
                 return;
 
             entry.InFlight = true;
-            string url = $"http://{serverHost}:{serverHttpPort}/api/fpv/{Uri.EscapeDataString(clientId)}.jpg";
+            string etagSnapshot = entry.LastEtag;
+            string suffix = isWall ? ".jpg?wall=1" : ".jpg";
+            string url = $"http://{serverHost}:{serverHttpPort}/api/fpv/{Uri.EscapeDataString(clientId)}{suffix}";
             Task.Run(async () =>
             {
                 try
                 {
-                    using (HttpResponseMessage resp = await apiClient.GetAsync(url).ConfigureAwait(false))
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, url))
                     {
-                        if (resp.IsSuccessStatusCode)
+                        if (!string.IsNullOrEmpty(etagSnapshot))
+                            req.Headers.TryAddWithoutValidation("If-None-Match", etagSnapshot);
+                        using (HttpResponseMessage resp = await client.SendAsync(req).ConfigureAwait(false))
                         {
-                            byte[] bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                            if (bytes != null && bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
-                                completedFpvFetches.Enqueue(new FpvFetchResult { ClientId = clientId, Jpeg = bytes });
+                            if (resp.StatusCode == System.Net.HttpStatusCode.NotModified)
+                            {
+                                completedFpvFetches.Enqueue(new FpvFetchResult { ClientId = clientId, NotModified = true });
+                            }
+                            else if (resp.IsSuccessStatusCode)
+                            {
+                                string nextEtag = resp.Headers.ETag != null ? resp.Headers.ETag.Tag : null;
+                                byte[] bytes = await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                                if (bytes != null && bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+                                {
+                                    completedFpvFetches.Enqueue(new FpvFetchResult
+                                    {
+                                        ClientId = clientId,
+                                        Jpeg = bytes,
+                                        Etag = nextEtag
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1182,16 +1867,27 @@ namespace PicoArena
                     entry = new FpvTextureEntry();
                     fpvTextures[res.ClientId] = entry;
                 }
+                if (res.NotModified)
+                {
+                    entry.UpdatedAt = Time.unscaledTime;
+                    continue;
+                }
                 if (entry.Tex == null)
                     entry.Tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 if (entry.Tex.LoadImage(res.Jpeg, false))
+                {
                     entry.UpdatedAt = Time.unscaledTime;
+                    if (!string.IsNullOrEmpty(res.Etag))
+                        entry.LastEtag = res.Etag;
+                }
             }
         }
 
         private void OnGUI()
         {
-            if (!active || stage == null || Screen.width <= 0 || Screen.height <= 0)
+            if (!desktopControls || !active || stage == null || Screen.width <= 0 || Screen.height <= 0)
+                return;
+            if (obsPureOutputHudHidden)
                 return;
 
             EnsureGuiStyles();
@@ -1213,6 +1909,10 @@ namespace PicoArena
             // 3. Player FPV PIP / Fullscreen (Mode 2)
             if (cameraMode == DirectorCameraMode.PlayerFpv)
                 DrawPlayerFpvOverlay(LayoutWidth, height);
+
+            // 3b. Sideline Real Camera / OBS Key Controls (Mode 5)
+            if (cameraMode == DirectorCameraMode.SidelineAR)
+                DrawSidelineArOverlay(LayoutWidth, height);
 
             // 4. Top Match Scoreboard Bar
             DrawTopMatchHeader(LayoutWidth);
@@ -1257,11 +1957,12 @@ namespace PicoArena
             string modeName = cameraMode == DirectorCameraMode.FreeCruise ? "1:自由AR寻像"
                 : cameraMode == DirectorCameraMode.PlayerFpv ? "2:选手第一视角"
                 : cameraMode == DirectorCameraMode.OverShoulder ? "3:越肩追随"
-                : "4:多视角监控墙";
-            Label(new Rect(left + 14, 50, 460, 20), $"视角：{modeName}  |  设备 {devicesList.Count}  |  [1-4/Tab]切视角  [ / ]换选手  [Esc]退出", smallStyle, Muted);
+                : cameraMode == DirectorCameraMode.MultiWall ? "4:多视角监控墙"
+                : "5:场边实景/OBS叠层";
+            Label(new Rect(left + 14, 50, 480, 20), $"视角：{modeName}  |  设备 {devicesList.Count}  |  [1-5/Tab]切视角  [H]纯净输出  [Esc]退出", smallStyle, Muted);
 
             // Quick camera mode buttons on right side of header
-            float bx = left + w - 416f;
+            float bx = left + w - 498f;
             if (DrawPillButton(new Rect(bx, 28, 76, 36), "1自由", cameraMode == DirectorCameraMode.FreeCruise))
                 SetCameraMode(DirectorCameraMode.FreeCruise);
             if (DrawPillButton(new Rect(bx + 82, 28, 76, 36), "2视角", cameraMode == DirectorCameraMode.PlayerFpv))
@@ -1270,8 +1971,81 @@ namespace PicoArena
                 SetCameraMode(DirectorCameraMode.OverShoulder);
             if (DrawPillButton(new Rect(bx + 246, 28, 76, 36), "4多屏", cameraMode == DirectorCameraMode.MultiWall))
                 SetCameraMode(DirectorCameraMode.MultiWall);
-            if (GUI.Button(new Rect(bx + 328, 28, 76, 36), "返回菜单", buttonStyle))
+            if (DrawPillButton(new Rect(bx + 328, 28, 76, 36), "5实景", cameraMode == DirectorCameraMode.SidelineAR))
+                SetCameraMode(DirectorCameraMode.SidelineAR);
+            if (GUI.Button(new Rect(bx + 410, 28, 76, 36), "返回菜单", buttonStyle))
                 onExitRequested?.Invoke();
+        }
+
+        private void DrawSidelineArOverlay(float layoutWidth, float height)
+        {
+            float barW = 1044f;
+            float barH = 92f;
+            float x = (layoutWidth - barW) * 0.5f;
+            float y = height - barH - 18f;
+            Fill(new Rect(x, y, barW, barH), Ink);
+            Fill(new Rect(x, y, barW, 2f), PracticeStage.Gold);
+
+            SidelineBackdropMode curMode = (SidelineBackdropMode)Mathf.Clamp(sidelineCalib.backdropMode, 0, 3);
+            string camLabel = sidelineWebCam != null ? sidelineWebCam.deviceName : "未开启采集卡";
+            Label(new Rect(x + 14, y + 8, barW - 28, 22),
+                $"场边第三视角 MR / OBS 叠层  |  POS({sidelineCalib.posX:0.00}, {sidelineCalib.posY:0.00}, {sidelineCalib.posZ:0.00})  YAW {sidelineCalib.yaw:0.0}°  PIT {sidelineCalib.pitch:0.0}°  FOV {sidelineCalib.fov:0.0}°  |  {camLabel}",
+                smallStyle, Color.white);
+
+            float bx = x + 14f;
+            float by = y + 38f;
+            if (DrawPillButton(new Rect(bx, by, 96, 38), "实景采集卡", curMode == SidelineBackdropMode.LiveCamera))
+            {
+                sidelineCalib.backdropMode = (int)SidelineBackdropMode.LiveCamera;
+                ApplySidelineBackdrop();
+            }
+            if (DrawPillButton(new Rect(bx + 102, by, 96, 38), "OBS 绿幕", curMode == SidelineBackdropMode.ChromaGreen))
+            {
+                sidelineCalib.backdropMode = (int)SidelineBackdropMode.ChromaGreen;
+                ApplySidelineBackdrop();
+            }
+            if (DrawPillButton(new Rect(bx + 204, by, 96, 38), "OBS 蓝幕", curMode == SidelineBackdropMode.ChromaBlue))
+            {
+                sidelineCalib.backdropMode = (int)SidelineBackdropMode.ChromaBlue;
+                ApplySidelineBackdrop();
+            }
+            if (DrawPillButton(new Rect(bx + 306, by, 90, 38), "暗场虚拟", curMode == SidelineBackdropMode.DarkVirtual))
+            {
+                sidelineCalib.backdropMode = (int)SidelineBackdropMode.DarkVirtual;
+                ApplySidelineBackdrop();
+            }
+            if (GUI.Button(new Rect(bx + 404, by, 92, 38), "切换采集卡", buttonStyle))
+            {
+                WebCamDevice[] devs = WebCamTexture.devices;
+                if (devs != null && devs.Length > 0)
+                    sidelineCalib.deviceIndex = (sidelineCalib.deviceIndex + 1) % devs.Length;
+                sidelineCalib.backdropMode = (int)SidelineBackdropMode.LiveCamera;
+                ApplySidelineBackdrop();
+            }
+            if (DrawPillButton(new Rect(bx + 502, by, 92, 38), sidelineCalib.hideVirtualRoom ? "已隐场馆" : "显示场馆", sidelineCalib.hideVirtualRoom))
+            {
+                sidelineCalib.hideVirtualRoom = !sidelineCalib.hideVirtualRoom;
+                ApplySidelineBackdrop();
+            }
+            if (GUI.Button(new Rect(bx + 600, by, 118, 38), "同步YOLO标定", buttonStyle))
+            {
+                PullSidelineCalibrationFromServer(quietIfEmpty: false);
+            }
+            if (GUI.Button(new Rect(bx + 724, by, 84, 38), "保存标定", buttonStyle))
+            {
+                SaveSidelineCalibration();
+            }
+            if (GUI.Button(new Rect(bx + 814, by, 84, 38), "复位机位", buttonStyle))
+            {
+                int keepMode = sidelineCalib.backdropMode;
+                int keepDev = sidelineCalib.deviceIndex;
+                sidelineCalib = new SidelineCameraCalibrationDto { backdropMode = keepMode, deviceIndex = keepDev };
+                ApplySidelineBackdrop();
+            }
+            if (GUI.Button(new Rect(bx + 904, by, 112, 38), "纯净输出 [H]", buttonStyle))
+            {
+                obsPureOutputHudHidden = true;
+            }
         }
 
         private void DrawFreeCruiseArReticle(float layoutWidth, float height, float scale)
@@ -1280,7 +2054,7 @@ namespace PicoArena
             float cy = height * 0.5f;
             MonitorPlayerSlot lockedSlot = null;
             bool hasLock = !string.IsNullOrEmpty(autoLockedPlayerId) && playerSlots.TryGetValue(autoLockedPlayerId, out lockedSlot) && lockedSlot.LatestDto != null;
-            Color retCol = hasLock ? PracticeStage.Gold : new Color(0.38f, 0.96f, 0.88f, 0.72f);
+            Color retCol = hasLock ? PracticeStage.Gold : PracticeStage.WithAlpha(PracticeStage.Cyan, 0.72f);
 
             Fill(new Rect(cx - 14, cy - 1, 8, 2), retCol);
             Fill(new Rect(cx + 6, cy - 1, 8, 2), retCol);
@@ -1318,7 +2092,13 @@ namespace PicoArena
         private void DrawPlayerFpvOverlay(float layoutWidth, float height)
         {
             SpectatorPlayerDto sel = FindPlayerDto(selectedPlayerId);
-            string title = sel != null ? $"{sel.name} ({(sel.team == 0 ? "蓝队" : "红队")}) · HP {sel.petals}/{sel.maxPetals}" : "无选手";
+            DeviceInfoDto selDev = null;
+            if (!string.IsNullOrEmpty(selectedPlayerId))
+                deviceById.TryGetValue(selectedPlayerId, out selDev);
+
+            string title = sel != null
+                ? $"{sel.name} ({(sel.team == 0 ? "蓝队" : "红队")}) · HP {sel.petals}/{sel.maxPetals}"
+                : (selDev != null ? $"{selDev.name} [{selDev.device}] · {selDev.appState}" : "无选手");
             FpvTextureEntry entry = null;
             bool hasLiveTex = !string.IsNullOrEmpty(selectedPlayerId) &&
                               fpvTextures.TryGetValue(selectedPlayerId, out entry) &&
@@ -1333,8 +2113,8 @@ namespace PicoArena
                 float h = height - top - 24f;
                 Fill(new Rect(left, top, w, h), Ink);
                 GUI.DrawTexture(new Rect(left + 6, top + 34, w - 12, h - 40), entry.Tex, ScaleMode.ScaleToFit);
-                Label(new Rect(left + 12, top + 6, 480, 22), $"真实第一视角图传 · {title}", bodyStyle, PracticeStage.Gold);
-                if (GUI.Button(new Rect(left + w - 130, top + 4, 120, 26), "退出全屏 [F]", buttonStyle))
+                Label(new Rect(left + 12, top + 6, 520, 22), $"VR 相机 MR 第一视角 · {title}", bodyStyle, PracticeStage.Gold);
+                if (GUI.Button(new Rect(left + w - 130, top + 4, 120, 26), "画中画模式 [F]", buttonStyle))
                     fpvFullscreen = false;
                 return;
             }
@@ -1352,7 +2132,7 @@ namespace PicoArena
             if (hasLiveTex)
                 GUI.DrawTexture(new Rect(pipX + 8, pipY + 30, pipW - 16, pipH - 38), entry.Tex, ScaleMode.ScaleToFit);
             else
-                Label(new Rect(pipX + 20, pipY + 100, pipW - 40, 44), "正在以 3D 选手头显位姿实时跟随\n（等待客户端上传 /api/fpv 画面）", smallStyle, Muted);
+                Label(new Rect(pipX + 20, pipY + 100, pipW - 40, 44), "正在以 3D 选手头显位姿实时跟随\n（等待头显上传 /api/fpv 相机画面）", smallStyle, Muted);
         }
 
         private void DrawMultiViewWall(float layoutWidth, float height)
@@ -1363,18 +2143,47 @@ namespace PicoArena
             float areaH = height - top - 20f;
 
             Fill(new Rect(left, top, areaW, areaH), InkSoft);
-            SpectatorPlayerDto[] players = currentSnapshot != null && currentSnapshot.players != null
-                ? currentSnapshot.players
-                : Array.Empty<SpectatorPlayerDto>();
+            var feedIds = new List<string>(6);
+            var feedTitles = new List<string>(6);
+            var feedAccents = new List<Color>(6);
+            var feedNotes = new List<string>(6);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
 
-            if (players.Length == 0)
+            if (currentSnapshot != null && currentSnapshot.players != null)
             {
-                Label(new Rect(left + 30, top + 40, 400, 30), "当前房间暂无选手，可在左侧添加 AI 演示或等待头显加入。", bodyStyle, PracticeStage.Amber);
+                for (int i = 0; i < currentSnapshot.players.Length && feedIds.Count < 6; i++)
+                {
+                    SpectatorPlayerDto p = currentSnapshot.players[i];
+                    if (p == null || string.IsNullOrEmpty(p.id) || !seen.Add(p.id))
+                        continue;
+                    bool selected = p.id == selectedPlayerId;
+                    feedIds.Add(p.id);
+                    feedTitles.Add($"{p.name} ({(p.team == 0 ? "蓝" : "红")}) · HP {p.petals}/{p.maxPetals} · KO {p.ko}");
+                    feedAccents.Add(selected ? PracticeStage.Gold : (p.team == 0 ? PracticeStage.Cyan : PracticeStage.Crimson));
+                    feedNotes.Add(p.isBot ? "AI 虚拟选手（无相机推流）" : (p.hasFpv ? "正在拉取 VR 相机画面..." : "等待头显上传相机画面..."));
+                }
+            }
+
+            for (int i = 0; i < devicesList.Count && feedIds.Count < 6; i++)
+            {
+                DeviceInfoDto d = devicesList[i];
+                if (d == null || string.IsNullOrEmpty(d.id) || d.role == "director" || !d.hasFpv || !seen.Add(d.id))
+                    continue;
+                bool selected = d.id == selectedPlayerId;
+                feedIds.Add(d.id);
+                feedTitles.Add($"{d.name} [{d.device}] · {d.appState}");
+                feedAccents.Add(selected ? PracticeStage.Gold : PracticeStage.Cyan);
+                feedNotes.Add("正在拉取 VR 相机画面...");
+            }
+
+            if (feedIds.Count == 0)
+            {
+                Label(new Rect(left + 30, top + 40, 480, 30), "当前暂无在线选手或 VR 相机推流，可在左侧添加 AI 演示或启动 PICO 头显。", bodyStyle, PracticeStage.Amber);
                 return;
             }
 
-            int count = Mathf.Min(6, players.Length);
-            int cols = count <= 4 ? 2 : 3;
+            int count = feedIds.Count;
+            int cols = count <= 1 ? 1 : (count <= 4 ? 2 : 3);
             int rows = Mathf.CeilToInt(count / (float)cols);
             float pad = 12f;
             float cellW = (areaW - pad * (cols + 1)) / cols;
@@ -1382,33 +2191,31 @@ namespace PicoArena
 
             for (int i = 0; i < count; i++)
             {
-                SpectatorPlayerDto p = players[i];
+                string id = feedIds[i];
                 int c = i % cols;
                 int r = i / cols;
                 float x = left + pad + c * (cellW + pad);
                 float y = top + pad + r * (cellH + pad);
-                bool selected = p.id == selectedPlayerId;
-                Color accent = selected ? PracticeStage.Gold : (p.team == 0 ? PracticeStage.Cyan : PracticeStage.Crimson);
+                Color accent = feedAccents[i];
 
                 Fill(new Rect(x, y, cellW, cellH), Ink);
                 Fill(new Rect(x, y, cellW, 3), accent);
-                Label(new Rect(x + 10, y + 8, cellW - 96, 20), $"{p.name} ({(p.team == 0 ? "蓝" : "红")}) · HP {p.petals}/{p.maxPetals} · KO {p.ko}", smallStyle, accent);
+                Label(new Rect(x + 10, y + 8, cellW - 96, 20), feedTitles[i], smallStyle, accent);
                 if (GUI.Button(new Rect(x + cellW - 84, y + 6, 76, 22), "切入视角", buttonStyle))
                 {
-                    selectedPlayerId = p.id;
+                    selectedPlayerId = id;
                     SetCameraMode(DirectorCameraMode.PlayerFpv);
                 }
 
                 Rect imgRect = new Rect(x + 8, y + 32, cellW - 16, cellH - 40);
-                if (fpvTextures.TryGetValue(p.id, out FpvTextureEntry entry) && entry.Tex != null && Time.unscaledTime - entry.UpdatedAt <= 4.0f)
+                if (fpvTextures.TryGetValue(id, out FpvTextureEntry entry) && entry.Tex != null && Time.unscaledTime - entry.UpdatedAt <= 4.0f)
                 {
                     GUI.DrawTexture(imgRect, entry.Tex, ScaleMode.ScaleToFit);
                 }
                 else
                 {
-                    Fill(imgRect, new Color32(14, 28, 46, 255));
-                    string note = p.isBot ? "AI 虚拟选手（无 FPV 推流）" : (p.hasFpv ? "正在拉取 FPV..." : "等待头显上传 FPV...");
-                    Label(new Rect(imgRect.x + 14, imgRect.y + imgRect.height * 0.42f, imgRect.width - 28, 28), note, smallStyle, Muted);
+                    Fill(imgRect, PracticeStage.Obsidian);
+                    Label(new Rect(imgRect.x + 14, imgRect.y + imgRect.height * 0.42f, imgRect.width - 28, 28), feedNotes[i], smallStyle, Muted);
                 }
             }
         }
@@ -1450,10 +2257,7 @@ namespace PicoArena
                 MonitorRoomEntryDto r = roomsList[i];
                 string cap = r.code == currentRoomCode ? $"★#{r.code}({r.count})" : $"#{r.code}({r.count})";
                 if (GUILayout.Button(cap, buttonStyle))
-                {
-                    currentRoomCode = r.code;
-                    RestartBackgroundLoops();
-                }
+                    SelectRoom(r.code);
             }
             GUILayout.EndHorizontal();
 
@@ -1469,7 +2273,7 @@ namespace PicoArena
                 PostCreateRoom();
             GUILayout.EndHorizontal();
 
-            DrawStepperRow("血量花瓣", ref rulePetals, 1, 8, "格");
+            DrawStepperRow("护翼血量", ref rulePetals, 1, 8, "格");
             DrawStepperRow("护盾耐久", ref ruleShield, 1, 6, "格");
             DrawStepperRow("对局时长", ref ruleDuration, 30, 180, "秒", 10);
             DrawStepperRow("能量球速", ref ruleOrbSpeed, 8, 24, "m/s", 2);
@@ -1506,7 +2310,7 @@ namespace PicoArena
                     string teamTag = p.team == 0 ? "蓝" : "红";
                     string fpvTag = p.hasFpv ? "[FPV]" : "";
                     GUILayout.BeginHorizontal();
-                    if (GUILayout.Button($"{prefix}[{teamTag}] {p.name} ({p.petals}♥/{p.ko}KO){fpvTag}", buttonStyle))
+                    if (GUILayout.Button($"{prefix}[{teamTag}] {p.name} ({p.petals}翼/{p.ko}KO){fpvTag}", buttonStyle))
                     {
                         selectedPlayerId = p.id;
                         if (cameraMode == DirectorCameraMode.MultiWall)
@@ -1528,7 +2332,17 @@ namespace PicoArena
                 string roomStr = string.IsNullOrEmpty(d.roomCode) ? "未进房" : $"#{d.roomCode}";
                 string anchorStr = d.anchorLocated ? "锚定" : "未锚";
                 string roleStr = d.role == "director" ? "导播" : d.device;
-                GUILayout.Label($"• {d.name} [{roleStr}] {d.ip} · {d.appState} · {roomStr} · {anchorStr} · {d.fps:0}fps", smallStyle);
+                string wifiStr = !string.IsNullOrEmpty(d.wifiBand) ? $" · {d.wifiBand}/{d.wifiRssi}dBm" : "";
+                string rttStr = d.rttMs > 0f ? $" · {d.rttMs:0}ms" : "";
+                string castStr = d.castMode == "webrtc" ? " · WebRTC" : "";
+                GUILayout.BeginHorizontal();
+                GUILayout.Label($"• {d.name} [{roleStr}] {d.ip} · {roomStr} · {anchorStr} · {d.fps:0}fps{rttStr}{wifiStr}{castStr}", smallStyle);
+                if (d.hasFpv && d.role != "director" && GUILayout.Button("看相机", buttonStyle, GUILayout.Width(54)))
+                {
+                    selectedPlayerId = d.id;
+                    SetCameraMode(DirectorCameraMode.PlayerFpv);
+                }
+                GUILayout.EndHorizontal();
             }
 
             GUILayout.EndScrollView();
@@ -1663,6 +2477,7 @@ namespace PicoArena
         {
             while (pendingRestActions.TryDequeue(out PendingRestUiAction action))
             {
+                action.OnMainThread?.Invoke();
                 if (!string.IsNullOrEmpty(action.SwitchToRoom))
                 {
                     currentRoomCode = action.SwitchToRoom;
@@ -1695,7 +2510,7 @@ namespace PicoArena
             Transform root = stage.CreateHumanoidVisual(stage.Root, isRed, maxPetals,
                 out MeshRenderer core, out Transform petalRing, out GameObject[] petals);
             root.name = $"Monitor_{p.name}";
-            GameObject shield = stage.CreateShieldVisual(stage.Root);
+            GameObject shield = stage.CreateShieldVisual(stage.Root, isRed);
 
             var arRoot = new GameObject($"MonitorAR_{p.name}").transform;
             arRoot.SetParent(stage.Root, false);
@@ -1855,11 +2670,13 @@ namespace PicoArena
         {
             destroyed = true;
             active = false;
+            RestoreSidelineEnvironment();
             StopBackgroundLoops();
             ClearAll3DVisuals();
             ClearFpvTextures();
             while (pendingRestActions.TryDequeue(out _)) { }
             try { apiClient?.Dispose(); } catch { }
+            try { fpvClient?.Dispose(); } catch { }
             try { sseClient?.Dispose(); } catch { }
             if (arLineMaterial)
             {
@@ -1872,6 +2689,7 @@ namespace PicoArena
         {
             internal Texture2D Tex;
             internal float UpdatedAt = float.NegativeInfinity;
+            internal string LastEtag;
             internal volatile bool InFlight;
         }
 
@@ -1879,6 +2697,8 @@ namespace PicoArena
         {
             internal string ClientId;
             internal byte[] Jpeg;
+            internal string Etag;
+            internal bool NotModified;
         }
 
         private struct PendingRestUiAction
@@ -1887,6 +2707,7 @@ namespace PicoArena
             internal Color ToastColor;
             internal float ToastDuration;
             internal string SwitchToRoom;
+            internal Action OnMainThread;
         }
 
         private sealed class MonitorOrbSlot

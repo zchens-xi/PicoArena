@@ -2,7 +2,8 @@
   "name": "PicoArena",
   "rootNamespace": "PicoArena",
   "references": [
-    "Unity.XR.PICO"
+    "Unity.XR.PICO",
+    "PICO.TobSupport"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],

@@ -135,6 +135,11 @@ namespace PicoArena
         private Component ownedSpatializerContext;
 #endif
 
+        private readonly AudioClip drawCue;
+        private readonly AudioClip parryCue;
+        private readonly AudioClip boundaryCue;
+        private readonly AudioClip crossfireCue, guardianCue, teammateCue;
+
         public ArenaAudio(Transform host)
         {
             this.host = host;
@@ -176,15 +181,23 @@ namespace PicoArena
             chargeHumSource = chargeLoopGo.AddComponent<AudioSource>();
             Configure3DSource(chargeHumSource, rolloff, 0.10f, true);
 
-            // Dedicated 2D sources on host for non-positional UI, music pulse, and voice stingers
-            GameObject hostGo = host ? host.gameObject : poolRoot;
-            pulseKickSource = Create2DSource(hostGo, 0.34f);
-            pulseBassSource = Create2DSource(hostGo, 0.28f);
-            uiSource = Create2DSource(hostGo, 0.56f);
-            voiceSource = Create2DSource(hostGo, 0.78f);
-            stingerSource = Create2DSource(hostGo, 0.88f);
+            // Dedicated 2D audio bus GameObject (kept separate from Main Camera's AudioListener
+            // so PICO's PXR_Audio_Spatializer_AudioListener OnAudioFilterRead does not conflict)
+            var bus2dGo = new GameObject("HADO 2D Audio Bus");
+            bus2dGo.transform.SetParent(poolRoot.transform, false);
+            pulseKickSource = Create2DSource(bus2dGo, 0.34f);
+            pulseBassSource = Create2DSource(bus2dGo, 0.28f);
+            uiSource = Create2DSource(bus2dGo, 0.56f);
+            voiceSource = Create2DSource(bus2dGo, 0.78f);
+            stingerSource = Create2DSource(bus2dGo, 0.88f);
 
             // 48 kHz acoustic-hygiene procedural clip library
+            drawCue = Track(MakeArpeggio("MatchDraw", 0.52f, new[] { 294f, 392f, 294f }, 0.34f));
+            parryCue = Track(MakeChord("PerfectParry", 0.20f, 620f, 1240f, 0.63f));
+            crossfireCue = Track(MakeChord("Crossfire", 0.18f, 440f, 1046f, 0.58f));
+            guardianCue = Track(MakeChord("GuardianSave", 0.23f, 330f, 660f, 0.52f));
+            teammateCue = Track(MakeSweep("TeammateProximity", 0.19f, 182f, 108f, 0.20f, true));
+            boundaryCue = Track(MakeSweep("BoundaryPulse", 0.24f, 108f, 68f, 0.24f, true));
             rapidShot = Track(MakeSweep("ShotRapid", 0.12f, 880f, 310f, 0.36f, false));
             chargedShot = Track(MakeSweep("ShotCharged", 0.26f, 430f, 96f, 0.54f, true));
             chargeStartClip = Track(MakeSweep("ChargeStart", 0.18f, 210f, 520f, 0.36f, false));
@@ -469,6 +482,13 @@ namespace PicoArena
         public void PlayCountdown(bool go) =>
             Play2D(stingerSource, go ? countdownGo : countdownTick, 0.85f, 1f);
 
+        public void PlayCrossfire(Vector3 point) => Play3D(crossfireCue, point, 0.84f, 1f, VoicePriority.Critical);
+        public void PlayGuardianSave() => Play2D(stingerSource, guardianCue, 0.62f, 1f);
+        public void PlayTeammateProximity(Vector3 point) => Play3D(teammateCue, point, 0.38f, 1f, VoicePriority.Combat);
+
+        public void PlayDraw() => Play2D(stingerSource, drawCue, 0.78f, 1f);
+        public void PlayPerfectParry(Vector3 point) => Play3D(parryCue, point, 0.92f, 1f, VoicePriority.Critical);
+        public void PlayBoundaryPulse(Vector3 point) => Play3D(boundaryCue, point, 0.38f, 1f, VoicePriority.Combat);
         public void PlayVictory() => Play2D(stingerSource, victoryFanfare, 0.92f, 1f);
         public void PlayDefeat() => Play2D(stingerSource, defeatTone, 0.88f, 1f);
         public void PlayBossAlarm() => Play2D(stingerSource, bossAlarm, 0.88f, 1f);

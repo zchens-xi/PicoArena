@@ -1,14 +1,18 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Scripting;
+using Debug = UnityEngine.Debug;
 
 namespace PicoArena
 {
@@ -20,6 +24,9 @@ namespace PicoArena
         public int duration = 80;
         public float orbSpeed = 16f;
         public int winKo = 5;
+        public bool standardMode;
+        public bool overtimeEnabled = true;
+        public float overtimeDuration = 20f;
     }
 
     [Serializable, Preserve]
@@ -33,12 +40,44 @@ namespace PicoArena
         public int petals = 4;
         public int ko;
         public bool alive = true;
+        public bool online = true;
+        public bool located = true;
+        public bool isBot;
+        public int shieldHp;
+        public uint shieldRevision;
+        public int maxShieldHp;
+        public float shieldRechargeIn;
+        public int build;
+        public float damageProtectionIn;
+        public int energy;
+        public float overdriveIn;
+        public float overloadIn;
+        public int hits;
+        public int breaks;
+        public int parries;
+        public int saves;
+        public float offsetX;
+        public float offsetZ;
+        public float offsetYaw;
+        public uint offsetRevision;
+    }
+
+    [Serializable, Preserve]
+    internal sealed class TacticalEventDto
+    {
+        public int serial;
+        public string kind;
+        public string actor;
+        public string target;
+        public int team;
+        public float[] pos;
     }
 
     [Serializable, Preserve]
     internal sealed class RoomStateDto
     {
         public string code = "";
+        public int stateSerial;
         public string state = "WAITING";
         public float countdown;
         public float timeLeft;
@@ -46,6 +85,12 @@ namespace PicoArena
         public int blueScore;
         public int redScore;
         public int winner = -1;
+        public int combatVersion = 3;
+        public bool overtime;
+        public string mvpId;
+        public TacticalEventDto[] tactics = Array.Empty<TacticalEventDto>();
+        public string anchorId = "";
+        public string error = "";
         public RoomPlayerDto[] players = Array.Empty<RoomPlayerDto>();
     }
 
@@ -95,8 +140,17 @@ namespace PicoArena
         public string mode = "";
         public string role = "player";
         public float lastSeenMs;
+        public float rttMs;
+        public int wifiFreqMhz;
+        public string wifiBand = "";
+        public int wifiRssi;
+        public int wifiLinkMbps;
+        public int wifiStd;
+        public string wifiStdLabel = "";
         public bool hasFpv;
         public float fpvUpdatedMs;
+        public string whepUrl = "";
+        public string castMode = "";
     }
 
     [Serializable, Preserve]
@@ -114,6 +168,22 @@ namespace PicoArena
         public string reason = "";
     }
 
+    internal struct CombatHandPose
+    {
+        internal Vector3 Position;
+        internal Quaternion Rotation;
+        internal byte Charge;
+        internal byte FirePulse;
+        internal byte Build;
+        internal bool Tracked;
+        internal bool ShieldRequested;
+    }
+
+    internal enum CombatHitKind : byte
+    {
+        Body, Block, Parry, ShieldBreak, Protected
+    }
+
     internal struct RemotePoseState
     {
         internal string ClientId;
@@ -121,12 +191,16 @@ namespace PicoArena
         internal Vector3 HeadPos;
         internal Quaternion HeadRot;
         internal float HeadYaw;
+        internal Vector3 HeadVel;
         internal bool ShieldActive;
         internal Vector3 ShieldPos;
         internal Quaternion ShieldRot;
+        internal Vector3 ShieldVel;
+        internal CombatHandPose Hand;
         internal int PetalsLeft;
         internal int KoScore;
         internal float ReceivedAt;
+        internal double ArrivedMonoSec;
         internal int LastSeq;
         internal bool Valid;
     }
@@ -140,6 +214,11 @@ namespace PicoArena
         internal Vector3 Direction;
         internal bool Charged;
         internal int Team;
+        internal float TransitSec;
+        internal int ClientSequence;
+        internal float Speed;
+        internal float Radius;
+        internal bool Rejected;
     }
 
     internal struct RemoteHitEvent
@@ -148,6 +227,21 @@ namespace PicoArena
         internal string VictimId;
         internal int SeqId;
         internal int Damage;
+        internal CombatHitKind Kind;
+        internal int ShieldHp;
+        internal uint ShieldRevision;
+        internal Vector3 Position;
+        internal bool AuthoritativeDetail;
+    }
+
+    [Serializable]
+    internal sealed class DirectorJoinOffer
+    {
+        public string id;
+        public string code;
+        public int team = -1;
+        public string requestId;
+        public string token;
     }
 
     internal sealed class ArenaLanSync : IDisposable
@@ -155,27 +249,99 @@ namespace PicoArena
         internal const int ServerUdpPort = 47910;
         internal const int DiscoveryPort = 47911;
         internal const int DefaultHttpPort = 8765;
+        internal const int ProtocolVersion = 3;
+        internal const int CombatProtocolVersion = 4;
+        private const int HandExtensionLength = 18;
+        private const byte MsgPoseBatchV4 = 0x07;
+        private const byte MsgFireReject = 0x08;
 
         internal const byte MsgPose = 0x01;
         internal const byte MsgFire = 0x02;
         internal const byte MsgHit = 0x03;
+        internal const byte MsgPoseBatch = 0x04;
+        internal const byte MsgPing = 0x05;
+        internal const byte MsgPong = 0x06;
         private const byte MsgJoinRoom = 0x10;
         private const byte MsgLeaveRoom = 0x11;
         private const byte MsgSwitchTeam = 0x12;
         private const byte MsgListRooms = 0x13;
         internal const byte MsgClientAnnounce = 0x14;
+        internal const byte MsgTracking = 0x15;
+        private const byte MsgOverdrive = 0x16;
         private const byte MsgRoomState = 0x20;
         private const byte MsgRoomList = 0x21;
         private const byte MsgKicked = 0x22;
+        internal const byte MsgDirectorJoin = 0x24;
+        internal const byte MsgFpvCtrl = 0x23;
+
         private const string ServerBeaconPrefix = "PICO_SRV_V2|";
         internal const int SeenKeyWindow = 512;
         private const float ServerSilenceTimeout = 5.5f;
         private const float InRoomSilenceRejoinSec = 6.5f;
+        private const float HighRatePoseIntervalSec = 1f / 60f;
+        private const float LobbyPoseIntervalSec = 0.10f;
+        private const float PingIntervalInRoomSec = 0.50f;
+        private const float PingIntervalIdleSec = 1.00f;
+        private const double StaggeredFireRetrySec = 0.016;
+        private const double FpvDemandExpirySec = 6.5;
+        private const int UdpBufferBytes = 512 * 1024;
+        private const int UdpDscpEfTos = 0xB8; // DSCP EF (46) -> WMM AC_VO low-latency queue
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct FloatIntBits
+        {
+            [FieldOffset(0)] internal float FloatValue;
+            [FieldOffset(0)] internal int IntValue;
+        }
+
+        private struct InboundBeacon
+        {
+            internal IPAddress Address;
+            internal string Text;
+            internal double MonoSec;
+        }
+
+        private struct InboundControl
+        {
+            internal byte Type;
+            internal string Json;
+            internal double MonoSec;
+        }
+
+        private struct InboundPose
+        {
+            internal byte Slot;
+            internal string ClientId;
+            internal int Seq;
+            internal Vector3 HeadPos;
+            internal Quaternion HeadRot;
+            internal bool ShieldActive;
+            internal Vector3 ShieldPos;
+            internal Quaternion ShieldRot;
+            internal int Petals;
+            internal int Ko;
+            internal CombatHandPose Hand;
+            internal double ArrivedMonoSec;
+        }
+
+        private struct PendingRetryPacket
+        {
+            internal double DueMonoSec;
+            internal byte[] Data;
+            internal int Length;
+        }
+
+        private static readonly double InvStopwatchFreq = 1.0 / Stopwatch.Frequency;
+        private static readonly long MonoOriginTicks = Stopwatch.GetTimestamp();
 
         private readonly UdpClient gameSocket;
         private readonly UdpClient discoverySocket;
         private readonly HttpClient httpClient;
+        private readonly Thread gameRecvThread;
+        private readonly Thread discRecvThread;
         private readonly string localId;
+        private readonly string sessionKey = Guid.NewGuid().ToString("N");
+        private readonly string directorJoinToken = Guid.NewGuid().ToString("N");
         private readonly byte[] localIdBytes = new byte[8];
         private readonly string localDevice;
         private readonly string localName;
@@ -186,43 +352,83 @@ namespace PicoArena
         private readonly HashSet<string> seenHitKeys = new HashSet<string>();
         private readonly Queue<string> seenHitOrder = new Queue<string>();
         private readonly List<RoomSummaryDto> tempRooms = new List<RoomSummaryDto>();
-        private readonly byte[] poseBuf = new byte[76];
+        private readonly List<PendingRetryPacket> delayedRetries = new List<PendingRetryPacket>(8);
+        private readonly byte[] poseBuf = new byte[76 + HandExtensionLength];
         private readonly byte[] fireBuf = new byte[40];
         private readonly byte[] hitBuf = new byte[26];
+        private readonly byte[] pingBuf = new byte[11];
         private readonly object httpFallbackLock = new object();
 
-        private IPEndPoint serverEndPoint;
-        private bool serverPinned;
+        // Lock-free cross-thread inbound queues (populated by high-priority background UDP threads)
+        private readonly ConcurrentQueue<InboundBeacon> inboundBeacons = new ConcurrentQueue<InboundBeacon>();
+        private readonly ConcurrentQueue<InboundControl> inboundControls = new ConcurrentQueue<InboundControl>();
+        private readonly ConcurrentQueue<InboundPose> inboundPoses = new ConcurrentQueue<InboundPose>();
+        private readonly ConcurrentQueue<RemoteFireEvent> inboundFires = new ConcurrentQueue<RemoteFireEvent>();
+        private readonly ConcurrentQueue<RemoteHitEvent> inboundHits = new ConcurrentQueue<RemoteHitEvent>();
+
+        private volatile IPEndPoint serverEndPoint;
+        private volatile bool serverPinned;
+        private volatile bool inRoomFlag;
+        private volatile bool disposed;
         private int serverHttpPort = DefaultHttpPort;
         private float lastServerPacketTime = float.NegativeInfinity;
+        private double lastServerPacketMonoSec = double.NegativeInfinity;
         private float lastBeaconTime = float.NegativeInfinity;
-        private float lastPoseSentTime = float.NegativeInfinity;
+        private float nextPoseSendTime = float.NegativeInfinity;
+        private float lastPingSentTime = float.NegativeInfinity;
+        private float lastRoomStateTime = float.NegativeInfinity;
+        private string lastRoomStateJson;
+        private float lastTrackingSent = float.NegativeInfinity;
+        private string lastTrackingJson;
         private float lastRoomListReqTime = float.NegativeInfinity;
         private float lastAnnounceSentTime = float.NegativeInfinity;
         private float lastHttpFallbackTime = float.NegativeInfinity;
         private readonly float startedAt;
         private int nextPoseSeq = 1;
         private int nextSeqId = 1;
+        private uint nextPingSeq = 1;
         private bool roomStateDirty;
         private bool roomListDirty;
         private string pendingRoomCode;
         private int pendingTeam = -1;
         private bool pendingJoinManual;
+        private string pendingDirectorJoinId;
+        private float pendingDirectorJoinDeadline;
+        private DirectorJoinOffer directorJoinOffer;
         private string kickedRoomCode;
         private string lastJoinedRoomCode;
         private int lastJoinedTeam = -1;
         private float lastJoinAttemptTime = float.NegativeInfinity;
-        private bool disposed;
         private volatile bool httpFallbackInFlight;
         private ServerInfoDto pendingFallbackInfo;
         private string pendingFallbackHost;
+
+        // RTT / Clock Sync / On-Demand FPV state (updated immediately on background recv thread)
+        private readonly object telemetryLock = new object();
+        private float smoothedRttMs;
+        private float minRttMs = float.PositiveInfinity;
+        private float jitterMs;
+        private double serverClockOffsetMs;
+        private bool hasClockSync;
+        private volatile int fpvDemandLevel;
+        private volatile int fpvTargetFps;
+        private double fpvDemandUpdatedMonoSec = double.NegativeInfinity;
 
         internal readonly Dictionary<string, RemotePoseState> RemotePoses = new Dictionary<string, RemotePoseState>();
         internal readonly List<RoomSummaryDto> DiscoveredRooms = new List<RoomSummaryDto>();
 
         // Kept for backward compatibility with ArenaPractice.HadoJuice.cs
         internal RemotePoseState RemotePose;
-        internal RoomStateDto CurrentRoom { get; set; }
+        private RoomStateDto currentRoom;
+        internal RoomStateDto CurrentRoom
+        {
+            get => currentRoom;
+            set
+            {
+                currentRoom = value;
+                inRoomFlag = value != null && !string.IsNullOrEmpty(value.code);
+            }
+        }
         internal string LocalId => localId;
         internal string LocalName => localName;
         internal string LocalDevice => localDevice;
@@ -233,16 +439,45 @@ namespace PicoArena
         internal int ServerUdpPortActual => serverEndPoint != null ? serverEndPoint.Port : ServerUdpPort;
         internal int ServerHttpPort => serverHttpPort;
         internal bool IsServerPinned => serverPinned;
-        internal bool InRoom => CurrentRoom != null && !string.IsNullOrEmpty(CurrentRoom.code);
+        internal string RoomError { get; private set; } = "";
+        internal bool HasRoomTraffic => InRoom && Time.unscaledTime - lastRoomStateTime <= 3.0f;
+        internal bool InRoom => currentRoom != null && !string.IsNullOrEmpty(currentRoom.code);
         internal bool IsConnected => serverEndPoint != null &&
             (Time.unscaledTime - lastServerPacketTime <= ServerSilenceTimeout || Time.unscaledTime - lastBeaconTime <= ServerSilenceTimeout);
         internal string RemoteLabel => serverEndPoint != null
-            ? (InRoom ? $"ROOM #{CurrentRoom.code}" : serverEndPoint.Address.ToString())
+            ? (InRoom ? $"ROOM #{currentRoom.code}" : serverEndPoint.Address.ToString())
             : "SEARCHING SERVER...";
+
+        internal float RttMs
+        {
+            get { lock (telemetryLock) return smoothedRttMs; }
+        }
+
+        internal float JitterMs
+        {
+            get { lock (telemetryLock) return jitterMs; }
+        }
+
+        internal float OneWayLatencySec
+        {
+            get
+            {
+                float rtt;
+                lock (telemetryLock) rtt = smoothedRttMs;
+                return Mathf.Clamp(rtt * 0.0005f, 0f, 0.12f);
+            }
+        }
+
+        internal int FpvDemandLevel => fpvDemandLevel;
+        internal int FpvTargetFps => fpvTargetFps;
+
+        internal static double GetMonoSec() => (Stopwatch.GetTimestamp() - MonoOriginTicks) * InvStopwatchFreq;
+        internal static uint GetMonoMs() => (uint)((long)(GetMonoSec() * 1000.0) & 0xFFFFFFFFL);
 
         internal ArenaLanSync(string device, string playerName = null, string explicitServerIp = null,
             int explicitServerPort = ServerUdpPort, int explicitHttpPort = DefaultHttpPort)
         {
+            PicoAndroidWifiLock.EnsureNetDefaults();
             localDevice = string.IsNullOrEmpty(device) ? "PICO" : device;
             localId = Guid.NewGuid().ToString("N").Substring(0, 8);
             EncodeFixedId(localId, localIdBytes, 0);
@@ -258,7 +493,28 @@ namespace PicoArena
             if (!string.IsNullOrEmpty(explicitServerIp))
                 SetServer(explicitServerIp, explicitServerPort, pin: true);
 
-            Debug.Log($"[PicoArena V2] Client started id={localId} name={localName} device={localDevice} disc={(discoverySocket != null ? "ok" : "fallback")}");
+            if (gameSocket != null)
+            {
+                gameRecvThread = new Thread(GameReceiveLoop)
+                {
+                    Name = "PicoArena-UDP-Recv",
+                    IsBackground = true,
+                    Priority = System.Threading.ThreadPriority.AboveNormal
+                };
+                gameRecvThread.Start();
+            }
+
+            if (discoverySocket != null)
+            {
+                discRecvThread = new Thread(DiscoveryReceiveLoop)
+                {
+                    Name = "PicoArena-UDP-Disc",
+                    IsBackground = true
+                };
+                discRecvThread.Start();
+            }
+
+            Debug.Log($"[PicoArena V3] Client started id={localId} name={localName} device={localDevice} disc={(discoverySocket != null ? "ok" : "fallback")}");
         }
 
         internal void SetServer(string ipText, int udpPort = ServerUdpPort, bool pin = true)
@@ -268,17 +524,22 @@ namespace PicoArena
             if (IPAddress.TryParse(ipText.Trim(), out IPAddress ip))
             {
                 int targetPort = udpPort > 0 ? udpPort : ServerUdpPort;
-                bool changed = serverEndPoint == null || !serverEndPoint.Address.Equals(ip) || serverEndPoint.Port != targetPort;
+                IPEndPoint cur = serverEndPoint;
+                bool changed = cur == null || !cur.Address.Equals(ip) || cur.Port != targetPort;
                 serverEndPoint = new IPEndPoint(ip, targetPort);
                 serverPinned = pin;
                 if (changed)
                 {
                     lastServerPacketTime = float.NegativeInfinity;
+                    lastServerPacketMonoSec = double.NegativeInfinity;
                     lastBeaconTime = float.NegativeInfinity;
                     lastAnnounceSentTime = float.NegativeInfinity;
+                    lastPingSentTime = float.NegativeInfinity;
+                    ResetTelemetry();
                 }
-                Debug.Log($"[PicoArena V2] Server endpoint set: {serverEndPoint} (pinned={serverPinned})");
+                Debug.Log($"[PicoArena V3] Server endpoint set: {serverEndPoint} (pinned={serverPinned})");
                 RequestRoomList();
+                SendPingNow();
             }
         }
 
@@ -288,24 +549,58 @@ namespace PicoArena
                 serverHttpPort = httpPort;
         }
 
-        internal void Poll(float now, bool sendPose, Vector3 headPos, Quaternion headRot,
-            bool shieldActive, Vector3 shieldPos, Quaternion shieldRot, int petalsLeft, int koScore)
+        private void ResetTelemetry()
         {
+            lock (telemetryLock)
+            {
+                smoothedRttMs = 0f;
+                minRttMs = float.PositiveInfinity;
+                jitterMs = 0f;
+                serverClockOffsetMs = 0.0;
+                hasClockSync = false;
+            }
+            fpvDemandLevel = 0;
+            fpvTargetFps = 0;
+            fpvDemandUpdatedMonoSec = double.NegativeInfinity;
+        }
+
+        /// <summary>
+        /// Phase 1 (Start of Update, BEFORE input & simulation): drain background UDP packets,
+        /// beacons, room state updates, and maintain room connection health.
+        /// </summary>
+        internal void PollInbound(float now)
+        {
+            if (disposed)
+                return;
+
+            double monoNow = GetMonoSec();
             ApplyPendingHttpFallback(now);
-            DrainDiscovery(now);
-            DrainGame(now);
+            DrainDiscoveryQueue(now);
+            DrainGameQueues(now, monoNow);
             MaybeStartHttpDiscoveryFallback(now);
+
+            // Auto-expire FPV demand if server stops refreshing it (e.g., server restarted or network lost)
+            double fpvTs = Volatile.Read(ref fpvDemandUpdatedMonoSec);
+            if (fpvDemandLevel > 0 && (monoNow - fpvTs) > FpvDemandExpirySec)
+            {
+                fpvDemandLevel = 0;
+                fpvTargetFps = 0;
+            }
 
             // Detect silent eviction / Wi-Fi drop while InRoom so we auto-rejoin cleanly
             if (InRoom && serverEndPoint != null && !float.IsInfinity(lastServerPacketTime) &&
                 now - lastServerPacketTime > InRoomSilenceRejoinSec)
             {
-                Debug.LogWarning($"[PicoArena V2] Room #{CurrentRoom.code} silent for >{InRoomSilenceRejoinSec}s, queueing auto-rejoin.");
-                string code = !string.IsNullOrEmpty(lastJoinedRoomCode) ? lastJoinedRoomCode : CurrentRoom.code;
+                Debug.LogWarning($"[PicoArena V3] Room #{currentRoom.code} silent for >{InRoomSilenceRejoinSec}s, queueing auto-rejoin.");
+                string code = !string.IsNullOrEmpty(lastJoinedRoomCode) ? lastJoinedRoomCode : currentRoom.code;
                 int team = lastJoinedTeam >= 0 ? lastJoinedTeam : LocalTeam;
                 CurrentRoom = null;
                 LocalSlot = 255;
                 RemotePoses.Clear();
+                lastTrackingJson = null;
+                lastTrackingSent = float.NegativeInfinity;
+                lastRoomStateTime = float.NegativeInfinity;
+                lastRoomStateJson = null;
                 roomStateDirty = true;
                 if (!string.IsNullOrEmpty(code))
                 {
@@ -316,12 +611,24 @@ namespace PicoArena
                 }
             }
 
+            // Probe rejoin if room state traffic stalled transiently while still marked InRoom
+            if (InRoom && serverEndPoint != null && !float.IsInfinity(lastRoomStateTime) &&
+                now - lastRoomStateTime > 3.0f && now - lastJoinAttemptTime >= 0.75f)
+            {
+                lastJoinAttemptTime = now;
+                SendJoinPacket(currentRoom.code, lastJoinedTeam >= 0 ? lastJoinedTeam : LocalTeam, manual: false);
+            }
+
+            if (pendingDirectorJoinId != null && now >= pendingDirectorJoinDeadline)
+                HandleRoomState("{\"error\":\"代入房请求已超时\"}", now);
+
             // Retry pending room join until acknowledged
             if (!string.IsNullOrEmpty(pendingRoomCode) && serverEndPoint != null)
             {
-                if (InRoom && CurrentRoom.code == pendingRoomCode)
+                if (InRoom && currentRoom.code == pendingRoomCode)
                 {
                     pendingRoomCode = null;
+                    pendingDirectorJoinId = null;
                     pendingJoinManual = false;
                 }
                 else if (now - lastJoinAttemptTime >= 0.75f)
@@ -337,33 +644,91 @@ namespace PicoArena
                 lastRoomListReqTime = now;
                 RequestRoomList();
             }
+        }
 
-            // 60 Hz compact binary pose stream when in a room
-            if (sendPose && InRoom && serverEndPoint != null && now - lastPoseSentTime >= 0.016f)
+        /// <summary>
+        /// Phase 2 (End of Update, AFTER reading local controller/desktop input): flush staggered retries,
+        /// RTT pings, and fresh-input compact binary POSE using an alias-free accumulator.
+        /// </summary>
+        internal void PollOutbound(float now, bool sendPose, bool highRatePose, Vector3 headPos, Quaternion headRot,
+            bool shieldActive, Vector3 shieldPos, Quaternion shieldRot, int petalsLeft, int koScore,
+            CombatHandPose hand = default)
+        {
+            if (disposed || serverEndPoint == null)
+                return;
+
+            double monoNow = GetMonoSec();
+            FlushDelayedRetries(monoNow);
+
+            float pingInterval = InRoom ? PingIntervalInRoomSec : PingIntervalIdleSec;
+            if (now - lastPingSentTime >= pingInterval)
             {
-                lastPoseSentTime = now;
-                SendPose(headPos, headRot, shieldActive, shieldPos, shieldRot, petalsLeft, koScore);
+                lastPingSentTime = now;
+                SendPingNow();
+            }
+
+            if (sendPose && InRoom)
+            {
+                float poseInterval = highRatePose ? HighRatePoseIntervalSec : LobbyPoseIntervalSec;
+                if (float.IsInfinity(nextPoseSendTime) || now >= nextPoseSendTime)
+                {
+                    if (float.IsInfinity(nextPoseSendTime) || now - nextPoseSendTime > poseInterval * 2.5f)
+                        nextPoseSendTime = now + poseInterval;
+                    else
+                        nextPoseSendTime += poseInterval;
+
+                    SendCombatPose(headPos, headRot, shieldActive, shieldPos, shieldRot, petalsLeft, koScore, hand);
+                }
+            }
+            else
+            {
+                nextPoseSendTime = float.NegativeInfinity;
             }
         }
 
+        /// <summary>Backward-compatible combined Poll entry point.</summary>
+        internal void Poll(float now, bool sendPose, Vector3 headPos, Quaternion headRot,
+            bool shieldActive, Vector3 shieldPos, Quaternion shieldRot, int petalsLeft, int koScore)
+        {
+            PollInbound(now);
+            PollOutbound(now, sendPose, highRatePose: true, headPos, headRot, shieldActive, shieldPos, shieldRot, petalsLeft, koScore);
+        }
+
+        internal bool CanAcceptDirectorJoin => !InRoom && string.IsNullOrEmpty(pendingRoomCode) && serverEndPoint != null;
+
+        internal DirectorJoinOffer ConsumeDirectorJoin()
+        {
+            DirectorJoinOffer offer = directorJoinOffer;
+            directorJoinOffer = null;
+            return offer;
+        }
+
         internal void PollAnnounce(float now, string appState, string mode, string role,
-            int petals, int maxPetals, int shieldHp, int maxShieldHp, bool anchorLocated, float fps)
+            int petals, int maxPetals, int shieldHp, int maxShieldHp, bool anchorLocated, float fps, bool directorJoinReady = false)
         {
             if (disposed || now - lastAnnounceSentTime < 1.0f)
                 return;
             lastAnnounceSentTime = now;
-            SendClientAnnounce(appState, mode, role, petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps);
+            SendClientAnnounce(appState, mode, role, petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps, directorJoinReady);
         }
 
         internal void NotifyApplicationResumed()
         {
+            float now = Time.unscaledTime;
             lastAnnounceSentTime = float.NegativeInfinity;
-            string roomToRejoin = InRoom ? CurrentRoom.code : lastJoinedRoomCode;
+            lastPingSentTime = float.NegativeInfinity;
+            string roomToRejoin = InRoom ? currentRoom.code : lastJoinedRoomCode;
             if (!string.IsNullOrEmpty(roomToRejoin) && serverEndPoint != null)
             {
-                int team = InRoom ? LocalTeam : lastJoinedTeam;
-                lastJoinAttemptTime = Time.unscaledTime;
-                SendJoinPacket(roomToRejoin, team, manual: false);
+                // Debounce duplicate resume/focus events so PICO doesn't fire 2-3 back-to-back JOINs
+                bool recentlyJoined = !float.IsInfinity(lastJoinAttemptTime) && (now - lastJoinAttemptTime) < 0.75f;
+                bool freshTraffic = InRoom && !float.IsInfinity(lastRoomStateTime) && (now - lastRoomStateTime) < 1.5f;
+                if (!recentlyJoined && !freshTraffic)
+                {
+                    int team = InRoom ? LocalTeam : lastJoinedTeam;
+                    lastJoinAttemptTime = now;
+                    SendJoinPacket(roomToRejoin, team, manual: false);
+                }
             }
             else if (serverEndPoint != null)
             {
@@ -375,12 +740,35 @@ namespace PicoArena
             string appState, string mode, string role, int petals, int maxPetals, int shieldHp, int maxShieldHp,
             bool anchorLocated, float fps)
         {
+            return BuildClientAnnounceJson(id, name, device, roomCode, appState, mode, role,
+                petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps, ProtocolVersion, -1f, 0, 0, 0, 0);
+        }
+
+        internal static string BuildClientAnnounceJson(string id, string name, string device, string roomCode,
+            string appState, string mode, string role, int petals, int maxPetals, int shieldHp, int maxShieldHp,
+            bool anchorLocated, float fps, int protoVersion, float rttMs)
+        {
+            return BuildClientAnnounceJson(id, name, device, roomCode, appState, mode, role,
+                petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps, protoVersion, rttMs, 0, 0, 0, 0);
+        }
+
+        internal static string BuildClientAnnounceJson(string id, string name, string device, string roomCode,
+            string appState, string mode, string role, int petals, int maxPetals, int shieldHp, int maxShieldHp,
+            bool anchorLocated, float fps, int protoVersion, float rttMs,
+            int wifiFreqMhz, int wifiRssi, int wifiLinkMbps, int wifiStd)
+        {
             string code = roomCode ?? "";
             string safeState = string.IsNullOrEmpty(appState) ? "Title" : appState;
             string safeMode = string.IsNullOrEmpty(mode) ? "Offline" : mode;
             string safeRole = string.IsNullOrEmpty(role) ? "player" : role;
             string fpsText = (float.IsNaN(fps) || float.IsInfinity(fps) ? 0f : Mathf.Clamp(fps, 0f, 999f))
                 .ToString("0.0", CultureInfo.InvariantCulture);
+            string rttPart = rttMs >= 0f && !float.IsNaN(rttMs) && !float.IsInfinity(rttMs)
+                ? $",\"rttMs\":{Mathf.Clamp(rttMs, 0f, 5000f).ToString("0.0", CultureInfo.InvariantCulture)}"
+                : "";
+            string wifiPart = wifiFreqMhz > 0
+                ? $",\"wifiFreqMhz\":{wifiFreqMhz},\"wifiRssi\":{wifiRssi},\"wifiLinkMbps\":{wifiLinkMbps},\"wifiStd\":{wifiStd}"
+                : "";
 
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
@@ -395,30 +783,41 @@ namespace PicoArena
                 $"\"anchorLocated\":{(anchorLocated ? "true" : "false")}," +
                 $"\"fps\":{fpsText}," +
                 $"\"mode\":\"{EscapeJson(safeMode)}\"," +
-                $"\"role\":\"{EscapeJson(safeRole)}\"}}";
+                $"\"role\":\"{EscapeJson(safeRole)}\"," +
+                $"\"proto\":{protoVersion}{rttPart}{wifiPart}}}";
         }
 
         internal void SendClientAnnounce(string appState, string mode, string role,
-            int petals, int maxPetals, int shieldHp, int maxShieldHp, bool anchorLocated, float fps)
+            int petals, int maxPetals, int shieldHp, int maxShieldHp, bool anchorLocated, float fps, bool directorJoinReady = false)
         {
-            string code = InRoom ? CurrentRoom.code : "";
+            string code = InRoom ? currentRoom.code : "";
+            float rtt = RttMs;
+            WifiTelemetrySnapshot wifi = PicoAndroidWifiLock.GetWifiTelemetry(Time.unscaledTime);
             string json = BuildClientAnnounceJson(localId, localName, localDevice, code,
-                appState, mode, role, petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps);
+                appState, mode, role, petals, maxPetals, shieldHp, maxShieldHp, anchorLocated, fps,
+                ProtocolVersion, rtt > 0f ? rtt : -1f,
+                wifi.FreqMhz, wifi.RssiDbm, wifi.LinkMbps, wifi.WifiStandard);
+            // Only advertise a token on the already-discovered server's unicast path.
+            if (serverEndPoint != null && role == "player")
+                json = json.Substring(0, json.Length - 1) +
+                    $",\"directorJoinToken\":\"{directorJoinToken}\",\"directorJoinReady\":{(directorJoinReady ? "true" : "false")}}}";
 
             byte[] payload = Encoding.UTF8.GetBytes(json);
             byte[] packet = new byte[payload.Length + 1];
             packet[0] = MsgClientAnnounce;
             Buffer.BlockCopy(payload, 0, packet, 1, payload.Length);
 
-            if (serverEndPoint != null)
+            IPEndPoint ep = serverEndPoint;
+            if (ep != null)
             {
                 SendRaw(packet, packet.Length);
             }
-            else if (gameSocket != null)
+            else if (gameSocket != null && !disposed)
             {
                 try
                 {
-                    gameSocket.Send(packet, packet.Length, new IPEndPoint(IPAddress.Broadcast, ServerUdpPort));
+                    gameSocket.Client.SendTo(packet, 0, packet.Length, SocketFlags.None,
+                        new IPEndPoint(IPAddress.Broadcast, ServerUdpPort));
                 }
                 catch
                 {
@@ -468,6 +867,30 @@ namespace PicoArena
             }
         }
 
+        internal void ClearRoomError() => RoomError = "";
+
+        internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish)
+        {
+            return
+                $"{{\"id\":\"{EscapeJson(id)}\"," +
+                $"\"located\":{(located ? "true" : "false")}," +
+                $"\"anchorId\":\"{EscapeJson(anchorId ?? "")}\"," +
+                $"\"publish\":{(publish ? "true" : "false")}}}";
+        }
+
+        internal void SendTracking(float now, bool located, string anchorId, bool publish)
+        {
+            if (disposed || !InRoom || serverEndPoint == null)
+                return;
+            string json = BuildTrackingJson(localId, located, anchorId, publish);
+            if (json != lastTrackingJson || now - lastTrackingSent >= 0.8f)
+            {
+                lastTrackingSent = now;
+                lastTrackingJson = json;
+                SendJsonControl(MsgTracking, json);
+            }
+        }
+
         internal void RequestRoomList()
         {
             if (serverEndPoint == null)
@@ -475,18 +898,27 @@ namespace PicoArena
             SendJsonControl(MsgListRooms, $"{{\"id\":\"{EscapeJson(localId)}\"}}");
         }
 
-        internal void JoinRoom(string code, int team = -1)
+        internal void JoinRoom(string code, int team = -1, string directorJoinId = null)
         {
             if (string.IsNullOrEmpty(code))
                 return;
+            RoomError = "";
             pendingRoomCode = code.Trim();
+            pendingDirectorJoinId = directorJoinId;
+            pendingDirectorJoinDeadline = Time.unscaledTime + 13f;
             pendingTeam = team;
             pendingJoinManual = true;
             kickedRoomCode = null;
             lastJoinedRoomCode = pendingRoomCode;
             lastJoinedTeam = team;
             lastJoinAttemptTime = float.NegativeInfinity;
+            lastTrackingJson = null;
+            lastTrackingSent = float.NegativeInfinity;
+            lastRoomStateTime = float.NegativeInfinity;
+            lastRoomStateJson = null;
+            nextPoseSendTime = float.NegativeInfinity;
             RemotePoses.Clear();
+            delayedRetries.Clear();
             seenFireKeys.Clear();
             seenFireOrder.Clear();
             seenHitKeys.Clear();
@@ -500,12 +932,19 @@ namespace PicoArena
 
         internal void LeaveRoom()
         {
+            RoomError = "";
             pendingRoomCode = null;
+            pendingDirectorJoinId = null;
             pendingTeam = -1;
             pendingJoinManual = false;
             kickedRoomCode = null;
             lastJoinedRoomCode = null;
             lastJoinedTeam = -1;
+            lastTrackingJson = null;
+            lastTrackingSent = float.NegativeInfinity;
+            lastRoomStateTime = float.NegativeInfinity;
+            lastRoomStateJson = null;
+            nextPoseSendTime = float.NegativeInfinity;
             if (serverEndPoint != null)
             {
                 string json = $"{{\"id\":\"{EscapeJson(localId)}\"}}";
@@ -516,6 +955,10 @@ namespace PicoArena
             LocalSlot = 255;
             LocalTeam = 0;
             RemotePoses.Clear();
+            RemotePose = default;
+            fireQueue.Clear();
+            hitQueue.Clear();
+            delayedRetries.Clear();
             seenFireKeys.Clear();
             seenFireOrder.Clear();
             seenHitKeys.Clear();
@@ -630,13 +1073,43 @@ namespace PicoArena
             return o;
         }
 
-        internal void SendFire(Vector3 origin, Vector3 direction, bool charged)
+        internal static int PackPingPacket(byte[] dst, uint clientMs, uint seq, ushort rttMs)
+        {
+            int o = 0;
+            dst[o++] = MsgPing;
+            PutUInt(dst, ref o, clientMs);
+            PutUInt(dst, ref o, seq);
+            dst[o++] = (byte)rttMs;
+            dst[o++] = (byte)(rttMs >> 8);
+            return o;
+        }
+
+        internal void RequestOverdrive()
+        {
+            if (InRoom)
+                SendJsonControl(MsgOverdrive, $"{{\"id\":\"{EscapeJson(localId)}\"}}");
+        }
+
+        internal int SendFire(Vector3 origin, Vector3 direction, bool charged)
         {
             if (serverEndPoint == null || !InRoom)
-                return;
-            int len = PackFirePacket(fireBuf, LocalSlot, localIdBytes, nextSeqId++, origin, direction, charged, LocalTeam);
+                return -1;
+            int sequence = nextSeqId++;
+            int len = PackFirePacket(fireBuf, LocalSlot, localIdBytes, sequence, origin, direction, charged, LocalTeam);
             SendRaw(fireBuf, len);
-            SendRaw(fireBuf, len);
+
+            // Schedule a 16ms staggered redundant copy instead of microsecond back-to-back burst
+            var copy = new byte[len];
+            Buffer.BlockCopy(fireBuf, 0, copy, 0, len);
+            delayedRetries.Add(new PendingRetryPacket
+            {
+                DueMonoSec = GetMonoSec() + StaggeredFireRetrySec,
+                Data = copy,
+                Length = len
+            });
+            if (delayedRetries.Count > 16)
+                delayedRetries.RemoveAt(0);
+            return sequence;
         }
 
         internal void SendHit(string victimId, int damage, int attackerSlot = -1)
@@ -646,22 +1119,113 @@ namespace PicoArena
             byte slot = attackerSlot >= 0 ? (byte)attackerSlot : LocalSlot;
             int len = PackHitPacket(hitBuf, slot, victimId, nextSeqId++, damage, localIdBytes);
             SendRaw(hitBuf, len);
-            SendRaw(hitBuf, len);
+        }
+
+        internal static string BuildJoinJson(string id, string name, string device, string code,
+            string sessionKey, int team = -1, bool manual = false, string directorJoinId = null, int protocolVersion = ProtocolVersion)
+        {
+            string sessionPart = !string.IsNullOrEmpty(sessionKey)
+                ? $",\"sessionKey\":\"{EscapeJson(sessionKey)}\""
+                : "";
+            string teamPart = (team == 0 || team == 1) ? $",\"team\":{team}" : "";
+            string manualPart = manual ? ",\"manual\":true" : "";
+            string directorPart = directorJoinId == null ? "" : $",\"directorJoinId\":\"{EscapeJson(directorJoinId)}\"";
+            return
+                $"{{\"id\":\"{EscapeJson(id)}\"," +
+                $"\"name\":\"{EscapeJson(name)}\"," +
+                $"\"device\":\"{EscapeJson(device)}\"," +
+                $"\"code\":\"{EscapeJson(code)}\"," +
+                $"\"proto\":{protocolVersion}" +
+                $"{sessionPart}{teamPart}{manualPart}{directorPart}}}";
         }
 
         private void SendJoinPacket(string code, int team, bool manual = false)
         {
-            string teamPart = (team == 0 || team == 1) ? $",\"team\":{team}" : "";
-            string manualPart = manual ? ",\"manual\":true" : "";
-            string json = $"{{\"id\":\"{EscapeJson(localId)}\",\"name\":\"{EscapeJson(localName)}\",\"device\":\"{EscapeJson(localDevice)}\",\"code\":\"{EscapeJson(code)}\"{teamPart}{manualPart}}}";
+            string directorJoinId = pendingRoomCode == code ? pendingDirectorJoinId : null;
+            string json = BuildJoinJson(localId, localName, localDevice, code, sessionKey, team, manual, directorJoinId, CombatProtocolVersion);
             SendJsonControl(MsgJoinRoom, json);
         }
 
-        private void SendPose(Vector3 headPos, Quaternion headRot,
-            bool shieldActive, Vector3 shieldPos, Quaternion shieldRot, int petalsLeft, int koScore)
+        private void SendPingNow()
         {
-            int len = PackPosePacket(poseBuf, LocalSlot, localIdBytes, nextPoseSeq++, headPos, headRot, shieldActive, shieldPos, shieldRot, petalsLeft, koScore);
+            if (serverEndPoint == null || disposed)
+                return;
+            ushort rttClamped = (ushort)Mathf.Clamp(Mathf.RoundToInt(RttMs), 0, 5000);
+            int len = PackPingPacket(pingBuf, GetMonoMs(), nextPingSeq++, rttClamped);
+            SendRaw(pingBuf, len);
+        }
+
+        private void FlushDelayedRetries(double monoNow)
+        {
+            for (int i = delayedRetries.Count - 1; i >= 0; i--)
+            {
+                if (monoNow >= delayedRetries[i].DueMonoSec)
+                {
+                    PendingRetryPacket p = delayedRetries[i];
+                    delayedRetries.RemoveAt(i);
+                    SendRaw(p.Data, p.Length);
+                }
+            }
+        }
+
+        internal void SendCombatPose(Vector3 headPos, Quaternion headRot, bool shieldActive,
+            Vector3 shieldPos, Quaternion shieldRot, int petalsLeft, int koScore, CombatHandPose hand)
+        {
+            if (!InRoom)
+                return;
+            int len = PackPosePacket(poseBuf, LocalSlot, localIdBytes, nextPoseSeq++, headPos, headRot,
+                shieldActive, shieldPos, shieldRot, petalsLeft, koScore);
+            len = PackHandExtension(poseBuf, len, hand);
             SendRaw(poseBuf, len);
+        }
+
+        internal static int PackHandExtension(byte[] data, int offset, CombatHandPose hand)
+        {
+            PutShort(data, ref offset, Quantize(hand.Position.x, 100f, 32767));
+            PutShort(data, ref offset, Quantize(hand.Position.y, 100f, 32767));
+            PutShort(data, ref offset, Quantize(hand.Position.z, 100f, 32767));
+            Quaternion rotation = hand.Tracked ? hand.Rotation : Quaternion.identity;
+            PutShort(data, ref offset, Quantize(rotation.x, 32767f, 32767));
+            PutShort(data, ref offset, Quantize(rotation.y, 32767f, 32767));
+            PutShort(data, ref offset, Quantize(rotation.z, 32767f, 32767));
+            PutShort(data, ref offset, Quantize(rotation.w, 32767f, 32767));
+            data[offset++] = hand.Charge;
+            data[offset++] = hand.FirePulse;
+            data[offset++] = hand.Build;
+            data[offset++] = (byte)((hand.Tracked ? 1 : 0) | (hand.ShieldRequested ? 2 : 0));
+            return offset;
+        }
+
+        private static short Quantize(float value, float scale, int limit) =>
+            (short)Mathf.RoundToInt(Mathf.Clamp(value * scale, -limit, limit));
+
+        private static void PutShort(byte[] data, ref int offset, short value)
+        {
+            data[offset++] = (byte)value;
+            data[offset++] = (byte)(value >> 8);
+        }
+
+        private static short GetShort(byte[] data, ref int offset)
+        {
+            int low = data[offset++];
+            return unchecked((short)(low | (data[offset++] << 8)));
+        }
+
+        internal static CombatHandPose ReadHandExtension(byte[] data, ref int offset)
+        {
+            var pose = new CombatHandPose
+            {
+                Position = new Vector3(GetShort(data, ref offset), GetShort(data, ref offset), GetShort(data, ref offset)) * 0.01f,
+                Rotation = new Quaternion(GetShort(data, ref offset) / 32767f, GetShort(data, ref offset) / 32767f,
+                    GetShort(data, ref offset) / 32767f, GetShort(data, ref offset) / 32767f).normalized,
+                Charge = data[offset++],
+                FirePulse = data[offset++],
+                Build = data[offset++]
+            };
+            byte flags = data[offset++];
+            pose.Tracked = (flags & 1) != 0;
+            pose.ShieldRequested = (flags & 2) != 0;
+            return pose;
         }
 
         private void SendJsonControl(byte msgType, string json)
@@ -677,16 +1241,392 @@ namespace PicoArena
 
         private void SendRaw(byte[] data, int len)
         {
-            if (serverEndPoint == null || gameSocket == null || disposed)
+            IPEndPoint ep = serverEndPoint;
+            if (ep == null || gameSocket == null || disposed)
                 return;
             try
             {
-                gameSocket.Send(data, len, serverEndPoint);
+                gameSocket.Client.SendTo(data, 0, len, SocketFlags.None, ep);
             }
             catch
             {
             }
         }
+
+        // ---- Background High-Priority UDP Receive Loops (Zero Unity API calls) ----
+
+        private void DiscoveryReceiveLoop()
+        {
+            byte[] buf = new byte[4096];
+            EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
+            Socket sock = discoverySocket.Client;
+
+            while (!disposed)
+            {
+                int n;
+                try
+                {
+                    n = sock.ReceiveFrom(buf, 0, buf.Length, SocketFlags.None, ref remoteEp);
+                }
+                catch (SocketException se)
+                {
+                    if (disposed)
+                        break;
+                    if (se.SocketErrorCode == SocketError.Interrupted ||
+                        se.SocketErrorCode == SocketError.ConnectionReset ||
+                        se.SocketErrorCode == SocketError.TimedOut)
+                        continue;
+                    if (se.SocketErrorCode == SocketError.OperationAborted ||
+                        se.SocketErrorCode == SocketError.NotSocket)
+                        break;
+                    continue;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch
+                {
+                    if (disposed)
+                        break;
+                    continue;
+                }
+
+                if (n <= 0 || !(remoteEp is IPEndPoint ipEp))
+                    continue;
+
+                try
+                {
+                    string text = Encoding.UTF8.GetString(buf, 0, n);
+                    if (text.StartsWith(ServerBeaconPrefix, StringComparison.Ordinal))
+                    {
+                        inboundBeacons.Enqueue(new InboundBeacon
+                        {
+                            Address = ipEp.Address,
+                            Text = text,
+                            MonoSec = GetMonoSec()
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void GameReceiveLoop()
+        {
+            byte[] buf = new byte[8192];
+            EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
+            Socket sock = gameSocket.Client;
+            var idCache = new Dictionary<ulong, string>(32);
+
+            while (!disposed)
+            {
+                int n;
+                try
+                {
+                    n = sock.ReceiveFrom(buf, 0, buf.Length, SocketFlags.None, ref remoteEp);
+                }
+                catch (SocketException se)
+                {
+                    if (disposed)
+                        break;
+                    if (se.SocketErrorCode == SocketError.Interrupted ||
+                        se.SocketErrorCode == SocketError.ConnectionReset ||
+                        se.SocketErrorCode == SocketError.TimedOut)
+                        continue;
+                    if (se.SocketErrorCode == SocketError.OperationAborted ||
+                        se.SocketErrorCode == SocketError.NotSocket)
+                        break;
+                    continue;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch
+                {
+                    if (disposed)
+                        break;
+                    continue;
+                }
+
+                if (n < 1 || !(remoteEp is IPEndPoint ipEp))
+                    continue;
+
+                IPEndPoint curSrv = serverEndPoint;
+                if (curSrv == null && buf[0] == MsgDirectorJoin)
+                    continue;
+                if (curSrv == null && !serverPinned)
+                {
+                    curSrv = new IPEndPoint(ipEp.Address, ipEp.Port);
+                    serverEndPoint = curSrv;
+                }
+                if (curSrv != null && (!ipEp.Address.Equals(curSrv.Address) || ipEp.Port != curSrv.Port))
+                    continue;
+
+                double monoNow = GetMonoSec();
+                Volatile.Write(ref lastServerPacketMonoSec, monoNow);
+
+                try
+                {
+                    byte type = buf[0];
+                    if (type == MsgPong && n >= 15)
+                    {
+                        HandlePongBackground(buf, monoNow);
+                    }
+                    else if (type == MsgFpvCtrl && n >= 3)
+                    {
+                        fpvDemandLevel = buf[1];
+                        fpvTargetFps = buf[2];
+                        Volatile.Write(ref fpvDemandUpdatedMonoSec, monoNow);
+                    }
+                    else if ((type == MsgRoomState || type == MsgDirectorJoin) && n > 1)
+                    {
+                        inboundControls.Enqueue(new InboundControl
+                        {
+                            Type = type,
+                            Json = Encoding.UTF8.GetString(buf, 1, n - 1),
+                            MonoSec = monoNow
+                        });
+                    }
+                    else if (type == MsgRoomList && n > 1)
+                    {
+                        inboundControls.Enqueue(new InboundControl
+                        {
+                            Type = MsgRoomList,
+                            Json = Encoding.UTF8.GetString(buf, 1, n - 1),
+                            MonoSec = monoNow
+                        });
+                    }
+                    else if (type == MsgKicked)
+                    {
+                        inboundControls.Enqueue(new InboundControl
+                        {
+                            Type = MsgKicked,
+                            Json = n > 1 ? Encoding.UTF8.GetString(buf, 1, n - 1) : "",
+                            MonoSec = monoNow
+                        });
+                    }
+                    else if (!inRoomFlag)
+                    {
+                        continue;
+                    }
+                    else if ((type == MsgPoseBatch || type == MsgPoseBatchV4) && n >= 6)
+                    {
+                        int o = 1;
+                        uint _serverMs = GetUInt(buf, ref o);
+                        int count = buf[o++];
+                        bool extended = type == MsgPoseBatchV4;
+                        int size = 75 + (extended ? HandExtensionLength : 0);
+                        for (int i = 0; i < count && o + size <= n; i++)
+                            ParsePoseEntry(buf, ref o, monoNow, idCache, extended);
+                    }
+                    else if (type == MsgPose && n >= 76)
+                    {
+                        int o = 1;
+                        ParsePoseEntry(buf, ref o, monoNow, idCache);
+                    }
+                    else if (type == MsgFire && n >= 40)
+                    {
+                        ParseFireBackground(buf, n, monoNow, idCache);
+                    }
+                    else if (type == MsgHit && n >= 18)
+                    {
+                        ParseHitBackground(buf, n, idCache);
+                    }
+                    else if (type == MsgFireReject && n >= 5)
+                    {
+                        int o = 1;
+                        inboundFires.Enqueue(new RemoteFireEvent
+                        {
+                            ClientId = localId, ClientSequence = GetInt(buf, ref o), Rejected = true
+                        });
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void HandlePongBackground(byte[] buf, double monoNow)
+        {
+            int o = 1;
+            uint echoedClientMs = GetUInt(buf, ref o);
+            uint _seq = GetUInt(buf, ref o);
+            uint serverMs = GetUInt(buf, ref o);
+            byte demand = buf[o++];
+            byte tfps = buf[o++];
+
+            fpvDemandLevel = demand;
+            fpvTargetFps = tfps;
+            Volatile.Write(ref fpvDemandUpdatedMonoSec, monoNow);
+
+            uint nowMs = (uint)((long)(monoNow * 1000.0) & 0xFFFFFFFFL);
+            uint diff = unchecked(nowMs - echoedClientMs);
+            if (diff > 5000U)
+                return;
+
+            float sampleRtt = diff;
+            double sampleOffset = serverMs - (nowMs - sampleRtt * 0.5);
+
+            lock (telemetryLock)
+            {
+                if (!hasClockSync)
+                {
+                    smoothedRttMs = sampleRtt;
+                    minRttMs = sampleRtt;
+                    jitterMs = 0f;
+                    serverClockOffsetMs = sampleOffset;
+                    hasClockSync = true;
+                }
+                else
+                {
+                    float delta = Math.Abs(sampleRtt - smoothedRttMs);
+                    jitterMs = jitterMs * 0.85f + delta * 0.15f;
+                    smoothedRttMs = smoothedRttMs * 0.75f + sampleRtt * 0.25f;
+                    if (sampleRtt < minRttMs)
+                        minRttMs = sampleRtt;
+                    else
+                        minRttMs = minRttMs * 0.99f + sampleRtt * 0.01f;
+
+                    // Prefer low-RTT samples for clock offset convergence (Cristian's algorithm)
+                    double offsetAlpha = sampleRtt <= minRttMs + 8f ? 0.30 : 0.08;
+                    serverClockOffsetMs += (sampleOffset - serverClockOffsetMs) * offsetAlpha;
+                }
+            }
+        }
+
+        private void ParsePoseEntry(byte[] data, ref int o, double monoNow, Dictionary<ulong, string> idCache, bool extended = false)
+        {
+            byte slot = data[o++];
+            string cid = DecodeFixedIdCached(data, o, idCache);
+            o += 8;
+            int seq = GetInt(data, ref o);
+            Vector3 headPos = GetVec3(data, ref o);
+            Quaternion headRot = GetQuat(data, ref o);
+            bool shieldOn = data[o++] != 0;
+            Vector3 shieldPos = GetVec3(data, ref o);
+            Quaternion shieldRot = GetQuat(data, ref o);
+            int petals = data[o++];
+            int ko = GetInt(data, ref o);
+            CombatHandPose hand = extended ? ReadHandExtension(data, ref o) : default;
+
+            if (string.IsNullOrEmpty(cid) || cid == localId)
+                return;
+
+            inboundPoses.Enqueue(new InboundPose
+            {
+                Slot = slot,
+                ClientId = cid,
+                Seq = seq,
+                HeadPos = headPos,
+                HeadRot = headRot,
+                ShieldActive = shieldOn,
+                ShieldPos = shieldPos,
+                ShieldRot = shieldRot,
+                Petals = petals,
+                Ko = ko,
+                Hand = hand,
+                ArrivedMonoSec = monoNow
+            });
+        }
+
+        private void ParseFireBackground(byte[] data, int n, double monoNow, Dictionary<ulong, string> idCache)
+        {
+            byte slot = data[1];
+            string cid = DecodeFixedIdCached(data, 2, idCache);
+            if (string.IsNullOrEmpty(cid) || (cid == localId && n < 56))
+                return;
+
+            int o = 10;
+            int seq = GetInt(data, ref o);
+            Vector3 origin = GetVec3(data, ref o);
+            Vector3 dir = GetVec3(data, ref o);
+            bool charged = data[o++] != 0;
+            int team = data[o++];
+
+            float transitSec = OneWayLatencySec;
+            if (n >= 44)
+            {
+                uint sentServerMs = GetUInt(data, ref o);
+                double estServerMs;
+                bool synced;
+                lock (telemetryLock)
+                {
+                    synced = hasClockSync;
+                    estServerMs = (monoNow * 1000.0) + serverClockOffsetMs;
+                }
+                if (synced)
+                {
+                    double diffMs = estServerMs - sentServerMs;
+                    if (diffMs >= 0.0 && diffMs <= 200.0)
+                        transitSec = (float)(diffMs * 0.001);
+                }
+            }
+
+            inboundFires.Enqueue(new RemoteFireEvent
+            {
+                Slot = slot,
+                ClientId = cid,
+                SeqId = seq,
+                Origin = origin,
+                Direction = dir,
+                Charged = charged,
+                Team = team,
+                TransitSec = Mathf.Clamp(transitSec, 0f, 0.14f),
+                ClientSequence = n >= 56 ? GetInt(data, ref o) : -1,
+                Speed = n >= 56 ? GetFloat(data, ref o) : 0f,
+                Radius = n >= 56 ? GetFloat(data, ref o) : 0f
+            });
+        }
+
+        private void ParseHitBackground(byte[] data, int length, Dictionary<ulong, string> idCache)
+        {
+            byte attackerSlot = data[1];
+            string victimId = DecodeFixedIdCached(data, 2, idCache);
+            int o = 10;
+            int seq = GetInt(data, ref o);
+            int dmg = GetInt(data, ref o);
+
+            inboundHits.Enqueue(new RemoteHitEvent
+            {
+                AttackerSlot = attackerSlot,
+                VictimId = victimId,
+                SeqId = seq,
+                Damage = dmg,
+                Kind = length >= 36 ? (CombatHitKind)data[o++] : (dmg == 0 ? CombatHitKind.Block : CombatHitKind.Body),
+                ShieldHp = length >= 36 ? data[o++] : -1,
+                ShieldRevision = length >= 36 ? GetUInt(data, ref o) : 0,
+                Position = length >= 36 ? GetVec3(data, ref o) : Vector3.zero,
+                AuthoritativeDetail = length >= 36
+            });
+        }
+
+        private static string DecodeFixedIdCached(byte[] src, int offset, Dictionary<ulong, string> cache)
+        {
+            if (src == null || offset < 0 || offset + 8 > src.Length)
+                return string.Empty;
+            ulong key =
+                ((ulong)src[offset]) |
+                ((ulong)src[offset + 1] << 8) |
+                ((ulong)src[offset + 2] << 16) |
+                ((ulong)src[offset + 3] << 24) |
+                ((ulong)src[offset + 4] << 32) |
+                ((ulong)src[offset + 5] << 40) |
+                ((ulong)src[offset + 6] << 48) |
+                ((ulong)src[offset + 7] << 56);
+            if (cache.TryGetValue(key, out string existing))
+                return existing;
+            string decoded = DecodeFixedId(src, offset);
+            if (cache.Count < 128)
+                cache[key] = decoded;
+            return decoded;
+        }
+
+        // ---- Main-Thread Queue Draining ----
 
         private void ApplyPendingHttpFallback(float now)
         {
@@ -711,7 +1651,8 @@ namespace PicoArena
                 if (IPAddress.TryParse(host, out IPAddress ip))
                 {
                     int udpPort = info.udpPort > 0 ? info.udpPort : ServerUdpPort;
-                    bool changed = serverEndPoint == null || !serverEndPoint.Address.Equals(ip) || serverEndPoint.Port != udpPort;
+                    IPEndPoint cur = serverEndPoint;
+                    bool changed = cur == null || !cur.Address.Equals(ip) || cur.Port != udpPort;
                     serverEndPoint = new IPEndPoint(ip, udpPort);
                     if (info.httpPort > 0)
                         serverHttpPort = info.httpPort;
@@ -719,8 +1660,10 @@ namespace PicoArena
                     if (changed)
                     {
                         lastServerPacketTime = float.NegativeInfinity;
-                        Debug.Log($"[PicoArena V2] HTTP /api/info fallback discovered server at {serverEndPoint} (HTTP :{serverHttpPort})");
+                        lastServerPacketMonoSec = double.NegativeInfinity;
+                        Debug.Log($"[PicoArena V3] HTTP /api/info fallback discovered server at {serverEndPoint} (HTTP :{serverHttpPort})");
                         RequestRoomList();
+                        SendPingNow();
                     }
                 }
             }
@@ -728,6 +1671,9 @@ namespace PicoArena
 
         private void MaybeStartHttpDiscoveryFallback(float now)
         {
+            // Localhost HTTP fallback only makes sense on desktop; on PICO headsets 127.0.0.1 is the headset itself.
+            if (!Application.isEditor && Application.platform == RuntimePlatform.Android)
+                return;
             if (disposed || httpFallbackInFlight || serverPinned || InRoom)
                 return;
             bool needFallback = discoverySocket == null
@@ -770,52 +1716,24 @@ namespace PicoArena
             });
         }
 
-        private void DrainDiscovery(float now)
+        private void DrainDiscoveryQueue(float now)
         {
-            if (discoverySocket == null)
-                return;
             int budget = 64;
-            while (discoverySocket.Available > 0 && budget-- > 0)
+            while (budget-- > 0 && inboundBeacons.TryDequeue(out InboundBeacon beacon))
             {
-                byte[] data;
-                var ep = new IPEndPoint(IPAddress.Any, 0);
                 try
                 {
-                    data = discoverySocket.Receive(ref ep);
-                }
-                catch (SocketException se)
-                {
-                    if (se.SocketErrorCode == SocketError.WouldBlock)
-                        break;
-                    if (se.SocketErrorCode == SocketError.ConnectionReset ||
-                        se.SocketErrorCode == SocketError.Interrupted)
-                        continue;
-                    break;
-                }
-                catch
-                {
-                    break;
-                }
-
-                if (data == null || data.Length == 0)
-                    continue;
-
-                try
-                {
-                    string text = Encoding.UTF8.GetString(data);
-                    if (!text.StartsWith(ServerBeaconPrefix, StringComparison.Ordinal))
-                        continue;
-
-                    string[] parts = text.Substring(ServerBeaconPrefix.Length).Split('|');
+                    string[] parts = beacon.Text.Substring(ServerBeaconPrefix.Length).Split('|');
                     if (parts.Length < 2)
                         continue;
                     if (!int.TryParse(parts[0], out int udpPort) || udpPort <= 0)
                         udpPort = ServerUdpPort;
                     int.TryParse(parts[1], out int httpPort);
 
-                    bool sameEndpoint = serverEndPoint != null &&
-                        serverEndPoint.Address.Equals(ep.Address) &&
-                        serverEndPoint.Port == udpPort;
+                    IPEndPoint cur = serverEndPoint;
+                    bool sameEndpoint = cur != null &&
+                        cur.Address.Equals(beacon.Address) &&
+                        cur.Port == udpPort;
 
                     if (serverPinned)
                     {
@@ -830,23 +1748,24 @@ namespace PicoArena
                         if (InRoom && !sameEndpoint)
                             continue;
 
-                        bool currentAlive = serverEndPoint != null &&
+                        bool currentAlive = cur != null &&
                             (now - lastServerPacketTime <= ServerSilenceTimeout || now - lastBeaconTime <= ServerSilenceTimeout);
                         if (!sameEndpoint && currentAlive)
                             continue;
 
                         if (!sameEndpoint)
                         {
-                            serverEndPoint = new IPEndPoint(ep.Address, udpPort);
+                            serverEndPoint = new IPEndPoint(beacon.Address, udpPort);
                             lastServerPacketTime = float.NegativeInfinity;
-                            Debug.Log($"[PicoArena V2] Discovered control server at {serverEndPoint} (HTTP :{(httpPort > 0 ? httpPort : serverHttpPort)})");
+                            lastServerPacketMonoSec = double.NegativeInfinity;
+                            Debug.Log($"[PicoArena V3] Discovered control server at {serverEndPoint} (HTTP :{(httpPort > 0 ? httpPort : serverHttpPort)})");
+                            SendPingNow();
                         }
                         if (httpPort > 0)
                             serverHttpPort = httpPort;
                         lastBeaconTime = now;
                     }
 
-                    // Parse rooms_csv: code:count:max:hp:dur:state;...
                     if (parts.Length >= 3)
                         ParseBeaconRooms(parts[2]);
                 }
@@ -854,6 +1773,109 @@ namespace PicoArena
                 {
                 }
             }
+        }
+
+        private void DrainGameQueues(float now, double monoNow)
+        {
+            double lastMono = Volatile.Read(ref lastServerPacketMonoSec);
+            if (!double.IsInfinity(lastMono))
+            {
+                float ageSec = (float)Math.Max(0.0, monoNow - lastMono);
+                lastServerPacketTime = now - ageSec;
+            }
+
+            int budget = 64;
+            while (budget-- > 0 && inboundControls.TryDequeue(out InboundControl ctrl))
+            {
+                if (ctrl.Type == MsgRoomState)
+                    HandleRoomState(ctrl.Json, now);
+                else if (ctrl.Type == MsgRoomList)
+                    HandleRoomList(ctrl.Json);
+                else if (ctrl.Type == MsgKicked)
+                    HandleKickedPacket(ctrl.Json);
+                else if (ctrl.Type == MsgDirectorJoin && monoNow - ctrl.MonoSec <= 3.0 && CanAcceptDirectorJoin)
+                    directorJoinOffer = ParseDirectorJoinOffer(ctrl.Json, localId, directorJoinToken);
+            }
+
+            budget = 256;
+            while (budget-- > 0 && inboundPoses.TryDequeue(out InboundPose p))
+            {
+                if (!InRoom)
+                    continue;
+                ApplyInboundPose(p, now);
+            }
+
+            budget = 64;
+            while (budget-- > 0 && inboundFires.TryDequeue(out RemoteFireEvent fe))
+            {
+                if (!InRoom)
+                    continue;
+                string key = fe.Rejected ? $"reject:{fe.ClientSequence}" : $"{fe.ClientId}:{fe.SeqId}";
+                if (TryMarkSeen(seenFireKeys, seenFireOrder, key))
+                    fireQueue.Enqueue(fe);
+            }
+
+            budget = 64;
+            while (budget-- > 0 && inboundHits.TryDequeue(out RemoteHitEvent he))
+            {
+                if (!InRoom)
+                    continue;
+                string key = $"{he.AttackerSlot}:{he.VictimId}:{he.SeqId}";
+                if (TryMarkSeen(seenHitKeys, seenHitOrder, key))
+                    hitQueue.Enqueue(he);
+            }
+        }
+
+        private void ApplyInboundPose(InboundPose p, float now)
+        {
+            Vector3 headVel = Vector3.zero;
+            Vector3 shieldVel = Vector3.zero;
+            if (RemotePoses.TryGetValue(p.ClientId, out RemotePoseState existing))
+            {
+                if (p.Seq <= existing.LastSeq && existing.LastSeq - p.Seq < 10000)
+                    return;
+
+                double dt = p.ArrivedMonoSec - existing.ArrivedMonoSec;
+                if (dt > 0.004 && dt < 0.25)
+                {
+                    float invDt = (float)(1.0 / dt);
+                    Vector3 instHeadVel = (p.HeadPos - existing.HeadPos) * invDt;
+                    if (instHeadVel.sqrMagnitude > 36f) // Clamp unrealistic teleports (>6 m/s)
+                        instHeadVel = instHeadVel.normalized * 6f;
+                    headVel = Vector3.Lerp(existing.HeadVel, instHeadVel, 0.45f);
+
+                    if (p.ShieldActive && existing.ShieldActive)
+                    {
+                        Vector3 instShieldVel = (p.ShieldPos - existing.ShieldPos) * invDt;
+                        if (instShieldVel.sqrMagnitude > 64f)
+                            instShieldVel = instShieldVel.normalized * 8f;
+                        shieldVel = Vector3.Lerp(existing.ShieldVel, instShieldVel, 0.45f);
+                    }
+                }
+            }
+
+            var state = new RemotePoseState
+            {
+                ClientId = p.ClientId,
+                Slot = p.Slot,
+                HeadPos = p.HeadPos,
+                HeadRot = p.HeadRot,
+                HeadYaw = p.HeadRot.eulerAngles.y,
+                HeadVel = headVel,
+                ShieldActive = p.ShieldActive,
+                ShieldPos = p.ShieldPos,
+                ShieldRot = p.ShieldRot,
+                ShieldVel = shieldVel,
+                PetalsLeft = p.Petals,
+                KoScore = p.Ko,
+                Hand = p.Hand,
+                ReceivedAt = now,
+                ArrivedMonoSec = p.ArrivedMonoSec,
+                LastSeq = p.Seq,
+                Valid = true
+            };
+            RemotePoses[p.ClientId] = state;
+            RemotePose = state;
         }
 
         private void ParseBeaconRooms(string csv)
@@ -908,87 +1930,70 @@ namespace PicoArena
             roomListDirty = true;
         }
 
-        private void DrainGame(float now)
-        {
-            if (gameSocket == null)
-                return;
-            int budget = 128;
-            while (gameSocket.Available > 0 && budget-- > 0)
-            {
-                byte[] data;
-                var ep = new IPEndPoint(IPAddress.Any, 0);
-                try
-                {
-                    data = gameSocket.Receive(ref ep);
-                }
-                catch (SocketException se)
-                {
-                    if (se.SocketErrorCode == SocketError.WouldBlock)
-                        break;
-                    if (se.SocketErrorCode == SocketError.ConnectionReset ||
-                        se.SocketErrorCode == SocketError.Interrupted)
-                        continue;
-                    break;
-                }
-                catch
-                {
-                    break;
-                }
-
-                if (data == null || data.Length < 1)
-                    continue;
-
-                if (serverEndPoint == null && !serverPinned)
-                    serverEndPoint = ep;
-                if (serverEndPoint != null && (serverPinned || InRoom) &&
-                    (!ep.Address.Equals(serverEndPoint.Address) || ep.Port != serverEndPoint.Port))
-                    continue;
-                lastServerPacketTime = now;
-
-                try
-                {
-                    byte type = data[0];
-                    if (type == MsgRoomState && data.Length > 1)
-                    {
-                        string json = Encoding.UTF8.GetString(data, 1, data.Length - 1);
-                        HandleRoomState(json);
-                    }
-                    else if (type == MsgRoomList && data.Length > 1)
-                    {
-                        string json = Encoding.UTF8.GetString(data, 1, data.Length - 1);
-                        HandleRoomList(json);
-                    }
-                    else if (type == MsgKicked)
-                    {
-                        string json = data.Length > 1 ? Encoding.UTF8.GetString(data, 1, data.Length - 1) : "";
-                        HandleKickedPacket(json);
-                    }
-                    else if (type == MsgPose && data.Length >= 76)
-                    {
-                        HandlePosePacket(data, now);
-                    }
-                    else if (type == MsgFire && data.Length >= 40)
-                    {
-                        HandleFirePacket(data);
-                    }
-                    else if (type == MsgHit && data.Length >= 18)
-                    {
-                        HandleHitPacket(data);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogWarning($"[PicoArena V2] Packet parse error: {ex.Message}");
-                }
-            }
-        }
-
-        private void HandleRoomState(string json)
+        internal static DirectorJoinOffer ParseDirectorJoinOffer(string json, string localId, string token)
         {
             try
             {
+                DirectorJoinOffer offer = JsonUtility.FromJson<DirectorJoinOffer>(json);
+                if (offer == null || offer.id != localId || offer.token != token
+                    || !Guid.TryParseExact(offer.requestId, "N", out _) || offer.team < -1 || offer.team > 1
+                    || offer.code == null || offer.code.Length != 4)
+                    return null;
+                foreach (char digit in offer.code)
+                    if (digit < '0' || digit > '9')
+                        return null;
+                return offer;
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        private void HandleRoomState(string json, float now)
+        {
+            try
+            {
+                // Fast-path skip identical unchanged 2Hz heartbeats when already synced
+                if (InRoom && json == lastRoomStateJson)
+                {
+                    lastRoomStateTime = now;
+                    return;
+                }
+
                 RoomStateDto dto = JsonUtility.FromJson<RoomStateDto>(json);
-                if (dto == null || string.IsNullOrEmpty(dto.code))
+                if (dto != null && InRoom && dto.code == currentRoom.code && dto.stateSerial > 0 &&
+                    dto.stateSerial <= currentRoom.stateSerial && now - lastRoomStateTime < 3f)
+                    return;
+                if (dto == null)
+                    return;
+
+                if (!string.IsNullOrEmpty(dto.error))
+                {
+                    if (pendingRoomCode == null && !InRoom)
+                        return;
+                    RoomError = dto.error;
+                    pendingRoomCode = null;
+                    pendingDirectorJoinId = null;
+                    pendingTeam = -1;
+                    pendingJoinManual = false;
+                    lastJoinedRoomCode = null;
+                    lastJoinedTeam = -1;
+                    CurrentRoom = null;
+                    LocalSlot = 255;
+                    RemotePoses.Clear();
+                    lastTrackingJson = null;
+                    lastTrackingSent = float.NegativeInfinity;
+                    lastRoomStateTime = float.NegativeInfinity;
+                    lastRoomStateJson = null;
+                    roomStateDirty = true;
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(dto.code))
+                    return;
+                string expectedCode = pendingRoomCode ?? currentRoom?.code ?? lastJoinedRoomCode;
+                if (string.IsNullOrEmpty(expectedCode) || dto.code != expectedCode)
                     return;
                 if (dto.rules == null)
                     dto.rules = new RoomRulesDto();
@@ -1011,10 +2016,14 @@ namespace PicoArena
 
                 if (!foundSelf)
                 {
-                    bool wasInThisRoom = InRoom && CurrentRoom.code == dto.code;
+                    bool wasInThisRoom = InRoom && currentRoom.code == dto.code;
                     CurrentRoom = null;
                     LocalSlot = 255;
                     RemotePoses.Clear();
+                    lastTrackingJson = null;
+                    lastTrackingSent = float.NegativeInfinity;
+                    lastRoomStateTime = float.NegativeInfinity;
+                    lastRoomStateJson = null;
                     roomStateDirty = true;
                     if (wasInThisRoom && kickedRoomCode == null && !string.IsNullOrEmpty(lastJoinedRoomCode))
                     {
@@ -1026,10 +2035,14 @@ namespace PicoArena
                     return;
                 }
 
+                RoomError = "";
+                lastRoomStateTime = now;
+                lastRoomStateJson = json;
                 CurrentRoom = dto;
                 if (dto.code == pendingRoomCode)
                 {
                     pendingRoomCode = null;
+                    pendingDirectorJoinId = null;
                     pendingJoinManual = false;
                 }
                 lastJoinedRoomCode = dto.code;
@@ -1038,13 +2051,13 @@ namespace PicoArena
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[PicoArena V2] Failed to parse ROOM_STATE: {ex.Message}");
+                Debug.LogWarning($"[PicoArena V3] Failed to parse ROOM_STATE: {ex.Message}");
             }
         }
 
         private void HandleKickedPacket(string json)
         {
-            string code = CurrentRoom != null ? CurrentRoom.code : lastJoinedRoomCode;
+            string code = currentRoom != null ? currentRoom.code : lastJoinedRoomCode;
             if (!string.IsNullOrEmpty(json))
             {
                 try
@@ -1067,15 +2080,25 @@ namespace PicoArena
                 || !string.IsNullOrEmpty(pendingRoomCode)
                 || !string.IsNullOrEmpty(lastJoinedRoomCode);
 
+            RoomError = "";
             pendingRoomCode = null;
+            pendingDirectorJoinId = null;
             pendingTeam = -1;
             pendingJoinManual = false;
             lastJoinedRoomCode = null;
             lastJoinedTeam = -1;
+            lastTrackingJson = null;
+            lastTrackingSent = float.NegativeInfinity;
+            lastRoomStateTime = float.NegativeInfinity;
+            lastRoomStateJson = null;
             CurrentRoom = null;
             LocalSlot = 255;
             LocalTeam = 0;
             RemotePoses.Clear();
+            RemotePose = default;
+            fireQueue.Clear();
+            hitQueue.Clear();
+            delayedRetries.Clear();
             seenFireKeys.Clear();
             seenFireOrder.Clear();
             seenHitKeys.Clear();
@@ -1103,100 +2126,6 @@ namespace PicoArena
             }
         }
 
-        private void HandlePosePacket(byte[] data, float now)
-        {
-            byte slot = data[1];
-            string cid = DecodeFixedId(data, 2);
-            if (string.IsNullOrEmpty(cid) || cid == localId)
-                return;
-
-            int o = 10;
-            int seq = GetInt(data, ref o);
-            if (RemotePoses.TryGetValue(cid, out RemotePoseState existing))
-            {
-                if (seq <= existing.LastSeq && existing.LastSeq - seq < 10000)
-                    return;
-            }
-
-            Vector3 headPos = GetVec3(data, ref o);
-            Quaternion headRot = GetQuat(data, ref o);
-            bool shieldOn = data[o++] != 0;
-            Vector3 shieldPos = GetVec3(data, ref o);
-            Quaternion shieldRot = GetQuat(data, ref o);
-            int petals = data[o++];
-            int ko = GetInt(data, ref o);
-
-            var state = new RemotePoseState
-            {
-                ClientId = cid,
-                Slot = slot,
-                HeadPos = headPos,
-                HeadRot = headRot,
-                HeadYaw = headRot.eulerAngles.y,
-                ShieldActive = shieldOn,
-                ShieldPos = shieldPos,
-                ShieldRot = shieldRot,
-                PetalsLeft = petals,
-                KoScore = ko,
-                ReceivedAt = now,
-                LastSeq = seq,
-                Valid = true
-            };
-            RemotePoses[cid] = state;
-            RemotePose = state;
-        }
-
-        private void HandleFirePacket(byte[] data)
-        {
-            byte slot = data[1];
-            string cid = DecodeFixedId(data, 2);
-            if (string.IsNullOrEmpty(cid) || cid == localId)
-                return;
-
-            int o = 10;
-            int seq = GetInt(data, ref o);
-            Vector3 origin = GetVec3(data, ref o);
-            Vector3 dir = GetVec3(data, ref o);
-            bool charged = data[o++] != 0;
-            int team = data[o++];
-
-            string key = $"{cid}:{seq}";
-            if (TryMarkSeen(seenFireKeys, seenFireOrder, key))
-            {
-                fireQueue.Enqueue(new RemoteFireEvent
-                {
-                    Slot = slot,
-                    ClientId = cid,
-                    SeqId = seq,
-                    Origin = origin,
-                    Direction = dir,
-                    Charged = charged,
-                    Team = team
-                });
-            }
-        }
-
-        private void HandleHitPacket(byte[] data)
-        {
-            byte attackerSlot = data[1];
-            string victimId = DecodeFixedId(data, 2);
-            int o = 10;
-            int seq = GetInt(data, ref o);
-            int dmg = GetInt(data, ref o);
-
-            string key = $"{attackerSlot}:{victimId}:{seq}";
-            if (TryMarkSeen(seenHitKeys, seenHitOrder, key))
-            {
-                hitQueue.Enqueue(new RemoteHitEvent
-                {
-                    AttackerSlot = attackerSlot,
-                    VictimId = victimId,
-                    SeqId = seq,
-                    Damage = dmg
-                });
-            }
-        }
-
         internal static bool TryMarkSeen(HashSet<string> set, Queue<string> order, string key)
         {
             if (!set.Add(key))
@@ -1213,6 +2142,21 @@ namespace PicoArena
         private static UdpClient BindEphemeralUdp()
         {
             var client = new UdpClient(0) { EnableBroadcast = true };
+            try
+            {
+                client.Client.ReceiveBufferSize = UdpBufferBytes;
+                client.Client.SendBufferSize = UdpBufferBytes;
+            }
+            catch
+            {
+            }
+            try
+            {
+                client.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.TypeOfService, UdpDscpEfTos);
+            }
+            catch
+            {
+            }
             try
             {
                 const int SioUdpConnReset = -1744830452;
@@ -1323,10 +2267,18 @@ namespace PicoArena
             b[o++] = (byte)(v >> 24);
         }
 
+        internal static void PutUInt(byte[] b, ref int o, uint v)
+        {
+            b[o++] = (byte)v;
+            b[o++] = (byte)(v >> 8);
+            b[o++] = (byte)(v >> 16);
+            b[o++] = (byte)(v >> 24);
+        }
+
         internal static void PutFloat(byte[] b, ref int o, float v)
         {
-            Buffer.BlockCopy(BitConverter.GetBytes(v), 0, b, o, 4);
-            o += 4;
+            var bits = new FloatIntBits { FloatValue = v };
+            PutInt(b, ref o, bits.IntValue);
         }
 
         internal static void PutVec3(byte[] b, ref int o, Vector3 v)
@@ -1351,11 +2303,17 @@ namespace PicoArena
             return v;
         }
 
-        internal static float GetFloat(byte[] b, ref int o)
+        internal static uint GetUInt(byte[] b, ref int o)
         {
-            float v = BitConverter.ToSingle(b, o);
+            uint v = (uint)b[o] | ((uint)b[o + 1] << 8) | ((uint)b[o + 2] << 16) | ((uint)b[o + 3] << 24);
             o += 4;
             return v;
+        }
+
+        internal static float GetFloat(byte[] b, ref int o)
+        {
+            var bits = new FloatIntBits { IntValue = GetInt(b, ref o) };
+            return bits.FloatValue;
         }
 
         internal static Vector3 GetVec3(byte[] b, ref int o) =>
@@ -1371,6 +2329,8 @@ namespace PicoArena
             disposed = true;
             try { gameSocket?.Close(); } catch { }
             try { discoverySocket?.Close(); } catch { }
+            try { gameRecvThread?.Join(150); } catch { }
+            try { discRecvThread?.Join(150); } catch { }
             try { httpClient?.Dispose(); } catch { }
         }
     }

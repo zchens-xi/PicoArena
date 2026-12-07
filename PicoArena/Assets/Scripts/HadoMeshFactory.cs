@@ -264,13 +264,169 @@ namespace PicoArena
             return BuildOctagonLoft("HADO Target Drone", rings, 0.50f, 0.50f, true);
         }
 
+        // Arena-local silhouette shared with the Web spectator. Keep ShieldFaceRadius for collision.
+        internal static readonly Vector2[] PrismShieldOutline =
+        {
+            new Vector2(-0.48f, 0.12f), new Vector2(-0.38f, 0.36f),
+            new Vector2(0.38f, 0.36f), new Vector2(0.48f, 0.12f),
+            new Vector2(0.29f, -0.30f), new Vector2(0.075f, -0.49f),
+            new Vector2(-0.075f, -0.49f), new Vector2(-0.29f, -0.30f)
+        };
+
+        internal static Mesh CreatePrismShield(bool rim, bool flat = false)
+        {
+            var vertices = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var triangles = new List<int>();
+            Vector3 Point(Vector2 point, float scale)
+            {
+                point *= scale;
+                return new Vector3(point.x, point.y, flat ? 0f : 0.075f * (1f - point.sqrMagnitude / (0.54f * 0.54f)));
+            }
+            for (int i = 0; i < PrismShieldOutline.Length; i++)
+            {
+                Vector2 a = PrismShieldOutline[i];
+                Vector2 b = PrismShieldOutline[(i + 1) % PrismShieldOutline.Length];
+                int start = vertices.Count;
+                vertices.Add(Point(a, 1f));
+                vertices.Add(Point(b, 1f));
+                vertices.Add(Point(b, rim ? 0.945f : 0.46f));
+                vertices.Add(Point(a, rim ? 0.945f : 0.46f));
+                triangles.AddRange(new[] { start, start + 1, start + 2, start, start + 2, start + 3 });
+                if (rim)
+                    triangles.AddRange(new[] { start, start + 2, start + 1, start, start + 3, start + 2 });
+                if (!rim)
+                {
+                    vertices.Add(Point(Vector2.zero, 0f));
+                    triangles.AddRange(new[] { start + 3, start + 2, start + 4 });
+                }
+            }
+            foreach (Vector3 v in vertices)
+                uv.Add(new Vector2(v.x + 0.5f, v.y + 0.5f));
+            var mesh = new Mesh { name = rim ? "Prism shield rim" : "Prism shield face" };
+            mesh.SetVertices(vertices);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(triangles, 0);
+            mesh.RecalculateNormals();
+            return mesh;
+        }
+
+        internal static Mesh CreatePrismFin()
+        {
+            // Sweep the trailing edge 22° and raise a separate ridge on both sides.
+            var outline = new[]
+            {
+                new Vector2(-0.5f, -0.18f), new Vector2(-0.28f, 0.14f),
+                new Vector2(0.50f, 0.46f), new Vector2(0.30f, 0.12f),
+                new Vector2(-0.12f, -0.32f)
+            };
+            return CreateFacetedPrism("Floating fin", outline, 0.27f);
+        }
+
+        internal static Mesh CreatePrismCore() => CreateFacetedPrism("Prism dart core",
+            new[] { new Vector2(0f, 0.98f), new Vector2(0.31f, 0.25f), new Vector2(0.34f, -0.21f),
+                new Vector2(0f, -0.65f), new Vector2(-0.34f, -0.21f), new Vector2(-0.31f, 0.25f) }, 0.32f);
+
+        private static Mesh CreateFacetedPrism(string name, Vector2[] outline, float ridge)
+        {
+            var vertices = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var triangles = new List<int>();
+            for (int side = -1; side <= 1; side += 2)
+            {
+                for (int i = 0; i < outline.Length; i++)
+                {
+                    Vector2 a = outline[i];
+                    Vector2 b = outline[(i + 1) % outline.Length];
+                    var start = new Vector3(a.x, a.y, 0f);
+                    var end = new Vector3(b.x, b.y, 0f);
+                    AddFacetTri(vertices, uv, triangles, side > 0 ? end : start, side > 0 ? start : end,
+                        new Vector3(0f, 0.10f, side * ridge));
+                }
+            }
+            var mesh = new Mesh { name = name };
+            mesh.SetVertices(vertices);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(triangles, 0);
+            mesh.RecalculateNormals();
+            return mesh;
+        }
+
+        internal static Mesh CreatePrismGlint()
+        {
+            var vertices = new[] { new Vector3(-0.5f, -0.5f), new Vector3(0.5f, -0.5f),
+                new Vector3(0.5f, 0.5f), new Vector3(-0.5f, 0.5f) };
+            var mesh = new Mesh
+            {
+                name = "Prism glint plane", vertices = vertices,
+                uv = new[] { Vector2.zero, Vector2.right, Vector2.one, Vector2.up },
+                triangles = new[] { 0, 1, 2, 0, 2, 3 }
+            };
+            mesh.RecalculateNormals();
+            return mesh;
+        }
+
+        internal static Mesh CreatePrismContactOutline()
+        {
+            var vertices = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var triangles = new List<int>();
+            Vector3[] arm = { new Vector3(0f, .29f), new Vector3(-.085f, .56f),
+                Vector3.up, new Vector3(.085f, .56f) };
+            for (int side = 0; side < 4; side++)
+            {
+                Quaternion rotation = Quaternion.Euler(0f, 0f, side * 90f);
+                for (int i = 0; i < arm.Length; i++)
+                {
+                    Vector3 a = rotation * arm[i], b = rotation * arm[(i + 1) % arm.Length];
+                    Vector3 edge = Vector3.Cross(Vector3.forward, b - a).normalized * .011f;
+                    AddFacetQuad(vertices, uv, triangles, a - edge, b - edge, b + edge, a + edge);
+                }
+            }
+            return FinalizeFacetedMesh("Hollow prism contact", vertices, uv, triangles);
+        }
+
+        internal static Mesh CreatePrismPanel(float aspect = 1f)
+        {
+            // Flat double-sided chamfered extrusion. The long cuts meet the edge at 18°.
+            float slope = aspect * Mathf.Tan(18f * Mathf.Deg2Rad);
+            float cut = Mathf.Min(0.18f, 0.26f / slope);
+            float rise = cut * slope;
+            var outline = new[]
+            {
+                new Vector2(-0.5f, -0.5f + rise), new Vector2(-0.5f + cut, -0.5f),
+                new Vector2(0.5f, -0.5f), new Vector2(0.5f, 0.5f - rise),
+                new Vector2(0.5f - cut, 0.5f), new Vector2(-0.5f, 0.5f)
+            };
+            var vertices = new List<Vector3>();
+            var uv = new List<Vector2>();
+            var triangles = new List<int>();
+            for (int i = 0; i < outline.Length; i++)
+            {
+                Vector2 a = outline[i], b = outline[(i + 1) % outline.Length];
+                Vector3 frontA = new Vector3(a.x, a.y, -0.5f), frontB = new Vector3(b.x, b.y, -0.5f);
+                Vector3 backA = new Vector3(a.x, a.y, 0.5f), backB = new Vector3(b.x, b.y, 0.5f);
+                AddFacetTri(vertices, uv, triangles, frontB, frontA, Vector3.back * 0.5f);
+                AddFacetTri(vertices, uv, triangles, backA, backB, Vector3.forward * 0.5f);
+                AddFacetQuad(vertices, uv, triangles, frontA, frontB, backB, backA);
+            }
+            var mesh = new Mesh { name = "18 degree tactical panel" };
+            mesh.SetVertices(vertices);
+            mesh.SetUVs(0, uv);
+            mesh.SetTriangles(triangles, 0);
+            mesh.RecalculateNormals();
+            return mesh;
+        }
+
+        internal const float ShieldFaceRadius = 0.54f;
+
         internal static Mesh CreateCurvedHexDomeShieldMesh()
         {
-            // Spherical-cap dome bowing outward along +Z (facing incoming orbs)
-            const float radius = 0.54f;
+            // High-resolution spherical-cap dome bowing outward along +Z (facing incoming orbs)
+            const float radius = ShieldFaceRadius;
             const float domeDepth = 0.135f;
-            const int radialRings = 6;
-            const int angularSegments = 24;
+            const int radialRings = 10;
+            const int angularSegments = 36;
 
             var verts = new List<Vector3>(1 + radialRings * angularSegments);
             var normals = new List<Vector3>(1 + radialRings * angularSegments);
@@ -297,7 +453,6 @@ namespace PicoArena
                 }
             }
 
-            // Center fan
             for (int s = 0; s < angularSegments; s++)
             {
                 int cur = 1 + s;
@@ -307,7 +462,6 @@ namespace PicoArena
                 tris.Add(next);
             }
 
-            // Outer concentric bands
             for (int r = 1; r < radialRings; r++)
             {
                 int row0 = 1 + (r - 1) * angularSegments;
@@ -339,13 +493,15 @@ namespace PicoArena
 
         internal static Mesh CreateCurvedHexDomeFrameMesh()
         {
+            // Sleek, uncluttered perimeter hex emitter bezel + 6 precision emitter nodes
+            // (keeps center crystal-clear so the holographic HadoHexShield shader shines cleanly)
             const int sides = 6;
-            const float radius = 0.54f;
+            const float radius = ShieldFaceRadius;
             const float domeDepth = 0.135f;
 
-            var verts = new List<Vector3>(256);
-            var uvs = new List<Vector2>(256);
-            var tris = new List<int>(384);
+            var verts = new List<Vector3>(192);
+            var uvs = new List<Vector2>(192);
+            var tris = new List<int>(288);
 
             Vector3 DomePoint(Vector2 xy, float zBias = 0.004f)
             {
@@ -372,21 +528,17 @@ namespace PicoArena
                 }
             }
 
-            // Outer curved hex bezel + middle honeycomb ring + inner core hex
-            AddCurvedHexLoop(0.555f, 0.505f, 0.006f);
-            AddCurvedHexLoop(0.365f, 0.334f, 0.007f);
-            AddCurvedHexLoop(0.185f, 0.162f, 0.008f);
+            // Razor-crisp outer hex emitter rim + delicate inner accent contour
+            AddCurvedHexLoop(0.556f, 0.528f, 0.006f);
+            AddCurvedHexLoop(0.502f, 0.491f, 0.005f);
 
-            // 6 radial honeycomb struts + corner anchor brackets
+            // 6 sleek corner projector brackets around perimeter
             for (int i = 0; i < sides; i++)
             {
                 float a = Mathf.PI * 2f * i / sides + Mathf.PI / 6f;
                 Vector2 dir = new Vector2(Mathf.Cos(a), Mathf.Sin(a));
-                Vector2 perp = new Vector2(-dir.y, dir.x) * 0.014f;
-                AddCurvedQuad(dir * 0.175f - perp, dir * 0.515f - perp, dir * 0.515f + perp, dir * 0.175f + perp, 0.006f);
-
-                Vector2 nodePerp = new Vector2(-dir.y, dir.x) * 0.032f;
-                AddCurvedQuad(dir * 0.500f - nodePerp, dir * 0.578f - nodePerp, dir * 0.578f + nodePerp, dir * 0.500f + nodePerp, 0.010f);
+                Vector2 nodePerp = new Vector2(-dir.y, dir.x) * 0.024f;
+                AddCurvedQuad(dir * 0.486f - nodePerp, dir * 0.580f - nodePerp, dir * 0.580f + nodePerp, dir * 0.486f + nodePerp, 0.010f);
             }
 
             return FinalizeFacetedMesh("HADO Curved Hex Frame", verts, uvs, tris);
@@ -394,7 +546,8 @@ namespace PicoArena
 
         internal static Mesh CreateEnergyRingMesh()
         {
-            const int segments = 32;
+            // High-resolution slim holographic gyro energy ring with 4 accelerator nodes
+            const int segments = 48;
             var verts = new List<Vector3>(segments * 8);
             var uvs = new List<Vector2>(segments * 8);
             var tris = new List<int>(segments * 12);
@@ -406,19 +559,18 @@ namespace PicoArena
                 float a0 = Mathf.PI * 2f * t0;
                 float a1 = Mathf.PI * 2f * t1;
 
-                bool node0 = (i % 8) < 2;
-                bool node1 = ((i + 1) % 8) < 2;
-                float rIn0 = node0 ? 0.80f : 0.86f;
-                float rOut0 = node0 ? 1.05f : 0.98f;
-                float rIn1 = node1 ? 0.80f : 0.86f;
-                float rOut1 = node1 ? 1.05f : 0.98f;
+                bool node0 = (i % 12) < 2;
+                bool node1 = ((i + 1) % 12) < 2;
+                float rIn0 = node0 ? 0.87f : 0.91f;
+                float rOut0 = node0 ? 1.04f : 0.985f;
+                float rIn1 = node1 ? 0.87f : 0.91f;
+                float rOut1 = node1 ? 1.04f : 0.985f;
 
                 Vector3 d0 = new Vector3(Mathf.Cos(a0), Mathf.Sin(a0), 0f);
                 Vector3 d1 = new Vector3(Mathf.Cos(a1), Mathf.Sin(a1), 0f);
 
-                // Front bevel & back bevel for 3D silhouette from any angle
-                AddFacetQuad(verts, uvs, tris, d0 * rOut0, d1 * rOut1, d1 * rIn1 + Vector3.forward * 0.028f, d0 * rIn0 + Vector3.forward * 0.028f);
-                AddFacetQuad(verts, uvs, tris, d0 * rIn0 - Vector3.forward * 0.028f, d1 * rIn1 - Vector3.forward * 0.028f, d1 * rOut1, d0 * rOut0);
+                AddFacetQuad(verts, uvs, tris, d0 * rOut0, d1 * rOut1, d1 * rIn1 + Vector3.forward * 0.022f, d0 * rIn0 + Vector3.forward * 0.022f);
+                AddFacetQuad(verts, uvs, tris, d0 * rIn0 - Vector3.forward * 0.022f, d1 * rIn1 - Vector3.forward * 0.022f, d1 * rOut1, d0 * rOut0);
             }
 
             return FinalizeFacetedMesh("HADO Energy Ring", verts, uvs, tris);
@@ -426,10 +578,10 @@ namespace PicoArena
 
         internal static Mesh CreateTaperedOrbWakeMesh()
         {
-            // 3-vaned helical tapered plasma wake extending from z = 0 back to z = -3.4
+            // 4-vaned helical tapered plasma comet wake extending from z = 0 back to z = -3.4
             // uv.x = 1 at orb head (z=0), uv.x = 0 at tail tip (z=-3.4)
-            const int slices = 10;
-            const int vanes = 3;
+            const int slices = 16;
+            const int vanes = 4;
             const float length = 3.4f;
 
             var verts = new List<Vector3>(vanes * (slices + 1) * 2);
@@ -444,10 +596,10 @@ namespace PicoArena
                 {
                     float u = 1f - (float)s / slices; // 1 at head -> 0 at tip
                     float z = -(1f - u) * length;
-                    float width = Mathf.Lerp(0.03f, 0.32f, u * u);
-                    float twist = baseAngle + (1f - u) * 1.45f;
+                    float width = Mathf.Lerp(0.015f, 0.36f, Mathf.Pow(u, 1.55f));
+                    float twist = baseAngle + (1f - u) * 2.35f;
                     Vector3 radial = new Vector3(Mathf.Cos(twist), Mathf.Sin(twist), 0f);
-                    verts.Add(radial * (width * 0.15f) + Vector3.forward * z);
+                    verts.Add(radial * (width * 0.10f) + Vector3.forward * z);
                     verts.Add(radial * width + Vector3.forward * z);
                     uvs.Add(new Vector2(u, 0.5f));
                     uvs.Add(new Vector2(u, 1.0f));
@@ -513,8 +665,8 @@ namespace PicoArena
 
         internal static Mesh CreateElectricArcRingMesh()
         {
-            // Jagged 24-segment lightning crown ring around radius ~0.92..1.14
-            const int segments = 24;
+            // Razor-crisp 32-segment electric plasma arc ring around radius ~0.94..1.08
+            const int segments = 32;
             var verts = new List<Vector3>(segments * 4);
             var uvs = new List<Vector2>(segments * 4);
             var tris = new List<int>(segments * 6);
@@ -523,13 +675,13 @@ namespace PicoArena
             {
                 float a0 = Mathf.PI * 2f * i / segments;
                 float a1 = Mathf.PI * 2f * (i + 1) / segments;
-                float jag0 = ((i * 7) % 3 == 0) ? 1.12f : ((i % 2 == 0) ? 0.90f : 1.00f);
-                float jag1 = (((i + 1) * 7) % 3 == 0) ? 1.12f : (((i + 1) % 2 == 0) ? 0.90f : 1.00f);
+                float jag0 = ((i * 7) % 3 == 0) ? 1.07f : ((i % 2 == 0) ? 0.94f : 1.00f);
+                float jag1 = (((i + 1) * 7) % 3 == 0) ? 1.07f : (((i + 1) % 2 == 0) ? 0.94f : 1.00f);
 
                 Vector3 d0 = new Vector3(Mathf.Cos(a0), Mathf.Sin(a0), 0f);
                 Vector3 d1 = new Vector3(Mathf.Cos(a1), Mathf.Sin(a1), 0f);
                 AddFacetQuad(verts, uvs, tris,
-                    d0 * (jag0 + 0.055f), d1 * (jag1 + 0.055f), d1 * (jag1 - 0.055f), d0 * (jag0 - 0.055f));
+                    d0 * (jag0 + 0.022f), d1 * (jag1 + 0.022f), d1 * (jag1 - 0.022f), d0 * (jag0 - 0.022f));
             }
 
             return FinalizeFacetedMesh("HADO Electric Arc Ring", verts, uvs, tris);

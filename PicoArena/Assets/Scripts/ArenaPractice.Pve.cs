@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.XR;
@@ -25,9 +26,16 @@ namespace PicoArena
         internal const int MaxDummyHp = 8;
         internal const float DummyHitHeight = 1.15f;
         internal const float DummyHitRadius = 0.48f;
+        internal const float MinPlacementSpacing = 0.9f;
+
+        private const float DummyHealthBarWidth = 0.46f;
+        private const string PracticeDifficultyKey = "practice.difficulty";
+        private const string PracticeHealthKey = "practice.health";
+        private const string PracticeOffsetKey = "practice.distanceOffset";
 
         private readonly List<HadoOpponent> pveOpponents = new List<HadoOpponent>();
         private readonly List<Vector3> savedDummySpots = new List<Vector3>();
+        private readonly List<Vector3> placementCheckSpots = new List<Vector3>(MaxPracticeDummies);
         private Transform pveSpaceRoot;
         private Transform placementReticle;
         private Transform placementReticleRing;
@@ -39,10 +47,15 @@ namespace PicoArena
         private int pveWave;
         private int pveKoCount;
         private float readyAtTime;
+        private bool practicePrefsLoaded;
+        private string practiceNoticeText = "";
+        private Color practiceNoticeColor = PracticeStage.Cyan;
+        private float practiceNoticeUntil = float.NegativeInfinity;
 
         // Pre-match configurable AI settings for offline Practice mode
         internal int practiceDummyHp = 4;
         internal PracticeDifficulty practiceDifficulty = PracticeDifficulty.Normal;
+        internal int practiceExtraDistance;
 
         private int PlacedDummyCount => pveOpponents.Count;
         private bool HasSavedPracticeDummies => savedDummySpots.Count > 0;
@@ -79,6 +92,58 @@ namespace PicoArena
         internal float CurrentDummyOrbSpeed =>
             practiceDifficulty == PracticeDifficulty.Easy ? 3.6f
             : practiceDifficulty == PracticeDifficulty.Hard ? 6.2f : 4.8f;
+
+        internal static bool IsPlacementSpotOverlapping(Vector3 spot, IReadOnlyList<Vector3> existing, float minDistance = 0.9f)
+        {
+            if (existing == null || existing.Count == 0 || minDistance <= 0f)
+                return false;
+            if (float.IsNaN(spot.x) || float.IsNaN(spot.z) || float.IsInfinity(spot.x) || float.IsInfinity(spot.z))
+                return false;
+            float minDistSq = minDistance * minDistance;
+            for (int i = 0; i < existing.Count; i++)
+            {
+                Vector3 other = existing[i];
+                if (float.IsNaN(other.x) || float.IsNaN(other.z) || float.IsInfinity(other.x) || float.IsInfinity(other.z))
+                    continue;
+                float dx = spot.x - other.x;
+                float dz = spot.z - other.z;
+                if (dx * dx + dz * dz < minDistSq)
+                    return true;
+            }
+            return false;
+        }
+
+        private void LoadPracticePreferences()
+        {
+            int diff = Mathf.Clamp(PlayerPrefs.GetInt(PracticeDifficultyKey, (int)PracticeDifficulty.Normal),
+                (int)PracticeDifficulty.Easy, (int)PracticeDifficulty.Hard);
+            practiceDifficulty = (PracticeDifficulty)diff;
+            practiceDummyHp = Mathf.Clamp(PlayerPrefs.GetInt(PracticeHealthKey, 4), MinDummyHp, MaxDummyHp);
+            int offset = Mathf.Clamp(PlayerPrefs.GetInt(PracticeOffsetKey, 0), 0, 6);
+            practiceExtraDistance = (offset / 2) * 2;
+            practicePrefsLoaded = true;
+        }
+
+        private void SavePracticePreferences()
+        {
+            PlayerPrefs.SetInt(PracticeDifficultyKey, (int)practiceDifficulty);
+            PlayerPrefs.SetInt(PracticeHealthKey, practiceDummyHp);
+            PlayerPrefs.SetInt(PracticeOffsetKey, practiceExtraDistance);
+            PlayerPrefs.Save();
+        }
+
+        private void ShowPracticePlacementNotice(string message, Color color, float duration = 2.8f)
+        {
+            practiceNoticeText = message;
+            practiceNoticeColor = color;
+            practiceNoticeUntil = stageTime + duration;
+            if (practiceNoticeLabel)
+            {
+                practiceNoticeLabel.text = message;
+                practiceNoticeLabel.color = color;
+            }
+            ShowCallout(message, color, duration);
+        }
 
         private void EnsureHadoDomain()
         {
@@ -142,11 +207,16 @@ namespace PicoArena
 
         private void BeginPracticePlacement()
         {
+            if (!practicePrefsLoaded)
+                LoadPracticePreferences();
+
             ClearPveOpponents();
             pveMode = true;
             domainTransitioning = false;
             pveWave = 1;
             pveKoCount = 0;
+            practiceNoticeUntil = float.NegativeInfinity;
+            practiceNoticeText = "";
 
             // Unbounded transparent MR passthrough: no boundary walls or box
             if (pveSpaceRoot)
@@ -156,7 +226,7 @@ namespace PicoArena
                 view.backgroundColor = Color.clear;
 
             EnsurePlacementReticle();
-            placementReticle.gameObject.SetActive(true);
+            placementReticle.gameObject.SetActive(false);
             if (anchorOriginBeacon)
                 anchorOriginBeacon.gameObject.SetActive(true);
             RefreshPracticeSetupPanel();
@@ -169,23 +239,18 @@ namespace PicoArena
             if (next == practiceDummyHp)
                 return;
             practiceDummyHp = next;
+            SavePracticePreferences();
             audioFx?.PlayDodge();
             SendHaptic(XRNode.RightHand, 0.30f, 0.04f);
 
-            // Rebuild any already-placed dummies in place with the updated petal HP count!
+            // Update any already-placed dummies in place with the new HP count
             if (flowState == FlowState.PracticeSetup && pveOpponents.Count > 0)
             {
-                Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
-                var existingSpots = new List<Vector3>(pveOpponents.Count);
-                for (int i = 0; i < pveOpponents.Count; i++)
+                foreach (var opponent in pveOpponents)
                 {
-                    existingSpots.Add(pveOpponents[i].Home);
-                    if (pveOpponents[i].Body)
-                        Destroy(pveOpponents[i].Body.gameObject);
+                    opponent.ResetHealth(practiceDummyHp, setupMode: true);
+                    stage.UpdateLifeWings(opponent.LifeWings, opponent.PetalsLeft, 0, false, stageTime, true);
                 }
-                pveOpponents.Clear();
-                for (int i = 0; i < existingSpots.Count; i++)
-                    SpawnPracticeDummy(existingSpots[i], playerLocal);
             }
 
             RefreshPracticeSetupPanel();
@@ -195,6 +260,7 @@ namespace PicoArena
         internal void SetPracticeDifficulty(PracticeDifficulty difficulty)
         {
             practiceDifficulty = difficulty;
+            SavePracticePreferences();
             audioFx?.PlayDodge();
             SendHaptic(XRNode.RightHand, 0.32f, 0.05f);
             RefreshPracticeSetupPanel();
@@ -204,11 +270,22 @@ namespace PicoArena
                 2.0f);
         }
 
+        internal void CyclePracticeExtraDistance()
+        {
+            int normalized = Mathf.Clamp(practiceExtraDistance, 0, 6) / 2 * 2;
+            practiceExtraDistance = (normalized + 2) % 8;
+            SavePracticePreferences();
+            audioFx?.PlayDodge();
+            SendHaptic(XRNode.RightHand, 0.30f, 0.04f);
+            RefreshPracticeSetupPanel();
+            ShowCallout($"摆位加距已设为 +{practiceExtraDistance} 米", PracticeStage.Cyan, 1.8f);
+        }
+
         private void ClearPlacedPracticeDummies()
         {
             if (pveOpponents.Count == 0)
             {
-                ShowCallout("当前尚未放置任何假人", PracticeStage.Amber, 1.6f);
+                ShowPracticePlacementNotice("当前尚未放置任何假人", PracticeStage.Amber, 1.6f);
                 return;
             }
             for (int i = 0; i < pveOpponents.Count; i++)
@@ -217,7 +294,7 @@ namespace PicoArena
             audioFx?.PlayDodge();
             SendHaptic(XRNode.LeftHand, 0.30f, 0.05f);
             RefreshPracticeSetupPanel();
-            ShowCallout("已清空全部假人 (0/3) · 按左手 X 重新放置", PracticeStage.Amber, 2.5f);
+            ShowPracticePlacementNotice("已清空全部假人 (0/3) · 按左手 X 重新放置", PracticeStage.Amber, 2.5f);
         }
 
         private void RequestStartPracticeCombat()
@@ -229,7 +306,7 @@ namespace PicoArena
             {
                 audioFx?.PlayDamaged();
                 SendHaptic(XRNode.LeftHand, 0.45f, 0.08f);
-                ShowCallout("请先瞄准地面，按左手 X 放置至少 1 个假人！", PracticeStage.Crimson, 2.8f);
+                ShowPracticePlacementNotice("请先瞄准地面，按左手 X 放置至少 1 个假人！", PracticeStage.Crimson, 2.8f);
                 return;
             }
 
@@ -238,8 +315,7 @@ namespace PicoArena
             for (int i = 0; i < pveOpponents.Count; i++)
             {
                 savedDummySpots.Add(pveOpponents[i].Home);
-                if (pveOpponents[i].StatusLabel)
-                    pveOpponents[i].StatusLabel.text = $"假人 #{i + 1} · {PracticeDifficultyName}";
+                pveOpponents[i].SetCombatLabel(i + 1, PracticeDifficultyName);
             }
 
             if (placementReticle)
@@ -250,11 +326,11 @@ namespace PicoArena
             float firstInterval = CurrentDummyAttackInterval;
             for (int i = 0; i < pveOpponents.Count; i++)
             {
-                pveOpponents[i].Telegraphing = false;
+                pveOpponents[i].SetTelegraph(false);
                 pveOpponents[i].NextAttackAt = stageTime + CountdownDuration + 1.15f + i * (firstInterval * 0.35f);
             }
 
-            Debug.Log($"[PicoArena] 明确开始单人训练: 假人={pveOpponents.Count}, 血量={practiceDummyHp}, 难度={PracticeDifficultyName}");
+            Debug.Log($"[PicoArena] 明确开始单人训练: 假人={pveOpponents.Count}, 血量={practiceDummyHp}, 难度={PracticeDifficultyName}, 加距=+{practiceExtraDistance}m");
             BeginPracticeCombat();
         }
 
@@ -265,8 +341,20 @@ namespace PicoArena
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
             bool hoveringUi = hoveredButton != null;
 
-            if (placementReticle.gameObject.activeSelf == hoveringUi)
-                placementReticle.gameObject.SetActive(!hoveringUi);
+            placementCheckSpots.Clear();
+            for (int i = 0; i < pveOpponents.Count; i++)
+                placementCheckSpots.Add(pveOpponents[i].Home);
+
+            Vector3 spot = default;
+            bool floorValid = !hoveringUi && TryProjectAimToFloor(aimRay, playerLocal, out spot);
+            bool overlapping = floorValid && IsPlacementSpotOverlapping(spot, placementCheckSpots, MinPlacementSpacing);
+            float aimDistance = floorValid
+                ? Vector2.Distance(new Vector2(playerLocal.x, playerLocal.z), new Vector2(spot.x, spot.z))
+                : 0f;
+
+            bool showReticle = !hoveringUi && floorValid && PlacedDummyCount < MaxPracticeDummies;
+            if (placementReticle.gameObject.activeSelf != showReticle)
+                placementReticle.gameObject.SetActive(showReticle);
 
             if (anchorOriginBeacon && !anchorOriginBeacon.gameObject.activeSelf)
                 anchorOriginBeacon.gameObject.SetActive(true);
@@ -278,8 +366,7 @@ namespace PicoArena
                     anchorOriginLabel.transform.rotation);
             }
 
-            Vector3 spot = ProjectAimToFloor(aimRay, playerLocal);
-            if (!hoveringUi)
+            if (showReticle)
             {
                 placementReticle.localPosition = spot;
                 if (placementReticleRing)
@@ -290,11 +377,44 @@ namespace PicoArena
                 }
                 if (placementReticleLabel)
                 {
+                    placementReticleLabel.text = overlapping
+                        ? "与已有假人过近\n请换个位置"
+                        : $"落点 {aimDistance:0.0} 米 (+{practiceExtraDistance}米)\n按左手 X 放置";
+                    placementReticleLabel.color = overlapping ? PracticeStage.Crimson : PracticeStage.Cyan;
                     placementReticleLabel.transform.rotation = ArenaSpace.SafeLookRotation(
                         placementReticleLabel.transform.position - view.transform.position,
                         Vector3.up,
                         placementReticleLabel.transform.rotation);
                 }
+            }
+
+            if (practiceNoticeLabel && stageTime >= practiceNoticeUntil)
+            {
+                string statusText;
+                Color statusColor;
+                if (PlacedDummyCount >= MaxPracticeDummies)
+                {
+                    statusText = "最多放置 3 个假人，按右手 B 开始";
+                    statusColor = PracticeStage.Gold;
+                }
+                else if (overlapping)
+                {
+                    statusText = "与已有假人过近，请换个位置";
+                    statusColor = PracticeStage.Crimson;
+                }
+                else if (floorValid)
+                {
+                    statusText = $"当前落点：{aimDistance:0.0} 米 · 已放置 {PlacedDummyCount}/{MaxPracticeDummies}";
+                    statusColor = PracticeStage.Cyan;
+                }
+                else
+                {
+                    statusText = "右手向下瞄准地面 · 按左手 X 放置";
+                    statusColor = PracticeStage.Amber;
+                }
+                if (practiceNoticeLabel.text != statusText)
+                    practiceNoticeLabel.text = statusText;
+                practiceNoticeLabel.color = statusColor;
             }
 
             // Placed dummies stay 100% LOCKED to their anchor-relative floor position (op.Home) — NEVER follow the player!
@@ -306,16 +426,8 @@ namespace PicoArena
                 op.Body.localPosition = op.Home;
                 Vector3 flatToPlayer = new Vector3(playerLocal.x - op.Home.x, 0f, playerLocal.z - op.Home.z);
                 op.Body.localRotation = ArenaSpace.SafeLookRotation(flatToPlayer, Vector3.up, op.Body.localRotation);
-                if (op.PetalRing)
-                    op.PetalRing.localRotation = Quaternion.Euler(0f, 0f, stageTime * 55f);
-                if (op.StatusLabel)
-                {
-                    op.StatusLabel.transform.rotation = ArenaSpace.SafeLookRotation(
-                        op.StatusLabel.transform.position - view.transform.position,
-                        Vector3.up,
-                        op.StatusLabel.transform.rotation);
-                }
-                stage.AnimateHumanoid(op.Body, stageTime * 2f + op.Phase, 0f, 1f, 0f, 0f);
+                op.FaceStatus(view.transform.position);
+                op.UpdateMotion(stageTime, 0f, stage, stageTime * 2f + op.Phase, 0f, 0f);
             }
 
             if (clearPressed)
@@ -323,27 +435,39 @@ namespace PicoArena
 
             if (placePressed && !hoveringUi)
             {
-                bool replaced = false;
-                if (pveOpponents.Count >= MaxPracticeDummies)
+                if (PlacedDummyCount >= MaxPracticeDummies)
                 {
-                    if (pveOpponents[0].Body)
-                        Destroy(pveOpponents[0].Body.gameObject);
-                    pveOpponents.RemoveAt(0);
-                    replaced = true;
+                    audioFx?.PlayDamaged();
+                    SendHaptic(XRNode.LeftHand, 0.35f, 0.06f);
+                    ShowPracticePlacementNotice("最多放置 3 个假人，按右手 B 开始", PracticeStage.Amber, 2.8f);
                 }
+                else if (!floorValid)
+                {
+                    audioFx?.PlayDamaged();
+                    SendHaptic(XRNode.LeftHand, 0.35f, 0.06f);
+                    ShowPracticePlacementNotice("右手向下瞄准地面", PracticeStage.Amber, 2.4f);
+                }
+                else if (overlapping)
+                {
+                    audioFx?.PlayDamaged();
+                    SendHaptic(XRNode.LeftHand, 0.45f, 0.08f);
+                    ShowPracticePlacementNotice("与已有假人过近，请换个位置", PracticeStage.Crimson, 2.6f);
+                }
+                else
+                {
+                    SpawnPracticeDummy(spot, playerLocal);
+                    RelabelPracticeDummies();
+                    audioFx?.PlayDodge();
+                    ShowImpact(spot + Vector3.up * 0.25f, PracticeStage.Cyan, 1.25f);
+                    SendHaptic(XRNode.LeftHand, 0.42f, 0.06f);
+                    SendHaptic(XRNode.RightHand, 0.25f, 0.04f);
+                    RefreshPracticeSetupPanel();
 
-                SpawnPracticeDummy(spot, playerLocal);
-                RelabelPracticeDummies();
-                audioFx?.PlayDodge();
-                ShowImpact(spot + Vector3.up * 0.25f, PracticeStage.Cyan, 1.25f);
-                SendHaptic(XRNode.LeftHand, 0.42f, 0.06f);
-                SendHaptic(XRNode.RightHand, 0.25f, 0.04f);
-                RefreshPracticeSetupPanel();
-
-                string msg = replaced
-                    ? $"已达上限({pveOpponents.Count}/{MaxPracticeDummies})，已替换最早假人 · 按右手 B 开始训练"
-                    : $"假人已锁定地面 ({pveOpponents.Count}/{MaxPracticeDummies}) · 左手 X 续放 · 右手 B 开始";
-                ShowCallout(msg, replaced ? PracticeStage.Gold : PracticeStage.Cyan, 3.0f);
+                    string msg = PlacedDummyCount >= MaxPracticeDummies
+                        ? $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · 按右手 B 开始训练"
+                        : $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · 左手 X 续放 · 右手 B 开始";
+                    ShowPracticePlacementNotice(msg, PracticeStage.Cyan, 3.0f);
+                }
             }
 
             // ONLY explicit Right B starts combat (never X!)
@@ -358,13 +482,15 @@ namespace PicoArena
                 HadoOpponent op = pveOpponents[i];
                 if (op.Body)
                     op.Body.name = $"Practice Dummy {i + 1}";
-                if (op.StatusLabel)
-                    op.StatusLabel.text = $"假人 #{i + 1}（已锁定位置）\n血量 {op.PetalsLeft} 格";
+                op.SetSetupLabel(i + 1);
             }
         }
 
         private void RetrySavedPracticeDummies()
         {
+            if (!practicePrefsLoaded)
+                LoadPracticePreferences();
+
             ClearPveOpponents();
             pveMode = true;
             domainTransitioning = false;
@@ -385,7 +511,7 @@ namespace PicoArena
                 if (flatFwd.sqrMagnitude < 0.0001f)
                     flatFwd = Vector3.forward;
                 flatFwd.Normalize();
-                Vector3 defaultSpot = new Vector3(playerLocal.x, 0f, playerLocal.z) + flatFwd * 3.2f;
+                Vector3 defaultSpot = new Vector3(playerLocal.x, 0f, playerLocal.z) + flatFwd * (3.2f + practiceExtraDistance);
                 savedDummySpots.Add(defaultSpot);
             }
 
@@ -395,57 +521,58 @@ namespace PicoArena
             float firstInterval = CurrentDummyAttackInterval;
             for (int i = 0; i < pveOpponents.Count; i++)
             {
-                pveOpponents[i].Telegraphing = false;
+                pveOpponents[i].SetTelegraph(false);
                 pveOpponents[i].NextAttackAt = stageTime + CountdownDuration + 1.15f + i * (firstInterval * 0.35f);
-                if (pveOpponents[i].StatusLabel)
-                    pveOpponents[i].StatusLabel.text = $"假人 #{i + 1} · {PracticeDifficultyName}";
+                pveOpponents[i].SetCombatLabel(i + 1, PracticeDifficultyName);
             }
 
             BeginPracticeCombat();
         }
 
-        private Vector3 ProjectAimToFloor(Ray aimRay, Vector3 playerLocal)
+        private bool TryProjectAimToFloor(Ray aimRay, Vector3 playerLocal, out Vector3 spot)
         {
+            spot = default;
             Vector3 localOrigin = stage.Root.InverseTransformPoint(aimRay.origin);
-            Vector3 localDir = stage.Root.InverseTransformDirection(aimRay.direction).normalized;
+            Vector3 localDir = stage.Root.InverseTransformDirection(aimRay.direction);
+            if (localDir.sqrMagnitude < 1e-6f)
+                return false;
+            localDir.Normalize();
+            if (!ArenaSpace.ProjectPracticeFloor(new Ray(localOrigin, localDir), playerLocal, practiceExtraDistance, out spot))
+                return false;
 
-            Vector3 spot;
-            if (localDir.y < -0.02f)
-            {
-                float t = -localOrigin.y / localDir.y;
-                spot = localOrigin + localDir * Mathf.Max(0.5f, t);
-            }
-            else
-            {
-                Vector3 flatDir = new Vector3(localDir.x, 0f, localDir.z);
-                if (flatDir.sqrMagnitude < 0.0001f)
-                    flatDir = Vector3.forward;
-                flatDir.Normalize();
-                spot = new Vector3(playerLocal.x, 0f, playerLocal.z) + flatDir * 3.2f;
-            }
+            float dx = spot.x - playerLocal.x;
+            float dz = spot.z - playerLocal.z;
+            float distSq = dx * dx + dz * dz;
+            if (distSq < 0.64f || distSq > 484f)
+                return false;
 
-            Vector3 deltaXZ = new Vector3(spot.x - playerLocal.x, 0f, spot.z - playerLocal.z);
-            float dist = deltaXZ.magnitude;
-            if (dist < 0.001f)
-            {
-                deltaXZ = Vector3.forward;
-                dist = 1f;
-            }
-            float clamped = Mathf.Clamp(dist, 1.5f, 7.5f);
-            Vector3 result = new Vector3(playerLocal.x, 0f, playerLocal.z) + (deltaXZ / dist) * clamped;
-            result.y = 0f;
-            return result;
+            spot.y = 0f;
+            return true;
         }
 
         private void SpawnPracticeDummy(Vector3 floorLocalPos, Vector3 playerLocal)
         {
             floorLocalPos.y = 0f;
             int hp = Mathf.Clamp(practiceDummyHp, MinDummyHp, MaxDummyHp);
-            Transform body = stage.CreateHumanoidVisual(stage.Root, true, hp,
-                out MeshRenderer core, out Transform petalRing, out GameObject[] petals);
+            Transform body = stage.CreatePracticeOpponentVisual(stage.Root, out MeshRenderer core, out Animation motion);
             int idx = pveOpponents.Count + 1;
             body.name = $"Practice Dummy {idx}";
             body.localPosition = floorLocalPos;
+
+            // Collect body renderers BEFORE adding ground lock ring and head-over health bar
+            Renderer[] allRenderers = body.GetComponentsInChildren<Renderer>(true);
+            var flashList = new List<Renderer>(allRenderers.Length);
+            for (int i = 0; i < allRenderers.Length; i++)
+            {
+                Renderer r = allRenderers[i];
+                if (!r || r == core || r.name == "Ground Anchor" || r.name == "HandChargeOrb")
+                    continue;
+                if (r.GetComponent<TextMesh>() != null)
+                    continue;
+                if (r.transform.parent && r.transform.parent.name == "HandChargeOrb")
+                    continue;
+                flashList.Add(r);
+            }
 
             // Distinct locked anchor base ring under placed dummy
             MeshRenderer lockRing = stage.HitRing(body);
@@ -455,8 +582,17 @@ namespace PicoArena
             lockRing.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
             lockRing.transform.localScale = Vector3.one * 0.50f;
 
-            TextMesh statusLabel = CreateWorldLabel(body, $"假人 #{idx}（已锁定位置）\n血量 {hp} 格",
-                new Vector3(0f, 2.02f, 0f), 0.095f, PracticeStage.Gold);
+            // Head-over status & HP bar (works cleanly for both FBX and procedural dummies)
+            Transform statusRoot = new GameObject("Practice Dummy Health").transform;
+            statusRoot.SetParent(body, false);
+            statusRoot.localPosition = new Vector3(0f, 2.13f, 0f);
+            statusRoot.localScale = Vector3.one * 1.8f;
+            stage.TacticalPanel(statusRoot, Vector3.zero, new Vector3(0.64f, 0.22f, 0.024f), stage.PetalMat);
+            stage.Shape(statusRoot, PrimitiveType.Cube, new Vector3(0f, -0.062f, -0.015f),
+                new Vector3(DummyHealthBarWidth, 0.026f, 0.01f), stage.PracticeControl);
+            Transform healthFill = stage.Shape(statusRoot, PrimitiveType.Cube, new Vector3(0f, -0.062f, -0.022f),
+                new Vector3(DummyHealthBarWidth, 0.026f, 0.01f), stage.PetalMat).transform;
+            TextMesh statusLabel = CreateWorldLabel(statusRoot, "", new Vector3(0f, 0.028f, -0.022f), 0.066f, PracticeStage.Gold);
 
             Vector3 toPlayer = new Vector3(playerLocal.x - floorLocalPos.x, 0f, playerLocal.z - floorLocalPos.z);
             if (toPlayer.sqrMagnitude < 0.0001f)
@@ -469,40 +605,32 @@ namespace PicoArena
 
             body.localRotation = ArenaSpace.SafeLookRotation(toPlayer, Vector3.up);
 
-            MeshRenderer[] allRenderers = body.GetComponentsInChildren<MeshRenderer>(true);
-            var flashList = new List<MeshRenderer>(allRenderers.Length);
-            for (int i = 0; i < allRenderers.Length; i++)
-            {
-                MeshRenderer r = allRenderers[i];
-                if (!r || r == core || r.transform.IsChildOf(petalRing) || r.name == "Ground Anchor" || r.name == "HandChargeOrb")
-                    continue;
-                if (r.GetComponent<TextMesh>() != null)
-                    continue;
-                if (r.transform.parent && r.transform.parent.name == "HandChargeOrb")
-                    continue;
-                flashList.Add(r);
-            }
-
-            float phase = pveOpponents.Count * 1.9f + Random.Range(0f, 0.7f);
+            float phase = pveOpponents.Count * 1.9f + UnityEngine.Random.Range(0f, 0.7f);
             float firstDelay = 1.6f + pveOpponents.Count * 0.75f;
-            pveOpponents.Add(new HadoOpponent(
+            var opponent = new HadoOpponent(
                 EnemyArchetype.Scout,
                 body,
                 core,
-                petalRing,
-                petals,
-                flashList.ToArray(),
-                null,
+                motion,
+                statusRoot,
                 statusLabel,
+                healthFill,
+                idx,
+                flashList.ToArray(),
                 floorLocalPos,
                 strafeAxis,
                 phase,
                 stageTime + firstDelay,
                 DummyHitRadius,
-                0,
-                1f));
+                1f);
+            opponent.LifeWings = stage.CreateLifeWings(body, true, MaxDummyHp, out _);
+            opponent.ArmorPose = body.GetComponent<PrismArmorPose>();
+            opponent.ResetHealth(hp, setupMode: flowState == FlowState.PracticeSetup);
+            stage.UpdateLifeWings(opponent.LifeWings, hp, 0, false, stageTime, true);
+            opponent.FaceStatus(view.transform.position);
+            pveOpponents.Add(opponent);
 
-            Debug.Log($"[PicoArena] 假人 #{idx} 锚定完成: anchorLocal={floorLocalPos}, worldPos={body.position}, headWorld={view.transform.position}, anchorWorld={stage.Root.position}");
+            Debug.Log($"[PicoArena] 假人 #{idx} 锚定完成: fbx={(motion != null)}, anchorLocal={floorLocalPos}, worldPos={body.position}, headWorld={view.transform.position}, anchorWorld={stage.Root.position}");
         }
 
         private void UpdatePve(float deltaTime) => UpdatePracticeCombat(deltaTime);
@@ -561,15 +689,11 @@ namespace PicoArena
                 if (recoilT > 0f)
                     op.Body.Rotate(-recoilT * 14f * op.HitRecoilStrength, 0f, 0f, Space.Self);
 
-                if (op.PetalRing)
-                    op.PetalRing.localRotation = Quaternion.Euler(0f, 0f, stageTime * 68f);
-                if (op.StatusLabel)
-                {
-                    op.StatusLabel.transform.rotation = ArenaSpace.SafeLookRotation(
-                        op.StatusLabel.transform.position - view.transform.position,
-                        Vector3.up,
-                        op.StatusLabel.transform.rotation);
-                }
+                op.FaceStatus(view.transform.position);
+                if (op.ArmorPose)
+                    op.ArmorPose.Pose(Mathf.Cos(strafeAngle) * Mathf.Min(12f, strafeFreq * strafeRange * 9f), recoilT);
+                if (op.PetalsLeft == 1)
+                    stage.UpdateLifeWings(op.LifeWings, 1, 1, false, stageTime, true);
 
                 float chargeRatio = 0f;
                 if (op.Telegraphing)
@@ -580,7 +704,7 @@ namespace PicoArena
                         op.Core.transform.localScale = new Vector3(0.19f, 0.19f, 0.11f) * pulse;
                     if (stageTime >= op.FireAt)
                     {
-                        op.Telegraphing = false;
+                        op.SetTelegraph(false);
                         chargeRatio = 0f;
                         op.ShootRecoilUntil = stageTime + 0.22f;
                         if (op.Core)
@@ -588,43 +712,44 @@ namespace PicoArena
                             op.Core.transform.localScale = new Vector3(0.17f, 0.17f, 0.10f);
                             op.Core.sharedMaterial = stage.EnemyOrb;
                         }
+                        op.PlayAttack(stageTime);
                         FireOpponentAttack(op, playerLocal);
-                        op.NextAttackAt = stageTime + attackInterval + Random.Range(0f, attackJitter);
+                        op.NextAttackAt = stageTime + attackInterval + UnityEngine.Random.Range(0f, attackJitter);
                     }
                 }
                 else if (stageTime >= op.NextAttackAt)
                 {
-                    op.Telegraphing = true;
+                    op.SetTelegraph(true);
                     op.FireAt = stageTime + telegraphDur;
                     if (op.Core)
-                        op.Core.sharedMaterial = stage.ChargedPulse;
+                        op.Core.sharedMaterial = stage.EnemyOrb;
                     audioFx?.PlayEnemyFire();
                 }
 
                 float shootRecoil = stageTime < op.ShootRecoilUntil
                     ? Mathf.Clamp01((op.ShootRecoilUntil - stageTime) / 0.22f)
                     : 0f;
-                stage.AnimateHumanoid(op.Body, stageTime * 6.5f + op.Phase, lateralSpeed, 1f, shootRecoil, chargeRatio);
+                op.UpdateMotion(stageTime, lateralSpeed, stage, stageTime * 6.5f + op.Phase, shootRecoil, chargeRatio);
             }
         }
 
         private void FireOpponentAttack(HadoOpponent op, Vector3 playerLocal)
         {
-            Vector3 handWorld = stage.GetHumanoidHandWorldPosition(op.Body);
-            Vector3 origin = stage.Root.InverseTransformPoint(handWorld);
+            Vector3 origin = (op.Motion != null && op.Core)
+                ? stage.Root.InverseTransformPoint(op.Core.transform.position)
+                : stage.Root.InverseTransformPoint(stage.GetHumanoidHandWorldPosition(op.Body));
             Vector3 diff = playerLocal - Vector3.up * 0.08f - origin;
-            Vector3 toPlayer = diff.sqrMagnitude > 1e-6f ? diff.normalized : Vector3.back;
-            SpawnEnemyOrbDir(origin, toPlayer, CurrentDummyOrbSpeed);
+            float dist = diff.magnitude;
+            Vector3 toPlayer = dist > 1e-4f ? (diff / dist) : Vector3.back;
+            float speed = CurrentDummyOrbSpeed;
+            float lifetime = Mathf.Max(3.2f, dist / Mathf.Max(1f, speed) + 0.45f);
+            SpawnEnemyOrbDir(origin, toPlayer, speed, lifetime: lifetime);
         }
 
-        private void SpawnEnemyOrbDir(Vector3 localOrigin, Vector3 dir, float speed, float scaleMultiplier = 1f, bool heavy = false)
+        private void SpawnEnemyOrbDir(Vector3 localOrigin, Vector3 dir, float speed, float scaleMultiplier = 1f, bool heavy = false, float lifetime = 3.2f)
         {
-            GameObject orb = stage.Shape(stage.Root, PrimitiveType.Sphere, localOrigin,
-                Vector3.one * (EnemyOrbRadius * 2f * scaleMultiplier), heavy ? stage.ChargedPulse : stage.EnemyOrb);
-            stage.Shape(orb.transform, PrimitiveType.Sphere, Vector3.zero,
-                Vector3.one * (heavy ? 2.4f : 2.1f), heavy ? stage.ChargedHalo : stage.EnemyHalo);
-            stage.AttachOrbRings(orb.transform, heavy);
-            enemyShots.Add(new EnemyShot(orb.transform, dir, speed));
+            GameObject orb = stage.CreateIncomingOrb(localOrigin, dir, EnemyOrbRadius * 2f * scaleMultiplier, heavy);
+            enemyShots.Add(new EnemyShot(orb.transform, dir, speed, lifetime: lifetime));
         }
 
         private bool HasEnragedBoss() => false;
@@ -668,7 +793,10 @@ namespace PicoArena
             Vector3 impactPos = ray.GetPoint(hitDistance);
 
             int dmg = CurrentHitDamage(pulse.Charged);
-            target.PetalsLeft -= dmg;
+            int previousLife = target.PetalsLeft;
+            target.PetalsLeft = Mathf.Max(0, previousLife - dmg);
+            stage.UpdateLifeWings(target.LifeWings, target.PetalsLeft, previousLife, true, stageTime, true);
+            target.UpdateCombatStatus();
             hits++;
             chain = ActiveChain + 1;
             if (chain > maxChain) maxChain = chain;
@@ -682,10 +810,10 @@ namespace PicoArena
                 int gained = IsOverdrive ? 600 : 300;
                 score += gained;
                 lastPopupText = $"击倒! +{gained}";
-                lastPopupColor = PracticeStage.Gold;
-                SpawnPopup3D(lastPopupText, PracticeStage.Gold, impactPos);
-                ShowImpact(impactPos, PracticeStage.Crimson, 1.95f);
-                ShowImpact(target.Body.localPosition + Vector3.up * 0.9f, PracticeStage.Gold, 1.35f);
+                lastPopupColor = PracticeStage.Burst;
+                SpawnPopup3D(lastPopupText, PracticeStage.Burst, impactPos);
+                ShowImpact(impactPos, PracticeStage.Crimson, 1.95f, enemyAccent: true);
+                ShowImpact(target.Body.localPosition + Vector3.up * 0.9f, PracticeStage.Burst, 1.35f, enemyAccent: true);
                 audioFx?.PlayBlast();
                 SendHaptic(XRNode.RightHand, 0.95f, 0.18f);
                 Destroy(target.Body.gameObject);
@@ -696,22 +824,17 @@ namespace PicoArena
             }
             else
             {
-                for (int p = 0; p < target.Petals.Length; p++)
-                    if (target.Petals[p]) target.Petals[p].SetActive(p < target.PetalsLeft);
-                if (target.StatusLabel)
-                    target.StatusLabel.text = $"剩余血量 {target.PetalsLeft}/{target.Petals.Length}";
-
                 float recoilDur = pulse.Charged ? 0.21f : 0.14f;
                 float recoilPower = pulse.Charged ? 1.35f : 0.90f;
-                target.ApplyHitRecoil(stageTime, pulse.Direction, recoilDur, recoilPower,
-                    pulse.Charged ? stage.ChargedPulse : stage.Pulse, 0.095f);
+                target.ApplyHitRecoil(stageTime, pulse.Direction, recoilDur, recoilPower, 0.095f);
+                target.PlayHit(stageTime);
 
                 int gained = (pulse.Charged ? 150 : 75) * (IsOverdrive ? 2 : 1);
                 score += gained;
                 lastPopupText = $"破甲 +{gained}";
                 lastPopupColor = PracticeStage.Amber;
                 SpawnPopup3D($"+{gained}", PracticeStage.Amber, impactPos);
-                ShowImpact(impactPos, PracticeStage.Amber, pulse.Charged ? 1.45f : 1.05f);
+                ShowImpact(impactPos, PracticeStage.Crimson, pulse.Charged ? 1.45f : 1.05f, enemyAccent: true);
                 audioFx?.PlayHit(chain);
                 SendHaptic(XRNode.RightHand, pulse.Charged ? 0.65f : 0.4f, 0.07f);
             }
@@ -734,19 +857,30 @@ namespace PicoArena
             internal readonly EnemyArchetype Kind;
             internal readonly Transform Body;
             internal readonly MeshRenderer Core;
-            internal readonly Transform PetalRing;
-            internal readonly GameObject[] Petals;
-            internal readonly MeshRenderer[] FlashRenderers;
-            internal readonly Material[] BaseMaterials;
-            internal readonly GameObject ShieldObj;
+            internal readonly Animation Motion;
+            internal readonly Transform StatusRoot;
             internal readonly TextMesh StatusLabel;
+            internal readonly Transform HealthFill;
+            internal readonly Renderer[] FlashRenderers;
+            private static readonly int HitFlashId = Shader.PropertyToID("_HitFlash");
+            private readonly MaterialPropertyBlock hitFlashProperties = new MaterialPropertyBlock();
             internal readonly Vector3 Home;
             internal readonly Vector3 StrafeAxis;
             internal readonly float Phase;
             internal readonly float HitRadius;
             internal readonly float BaseScale;
+            private readonly bool hideCoreWhenIdle;
+            private readonly string idleClip;
+            private readonly string walkClip;
+            private readonly string attackClip;
+            private readonly string hitClip;
+            private float oneShotUntil;
+            private string activeLoopClip;
+            internal GameObject[] LifeWings;
+            internal PrismArmorPose ArmorPose;
+            internal int Number;
+            internal int MaxHealth;
             internal int PetalsLeft;
-            internal int ShieldHp;
             internal float NextAttackAt;
             internal bool Telegraphing;
             internal float FireAt;
@@ -758,52 +892,209 @@ namespace PicoArena
             internal float HitFlashUntil;
             internal bool FlashActive;
 
-            internal HadoOpponent(EnemyArchetype kind, Transform body, MeshRenderer core, Transform petalRing,
-                GameObject[] petals, MeshRenderer[] flashRenderers, GameObject shieldObj, TextMesh statusLabel,
-                Vector3 home, Vector3 strafeAxis, float phase, float firstAttack, float hitRadius, int shieldHp, float baseScale)
+            internal HadoOpponent(EnemyArchetype kind, Transform body, MeshRenderer core, Animation motion,
+                Transform statusRoot, TextMesh statusLabel, Transform healthFill, int number,
+                Renderer[] flashRenderers, Vector3 home, Vector3 strafeAxis, float phase,
+                float firstAttack, float hitRadius, float baseScale)
             {
                 Kind = kind;
                 Body = body;
                 Core = core;
-                PetalRing = petalRing;
-                Petals = petals;
-                FlashRenderers = flashRenderers;
-                BaseMaterials = new Material[flashRenderers.Length];
-                for (int i = 0; i < flashRenderers.Length; i++)
-                    BaseMaterials[i] = flashRenderers[i] ? flashRenderers[i].sharedMaterial : null;
-                ShieldObj = shieldObj;
+                Motion = motion;
+                hideCoreWhenIdle = motion != null;
+                StatusRoot = statusRoot;
                 StatusLabel = statusLabel;
+                HealthFill = healthFill;
+                Number = number;
+                FlashRenderers = flashRenderers;
                 Home = home;
                 StrafeAxis = strafeAxis;
                 Phase = phase;
                 NextAttackAt = firstAttack;
                 HitRadius = hitRadius;
                 BaseScale = baseScale;
-                PetalsLeft = petals.Length;
-                ShieldHp = shieldHp;
+
+                if (motion)
+                {
+                    foreach (AnimationState clip in motion)
+                    {
+                        if (string.IsNullOrEmpty(clip.name))
+                            continue;
+                        if (clip.name.IndexOf("Idle", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            if (string.IsNullOrEmpty(idleClip) || clip.name.IndexOf("Robot_Idle", StringComparison.OrdinalIgnoreCase) >= 0)
+                                idleClip = clip.name;
+                            clip.wrapMode = WrapMode.Loop;
+                        }
+                        else if (clip.name.IndexOf("Walk", StringComparison.OrdinalIgnoreCase) >= 0
+                            && clip.name.IndexOf("Jump", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            walkClip = clip.name;
+                            clip.wrapMode = WrapMode.Loop;
+                        }
+                        else if (clip.name.IndexOf("Punch", StringComparison.OrdinalIgnoreCase) >= 0
+                            || clip.name.IndexOf("Attack", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            attackClip = clip.name;
+                            clip.wrapMode = WrapMode.Once;
+                        }
+                        else if (clip.name.IndexOf("Hit", StringComparison.OrdinalIgnoreCase) >= 0
+                            || clip.name.IndexOf("Robot_No", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            if (string.IsNullOrEmpty(hitClip) || clip.name.IndexOf("Hit", StringComparison.OrdinalIgnoreCase) >= 0)
+                                hitClip = clip.name;
+                            clip.wrapMode = WrapMode.Once;
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(idleClip))
+                    {
+                        motion.Play(idleClip);
+                        activeLoopClip = idleClip;
+                    }
+                }
+                if (Core && hideCoreWhenIdle)
+                    Core.gameObject.SetActive(false);
             }
 
-            internal void ApplyHitRecoil(float now, Vector3 hitDir, float recoilDuration, float recoilStrength, Material flashMat, float flashDuration)
+            internal void ResetHealth(int hp, bool setupMode)
+            {
+                MaxHealth = Mathf.Max(1, hp);
+                PetalsLeft = MaxHealth;
+                if (setupMode)
+                    SetSetupLabel(Number);
+                else
+                    UpdateCombatStatus();
+            }
+
+            internal void SetSetupLabel(int index)
+            {
+                Number = index;
+                if (StatusLabel)
+                {
+                    StatusLabel.text = $"假人 #{Number}（已锁定位置）\n血量 {PetalsLeft}/{MaxHealth}";
+                    StatusLabel.color = PracticeStage.Gold;
+                }
+                UpdateHealthBar();
+            }
+
+            internal void SetCombatLabel(int index, string difficultyName)
+            {
+                Number = index;
+                if (StatusLabel)
+                {
+                    StatusLabel.text = $"假人 #{Number} · {difficultyName}\n血量 {PetalsLeft}/{MaxHealth}";
+                    StatusLabel.color = Color.white;
+                }
+                UpdateHealthBar();
+            }
+
+            internal void UpdateCombatStatus()
+            {
+                if (StatusLabel)
+                {
+                    StatusLabel.text = Telegraphing
+                        ? $"蓄力中！ {PetalsLeft}/{MaxHealth}"
+                        : $"假人 #{Number} · 血量 {PetalsLeft}/{MaxHealth}";
+                    StatusLabel.color = Telegraphing ? PracticeStage.Gold : Color.white;
+                }
+                UpdateHealthBar();
+            }
+
+            internal void SetTelegraph(bool active)
+            {
+                Telegraphing = active;
+                if (Core && hideCoreWhenIdle)
+                    Core.gameObject.SetActive(active);
+                UpdateCombatStatus();
+            }
+
+            internal void FaceStatus(Vector3 viewerWorldPos)
+            {
+                if (!StatusRoot)
+                    return;
+                StatusRoot.rotation = ArenaSpace.SafeLookRotation(
+                    StatusRoot.position - viewerWorldPos,
+                    Vector3.up,
+                    StatusRoot.rotation);
+            }
+
+            internal void UpdateMotion(float now, float moveSpeed, PracticeStage stageRef, float stridePhase, float shootRecoil, float chargeRatio)
+            {
+                if (Motion)
+                {
+                    if (now >= oneShotUntil)
+                    {
+                        string desired = (moveSpeed > 0.25f && !string.IsNullOrEmpty(walkClip)) ? walkClip : idleClip;
+                        if (!string.IsNullOrEmpty(desired) && (activeLoopClip != desired || !Motion.isPlaying))
+                        {
+                            Motion.CrossFade(desired, 0.14f);
+                            activeLoopClip = desired;
+                        }
+                    }
+                    return;
+                }
+                stageRef?.AnimateHumanoid(Body, stridePhase, moveSpeed, 1f, shootRecoil, chargeRatio);
+            }
+
+            internal void PlayAttack(float now)
+            {
+                if (!Motion || string.IsNullOrEmpty(attackClip))
+                    return;
+                Motion.CrossFade(attackClip, 0.07f);
+                oneShotUntil = now + 0.45f;
+                activeLoopClip = null;
+                if (!string.IsNullOrEmpty(idleClip))
+                    Motion.CrossFadeQueued(idleClip, 0.11f, QueueMode.CompleteOthers);
+            }
+
+            internal void PlayHit(float now)
+            {
+                if (!Motion || string.IsNullOrEmpty(hitClip))
+                    return;
+                Motion.CrossFade(hitClip, 0.05f);
+                oneShotUntil = now + 0.30f;
+                activeLoopClip = null;
+                if (!string.IsNullOrEmpty(idleClip))
+                    Motion.CrossFadeQueued(idleClip, 0.12f, QueueMode.CompleteOthers);
+            }
+
+            internal void ApplyHitRecoil(float now, Vector3 hitDir, float recoilDuration, float recoilStrength, float flashDuration)
             {
                 HitRecoilDuration = recoilDuration;
                 HitRecoilUntil = now + recoilDuration;
                 HitRecoilStrength = recoilStrength;
                 HitKnockbackDir = hitDir.sqrMagnitude > 0.001f ? hitDir.normalized : Vector3.forward;
-
-                if (flashMat != null)
-                {
-                    HitFlashUntil = now + flashDuration;
-                    FlashActive = true;
-                    for (int i = 0; i < FlashRenderers.Length; i++)
-                        if (FlashRenderers[i]) FlashRenderers[i].sharedMaterial = flashMat;
-                }
+                HitFlashUntil = now + flashDuration;
+                FlashActive = true;
+                SetArmorFlash(0.18f);
             }
 
             internal void RestoreFlash()
             {
                 FlashActive = false;
-                for (int i = 0; i < FlashRenderers.Length; i++)
-                    if (FlashRenderers[i] && BaseMaterials[i]) FlashRenderers[i].sharedMaterial = BaseMaterials[i];
+                SetArmorFlash(0f);
+            }
+
+            private void SetArmorFlash(float strength)
+            {
+                foreach (Renderer renderer in FlashRenderers)
+                {
+                    if (!renderer)
+                        continue;
+                    renderer.GetPropertyBlock(hitFlashProperties);
+                    hitFlashProperties.SetFloat(HitFlashId, strength);
+                    renderer.SetPropertyBlock(hitFlashProperties);
+                }
+            }
+
+            private void UpdateHealthBar()
+            {
+                if (!HealthFill || MaxHealth <= 0)
+                    return;
+                float ratio = Mathf.Clamp01((float)PetalsLeft / MaxHealth);
+                float width = DummyHealthBarWidth * ratio;
+                HealthFill.localScale = new Vector3(Mathf.Max(0.001f, width), 0.026f, 0.01f);
+                HealthFill.localPosition = new Vector3((width - DummyHealthBarWidth) * 0.5f, -0.062f, -0.022f);
             }
         }
     }

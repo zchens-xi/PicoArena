@@ -10,13 +10,14 @@ namespace PicoArena
     {
         private const float RoundDuration = 45f;
         private const float OverdriveStart = 30f;
-        private const float ShotInterval = 0.25f;
-        private const float ShotSpeed = 19f;
         private const float ShotRadius = 0.058f;
         private const float ChargedRadius = 0.135f;
         private const float ChargeMinTime = 0.45f;
         private const float ChargeMaxTime = 1.0f;
         private const float ShotLifetime = 0.92f;
+        private const float OnlineShotLifetime = 2.6f;
+        private const float ChargedSpeedMultiplier = 0.88f;
+        private const float ShieldedShotMultiplier = 1.8f;
         private const float ChainWindow = 1.8f;
         private const float TrackingSettleTime = 0.25f;
         private const float EnemySpeed = 4.2f;
@@ -38,8 +39,8 @@ namespace PicoArena
         private ArenaProbe probe;
         private PracticeStage stage;
         private ArenaAudio audioFx;
+        private PicoAndroidWifiLock wifiLock;
         private GameObject shieldVisual;
-        private GameObject chargeVisual;
         private bool isDesktop;
         private bool isReady;
         private bool triggerHeld;
@@ -85,9 +86,9 @@ namespace PicoArena
         private bool Finished => flowState == FlowState.Summary;
         private bool IsOnlineDead => selectedMode == ArenaMode.LanDuel && flowState == FlowState.Playing && localPetals <= 0;
         private bool IsLanActive => selectedMode == ArenaMode.LanDuel || desktopLanMode || (lanSync != null && lanSync.IsConnected);
-        private bool IsOverdrive => flowState == FlowState.Playing && started && roundTime >= CurrentRoundLimit - 15f;
+        private bool IsOverdrive => !AuthoritativeCombat && flowState == FlowState.Playing && started && roundTime >= CurrentRoundLimit - 15f;
         internal int EffectiveMaxShield => (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.InRoom && onlineShieldHp > 0)
-            ? onlineShieldHp
+            ? (AuthoritativeCombat ? onlineEffectiveShieldHp : onlineShieldHp)
             : CurrentMaxShield;
         private int Score => score;
         private int Seconds => Mathf.CeilToInt(Mathf.Max(0f, CurrentRoundLimit - roundTime));
@@ -115,9 +116,8 @@ namespace PicoArena
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
             stage = new PracticeStage(probe.ArenaRoot, practiceSurface, practiceGlow, cube, sphere, cylinder, isDesktop);
             audioFx = new ArenaAudio(view.transform);
-            shieldVisual = stage.CreateShieldVisual(stage.Root);
-            chargeVisual = stage.Shape(stage.Root, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 0.08f, stage.ChargedHalo);
-            chargeVisual.SetActive(false);
+            shieldVisual = stage.CreateShieldVisual(stage.Root, local: true);
+            LoadPracticePreferences();
 
             if (isDesktop)
             {
@@ -125,7 +125,7 @@ namespace PicoArena
                 Application.targetFrameRate = 60;
                 QualitySettings.antiAliasing = 4;
                 view.transform.SetPositionAndRotation(new Vector3(0f, 1.85f, -1.05f), Quaternion.Euler(4.2f, 0f, 0f));
-                view.backgroundColor = new Color32(9, 17, 31, 255);
+                view.backgroundColor = PracticeStage.Obsidian;
                 probe.HideMarker();
                 desktopAim = new Vector3(Screen.width * 0.5f, Screen.height * 0.5f);
                 BeginPreviewCapture();
@@ -142,6 +142,7 @@ namespace PicoArena
                 pveMode = false;
                 flowState = FlowState.Playing;
             }
+            wifiLock = new PicoAndroidWifiLock();
             InitLanIfRequested();
         }
 
@@ -150,6 +151,7 @@ namespace PicoArena
             if (stage == null)
                 return;
 
+            stage.SetPracticeLaunchPadsVisible(selectedMode != ArenaMode.LanDuel);
             bool ready = isDesktop || UpdateTrackingReadiness();
             if (ready != isReady)
             {
@@ -173,19 +175,58 @@ namespace PicoArena
             }
             if (!ready)
             {
+                UpdateTeammateSafety();
                 triggerHeld = true;
                 resetHeld = true;
                 charging = false;
-                if (chargeVisual) chargeVisual.SetActive(false);
                 if (shieldVisual) shieldVisual.SetActive(false);
-                UpdateLanMultiplayer(Time.deltaTime, pumpOnly: true);
+                DrainLanInbound(Time.deltaTime, pumpOnly: true);
+                FlushLanOutbound(allowPose: false);
                 return;
             }
 
             if (flowState == FlowState.DirectorMonitor)
             {
+                ShowRecoveryMessage(false);
                 stageTime += Time.deltaTime;
-                UpdateLanMultiplayer(Time.deltaTime, pumpOnly: true);
+                DrainLanInbound(Time.deltaTime, pumpOnly: true);
+                FlushLanOutbound(allowPose: false);
+                if (!isDesktop)
+                {
+                    RefreshDirectorPanel();
+                    AnimateSpatialButtons();
+                    ReadControllerInput();
+                }
+                return;
+            }
+
+            // Phase 1: Drain incoming UDP snapshots/events FIRST so state, remote avatars, and orbs are up-to-date
+            DrainLanInbound(Time.deltaTime, pumpOnly: false);
+
+            bool paused = MatchPaused;
+            ShowRecoveryMessage(paused,
+                lanSync != null && lanSync.HasRoomTraffic
+                    ? "比赛已暂停\n等待设备恢复定位"
+                    : "连接已中断\n正在重新连接");
+            if (paused)
+            {
+                UpdateMrCourtSafety();
+                UpdateTeammateSafety();
+                triggerHeld = true;
+                resetHeld = true;
+                charging = false;
+                chargeElapsed = 0f;
+                UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
+                if (isDesktop)
+                {
+                    if (!Application.isFocused)
+                        ReleaseDesktopInputState();
+                    else if (Input.GetKeyDown(KeyCode.Escape))
+                        LockFpsCursor(false);
+                }
+                FlushLanOutbound(allowPose: true);
+                stage.UpdateHudPose(view.transform);
+                stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat);
                 return;
             }
 
@@ -197,6 +238,8 @@ namespace PicoArena
                 desktopCalloutTimer = Mathf.Max(0f, desktopCalloutTimer - Time.deltaTime);
 
             UpdateFlow(Time.deltaTime);
+            UpdateMrCourtSafety();
+            UpdateTeammateSafety();
 
             if (!wasOverdrive && IsOverdrive)
             {
@@ -204,37 +247,14 @@ namespace PicoArena
                 ShowCallout("双倍积分时间 ×2！", PracticeStage.Gold, 1.8f);
             }
 
-            if (shieldHp <= 0 && stageTime - shieldBrokenAt >= ShieldRechargeTime)
+            if (!AuthoritativeCombat && shieldHp <= 0 && stageTime - shieldBrokenAt >= ShieldRechargeTime)
             {
                 shieldHp = EffectiveMaxShield;
                 ShowCallout("能量护盾已充能完毕", PracticeStage.ShieldBlue, 1.0f);
             }
 
-            bool dynamicGame = !isCapturing;
-            if (flowState == FlowState.Playing)
-            {
-                if (selectedMode == ArenaMode.PveCampaign)
-                {
-                    UpdatePracticeCombat(Time.deltaTime);
-                }
-                else if (selectedMode == ArenaMode.TargetDrill)
-                {
-                    foreach (PracticeTarget target in stage.Targets)
-                        target.Advance(stageTime, dynamicGame && started, IsOverdrive);
-                    if (dynamicGame && started)
-                        AdvanceEnemyAttacks();
-                }
-            }
-
-            AdvancePulses(Time.deltaTime);
-            AdvanceEnemyShots(Time.deltaTime);
-            AdvanceImpacts(Time.deltaTime);
-            UpdatePowerUp(Time.deltaTime);
-            AdvancePopups3D(Time.deltaTime);
-            UpdateLanMultiplayer(Time.deltaTime);
-            stage.UpdateHudPose(view.transform);
-            stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine());
-
+            // Phase 2: Read local desktop/XR controller input BEFORE advancing combat & sending outbound pose
+            // (eliminates the previous 1-frame 11-17ms delay on shield raise, movement, and aim!)
             if (isDesktop)
             {
                 if (!isCapturing)
@@ -253,7 +273,6 @@ namespace PicoArena
                             {
                                 charging = false;
                                 chargeElapsed = 0f;
-                                if (chargeVisual) chargeVisual.SetActive(false);
                             }
                         }
                         else
@@ -265,6 +284,35 @@ namespace PicoArena
             }
             else
                 ReadControllerInput();
+
+            bool dynamicGame = !isCapturing;
+            if (flowState == FlowState.Playing)
+            {
+                if (selectedMode == ArenaMode.PveCampaign)
+                {
+                    UpdatePracticeCombat(Time.deltaTime);
+                }
+                else if (selectedMode == ArenaMode.TargetDrill && string.IsNullOrEmpty(gridCaption))
+                {
+                    foreach (PracticeTarget target in stage.Targets)
+                        target.Advance(stageTime, dynamicGame && started, IsOverdrive);
+                    if (dynamicGame && started)
+                        AdvanceEnemyAttacks();
+                }
+            }
+
+            // Phase 3: Advance projectiles/VFX with fresh local input and freshly received remote avatars
+            AdvancePulses(Time.deltaTime);
+            AdvanceEnemyShots(Time.deltaTime);
+            AdvanceImpacts(Time.deltaTime);
+            UpdatePowerUp(Time.deltaTime);
+            AdvancePopups3D(Time.deltaTime);
+
+            // Phase 4: Flush outbound POSE, PING, staggered FIRE retries, TRACKING, and on-demand FPV
+            FlushLanOutbound(allowPose: true);
+
+            stage.UpdateHudPose(view.transform);
+            stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat);
         }
 
         private void HandleDomainAligned()
@@ -295,7 +343,6 @@ namespace PicoArena
             }
             charging = false;
             chargeElapsed = 0f;
-            if (chargeVisual) chargeVisual.SetActive(false);
             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
         }
 
@@ -339,11 +386,33 @@ namespace PicoArena
             view.transform.rotation = stage.Root.rotation * Quaternion.Euler(fpsPitch, fpsYaw, 0f);
         }
 
+        private bool IsTrackingReady()
+        {
+            bool headTracked = IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
+            bool focused = !systemPaused && Application.isFocused;
+            if (!focused || !headTracked)
+                return false;
+
+            bool hasRoomAnchor = selectedMode == ArenaMode.LanDuel
+                && lanSync != null
+                && lanSync.CurrentRoom != null
+                && !string.IsNullOrEmpty(lanSync.CurrentRoom.anchorId);
+
+            if (hasRoomAnchor)
+            {
+                if (flowState == FlowState.Countdown || flowState == FlowState.Playing)
+                    return probe.SharedAnchorLocated;
+                return true;
+            }
+
+            return probe.AnchorLocated;
+        }
+
         private bool UpdateTrackingReadiness()
         {
             bool headTracked = IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
             bool focused = !systemPaused && Application.isFocused;
-            if (focused && headTracked && probe.AnchorLocated)
+            if (IsTrackingReady())
             {
                 if (trackingReadySince < 0f)
                     trackingReadySince = Time.unscaledTime;
@@ -354,11 +423,24 @@ namespace PicoArena
             }
 
             bool ready = trackingReadySince >= 0f && Time.unscaledTime - trackingReadySince >= TrackingSettleTime;
-            ShowRecoveryMessage(hasLocatedArena && focused && headTracked && !ready);
+            string roomAnchorStr = (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.CurrentRoom != null)
+                ? (lanSync.CurrentRoom.anchorId ?? "")
+                : "";
+            bool hasRoomAnchor = !string.IsNullOrEmpty(roomAnchorStr);
+            bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(roomAnchorStr, out int markerId);
+            bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(roomAnchorStr) || probe.IsLbeOriginMode;
+            string message = isLbeOrigin
+                ? "正在恢复大空间定位\n请确认 PICO 已启用同一份场馆地图"
+                : isMarkerAnchor
+                ? $"请看向场地离线标定码 #{markerId}\n完成同场对齐"
+                : (hasRoomAnchor
+                    ? "正在恢复共享空间锚点\n请面向游戏区域"
+                    : "正在重新定位空间锚点\n请面向游戏区域");
+            ShowRecoveryMessage(hasLocatedArena && focused && headTracked && !ready, message);
             return ready;
         }
 
-        private void ShowRecoveryMessage(bool show)
+        private void ShowRecoveryMessage(bool show, string message = null)
         {
             if (show && !recoveryMessage)
             {
@@ -373,6 +455,8 @@ namespace PicoArena
                 recoveryMessage.alignment = TextAlignment.Center;
                 recoveryMessage.color = PracticeStage.Cyan;
             }
+            if (show && !string.IsNullOrEmpty(message) && recoveryMessage)
+                recoveryMessage.text = message;
             if (recoveryMessage && recoveryMessage.gameObject.activeSelf != show)
                 recoveryMessage.gameObject.SetActive(show);
         }
@@ -411,7 +495,6 @@ namespace PicoArena
 
                 charging = false;
                 chargeElapsed = 0f;
-                if (chargeVisual) chargeVisual.SetActive(false);
                 UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
 
                 Ray aimRay = view.ScreenPointToRay(desktopAim);
@@ -433,6 +516,8 @@ namespace PicoArena
                     SetPracticeDifficulty(PracticeDifficulty.Normal);
                 if (Input.GetKeyDown(KeyCode.F3))
                     SetPracticeDifficulty(PracticeDifficulty.Hard);
+                if (Input.GetKeyDown(KeyCode.G))
+                    CyclePracticeExtraDistance();
 
                 bool canStart = Time.unscaledTime - practiceSetupEnteredAt >= 0.45f;
                 UpdatePracticePlacement(Time.deltaTime, aimRay,
@@ -462,6 +547,10 @@ namespace PicoArena
                 if (!fpsMouseLocked)
                     Cursor.visible = true;
 
+                shieldRequested = flowState == FlowState.Playing && Input.GetMouseButton(1);
+                UpdateShieldPose(shieldRequested && shieldHp > 0,
+                    view.transform.position + view.transform.forward * 0.85f, view.transform.rotation);
+
                 if (flowState == FlowState.Playing && fpsMouseLocked)
                 {
                     if (Input.GetMouseButtonDown(0))
@@ -471,11 +560,11 @@ namespace PicoArena
                     }
                     else if (Input.GetMouseButton(0) && charging)
                     {
-                        chargeElapsed += Time.deltaTime;
+                        if (!shieldActive) chargeElapsed += Time.deltaTime * OnlineChargeMultiplier;
                     }
                     else if (Input.GetMouseButtonUp(0) && charging)
                     {
-                        bool charged = chargeElapsed >= ChargeMinTime;
+                        bool charged = !shieldActive && chargeElapsed >= ChargeMinTime;
                         charging = false;
                         chargeElapsed = 0f;
                         Fire(new Ray(view.transform.position + view.transform.right * 0.14f - view.transform.up * 0.08f, view.transform.forward), charged);
@@ -486,10 +575,8 @@ namespace PicoArena
                     charging = false;
                     chargeElapsed = 0f;
                 }
-                if (chargeVisual) chargeVisual.SetActive(false);
 
-                bool wantShield = flowState == FlowState.Playing && shieldHp > 0 && Input.GetMouseButton(1);
-                UpdateShieldPose(wantShield, view.transform.position + view.transform.forward * 0.85f, view.transform.rotation);
+
                 return;
             }
 
@@ -520,7 +607,7 @@ namespace PicoArena
                 }
                 else if (Input.GetMouseButton(0) && charging)
                 {
-                    chargeElapsed += Time.deltaTime;
+                    if (!shieldActive) chargeElapsed += Time.deltaTime * OnlineChargeMultiplier;
                 }
                 else if (Input.GetMouseButtonUp(0) && charging)
                 {
@@ -535,7 +622,6 @@ namespace PicoArena
                 charging = false;
                 chargeElapsed = 0f;
             }
-            if (chargeVisual) chargeVisual.SetActive(false);
             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
         }
 
@@ -554,7 +640,8 @@ namespace PicoArena
             bool leftPress = leftTracked && (
                 (left.TryGetFeatureValue(CommonUsages.triggerButton, out bool lt) && lt) ||
                 (left.TryGetFeatureValue(CommonUsages.gripButton, out bool lg) && lg));
-            if (leftPress && flowState == FlowState.Playing && shieldHp > 0)
+            shieldRequested = leftPress && flowState == FlowState.Playing;
+            if (shieldRequested && shieldHp > 0)
             {
                 Vector3 wPos = trackingSpace.TransformPoint(leftPos) + trackingSpace.TransformDirection(leftRot * Vector3.forward) * 0.22f;
                 Quaternion wRot = trackingSpace.rotation * leftRot;
@@ -576,6 +663,30 @@ namespace PicoArena
                 && right.TryGetFeatureValue(CommonUsages.deviceRotation, out rotation);
             Vector3 worldOrigin = rightTracked ? trackingSpace.TransformPoint(position) : view.transform.position;
             Vector3 worldDir = rightTracked ? trackingSpace.TransformDirection(rotation * Vector3.forward) : view.transform.forward;
+            rightHandTracked = rightTracked;
+            rightHandWorldPosition = worldOrigin;
+            rightHandWorldRotation = rightTracked ? trackingSpace.rotation * rotation : view.transform.rotation;
+
+            if (flowState == FlowState.DirectorMonitor)
+            {
+                if (rightTracked)
+                    UpdateMenuHover(new Ray(worldOrigin, worldDir));
+                else
+                    ClearMenuHover();
+                UpdateAimBeam(rightTracked, worldOrigin, worldDir);
+
+                bool confirm = rightTracked && right.TryGetFeatureValue(CommonUsages.triggerButton, out bool directorTrigger) && directorTrigger;
+                bool back = rightTracked && right.TryGetFeatureValue(CommonUsages.secondaryButton, out bool directorBack) && directorBack;
+                bool confirmDown = confirm && !triggerHeld;
+                bool backDown = back && !resetHeld;
+                triggerHeld = !rightTracked || confirm;
+                resetHeld = !rightTracked || back;
+                if (backDown)
+                    EnterModeSelect();
+                else if (confirmDown)
+                    TriggerHoveredMenuButton();
+                return;
+            }
 
             // Unbounded Practice free-placement mode:
             // Left X = place dummy (NEVER starts combat), Left Y = clear dummies,
@@ -620,7 +731,6 @@ namespace PicoArena
                 }
                 charging = false;
                 chargeElapsed = 0f;
-                if (chargeVisual) chargeVisual.SetActive(false);
                 UpdatePracticePlacement(Time.deltaTime, aimRay, placeDown, startDown, clearDown);
                 return;
             }
@@ -636,7 +746,6 @@ namespace PicoArena
                 resetHeld = true;
                 exitHoldElapsed = 0f;
                 charging = false;
-                if (chargeVisual) chargeVisual.SetActive(false);
                 return;
             }
 
@@ -698,23 +807,15 @@ namespace PicoArena
             }
             else if (pressed && charging && flowState == FlowState.Playing)
             {
-                chargeElapsed += Time.deltaTime;
-                if (chargeElapsed >= 0.14f && chargeVisual)
-                {
-                    chargeVisual.SetActive(true);
-                    chargeVisual.transform.position = worldOrigin + worldDir * 0.14f;
-                    float s = Mathf.Lerp(0.05f, 0.20f, ChargeRatio);
-                    chargeVisual.transform.localScale = Vector3.one * s;
-                    if (chargeElapsed >= ChargeMinTime)
-                        SendHaptic(XRNode.RightHand, 0.18f + ChargeRatio * 0.25f, 0.04f);
-                }
+                if (!shieldActive) chargeElapsed += Time.deltaTime * OnlineChargeMultiplier;
+                if (chargeElapsed >= ChargeMinTime)
+                    SendHaptic(XRNode.RightHand, 0.18f + ChargeRatio * 0.25f, 0.04f);
             }
             else if (!pressed && triggerHeld && charging)
             {
-                bool charged = flowState == FlowState.Playing && chargeElapsed >= ChargeMinTime;
+                bool charged = flowState == FlowState.Playing && !shieldActive && chargeElapsed >= ChargeMinTime;
                 charging = false;
                 chargeElapsed = 0f;
-                if (chargeVisual) chargeVisual.SetActive(false);
                 if (IsShootableMenuState && TriggerHoveredMenuButton())
                 {
                     // Instant click handled
@@ -741,6 +842,8 @@ namespace PicoArena
             if (active)
             {
                 shieldVisual.transform.SetPositionAndRotation(worldPos, worldRot);
+                if (shieldVisual.TryGetComponent(out HadoShieldFx shieldFx))
+                    shieldFx.Red = LocalPrismRed;
                 stage.UpdateShieldColor(shieldVisual, shieldHp, EffectiveMaxShield, stageTime);
             }
         }
@@ -755,9 +858,13 @@ namespace PicoArena
                 device.SendHapticImpulse(0, amplitude, duration);
         }
 
-        private void Fire(Ray worldRay, bool charged = false)
+        private void Fire(Ray worldRay, bool charged = false, bool countershot = false)
         {
-            if (!isReady || flowState == FlowState.Countdown || IsOnlineDead || (!charged && stageTime - lastShot < CurrentShotInterval))
+            if (shieldActive && !countershot)
+                charged = false;
+            float interval = CurrentShotInterval * (shieldActive ? ShieldedShotMultiplier : 1f);
+            if (!isReady || MatchPaused || flowState == FlowState.Countdown || IsOnlineDead ||
+                (flowState == FlowState.Playing && safetyFireLocked) || (!charged && stageTime - lastShot < interval))
                 return;
 
             if (flowState == FlowState.Playing)
@@ -768,16 +875,28 @@ namespace PicoArena
             lastShot = stageTime;
             Ray ray = ArenaSpace.ToArenaRay(stage.Root.worldToLocalMatrix, worldRay);
             float radius = CurrentShotRadius(charged);
-            GameObject ball = stage.Shape(stage.Root, PrimitiveType.Sphere, ray.origin,
-                Vector3.one * radius * 2f, charged ? stage.ChargedPulse : stage.Pulse);
-            stage.Shape(ball.transform, PrimitiveType.Sphere, Vector3.zero,
-                Vector3.one * (charged ? 2.8f : 2.4f), charged ? stage.ChargedHalo : stage.Halo);
-            stage.AttachOrbRings(ball.transform, charged);
-            var tail = stage.Shape(ball.transform, PrimitiveType.Cube, Vector3.back * 1.45f,
-                new Vector3(0.4f, 0.4f, charged ? 3.8f : 2.8f), charged ? stage.ChargedTrail : stage.Trail);
-            tail.name = "Pulse Trail";
-            ball.transform.localRotation = ArenaSpace.SafeLookRotation(ray.direction, Vector3.up);
-            pulses.Add(new Pulse(ball.transform, ray.direction, charged, radius));
+            if (AuthoritativeCombat && flowState == FlowState.Playing)
+            {
+                FirePredictedOnline(ray, charged, radius);
+                audioFx?.PlayShot(charged);
+                SendHaptic(XRNode.RightHand, charged ? 0.85f : 0.35f, charged ? 0.14f : 0.05f);
+                return;
+            }
+            GameObject ball = stage.CreatePlayerOrb(ray.origin, ray.direction, radius * 2f, charged, LocalPrismRed);
+            float lifetime = ShotLifetime;
+            if (pveMode && pveOpponents.Count > 0)
+            {
+                float speed = charged ? CurrentShotSpeed * ChargedSpeedMultiplier : CurrentShotSpeed;
+                for (int i = 0; i < pveOpponents.Count; i++)
+                {
+                    if (pveOpponents[i].Body)
+                    {
+                        float dist = Vector3.Distance(ray.origin, pveOpponents[i].Body.localPosition);
+                        lifetime = Mathf.Max(lifetime, (dist + 3f) / Mathf.Max(1f, speed));
+                    }
+                }
+            }
+            pulses.Add(new Pulse(ball.transform, ray.direction, charged, radius, lifetime));
             if (lanSync != null && lanSync.InRoom && flowState == FlowState.Playing)
                 lanSync.SendFire(ray.origin, ray.direction, charged);
 
@@ -832,9 +951,7 @@ namespace PicoArena
         {
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position - Vector3.up * 0.08f);
             Vector3 dir = (playerLocal - localOrigin).normalized;
-            GameObject orb = stage.Shape(stage.Root, PrimitiveType.Sphere, localOrigin,
-                Vector3.one * EnemyOrbRadius * 2f, stage.EnemyOrb);
-            stage.Shape(orb.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.1f, stage.EnemyHalo);
+            GameObject orb = stage.CreateIncomingOrb(localOrigin, dir, EnemyOrbRadius * 2f, false);
             enemyShots.Add(new EnemyShot(orb.transform, dir));
         }
 
@@ -852,10 +969,10 @@ namespace PicoArena
                     pulses.RemoveAt(index);
                     continue;
                 }
-                float step = Mathf.Min(deltaTime, ShotLifetime - pulse.Age);
+                float step = Mathf.Min(deltaTime, pulse.Lifetime - pulse.Age);
                 float speed = (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.InRoom)
                     ? Mathf.Clamp(onlineOrbSpeed, 8f, 24f) * (pulse.Charged ? 1.15f : 0.75f)
-                    : (pulse.Charged ? CurrentShotSpeed * 0.88f : CurrentShotSpeed);
+                    : (pulse.Charged ? CurrentShotSpeed * ChargedSpeedMultiplier : CurrentShotSpeed);
                 float travel = speed * step;
                 Vector3 from = pulse.Body.localPosition;
                 var ray = new Ray(from, pulse.Direction);
@@ -885,26 +1002,29 @@ namespace PicoArena
                     }
                 }
 
-                // Check intercepting enemy red orbs in mid-air
+                // Check intercepting enemy red orbs in mid-air (offline modes only; online PvP is server-authoritative)
                 bool intercepted = false;
                 float interceptDist = travel;
-                for (int e = enemyShots.Count - 1; e >= 0; e--)
+                if (selectedMode != ArenaMode.LanDuel)
                 {
-                    EnemyShot es = enemyShots[e];
-                    if (!es.Body || es.IsFriendly)
-                        continue;
-                    if (ArenaSpace.Intersect(ray, es.Body.localPosition, EnemyOrbRadius + pulse.Radius + 0.08f, travel, out float d))
+                    for (int e = enemyShots.Count - 1; e >= 0; e--)
                     {
-                        Vector3 pt = ray.GetPoint(d);
-                        Destroy(es.Body.gameObject);
-                        enemyShots.RemoveAt(e);
-                        AwardBonus(125, "空中拦截 +125", PracticeStage.Cyan, pt);
-                        ShowImpact(pt, PracticeStage.Cyan, 1.3f);
-                        audioFx?.PlayHit(ActiveChain + 2);
-                        SendHaptic(XRNode.RightHand, 0.6f, 0.08f);
-                        intercepted = true;
-                        interceptDist = d;
-                        break;
+                        EnemyShot es = enemyShots[e];
+                        if (!es.Body || es.IsFriendly)
+                            continue;
+                        if (ArenaSpace.Intersect(ray, es.Body.localPosition, EnemyOrbRadius + pulse.Radius + 0.08f, travel, out float d))
+                        {
+                            Vector3 pt = ray.GetPoint(d);
+                            Destroy(es.Body.gameObject);
+                            enemyShots.RemoveAt(e);
+                            AwardBonus(125, "空中拦截 +125", PracticeStage.Cyan, pt);
+                            ShowImpact(pt, PracticeStage.Cyan, 1.3f);
+                            audioFx?.PlayHit(ActiveChain + 2);
+                            SendHaptic(XRNode.RightHand, 0.6f, 0.08f);
+                            intercepted = true;
+                            interceptDist = d;
+                            break;
+                        }
                     }
                 }
 
@@ -956,7 +1076,7 @@ namespace PicoArena
                 pulse.Age += step;
                 if (pulse.Body)
                     pulse.Body.localPosition = from + pulse.Direction * nearest;
-                bool done = pulse.Age >= ShotLifetime || (!pulse.Charged && (hit != null || hitDrone || hitRemote || intercepted));
+                bool done = pulse.Age >= pulse.Lifetime || (!pulse.Charged && (hit != null || hitDrone || hitRemote || intercepted));
                 if (done)
                 {
                     if (pulse.Body)
@@ -1061,7 +1181,9 @@ namespace PicoArena
         {
             int clearGen = effectsClearGeneration;
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
-            Vector3 shieldLocal = shieldActive && shieldVisual ? shieldVisual.transform.localPosition : Vector3.zero;
+            bool canBlock = shieldActive && shieldHp > 0 && shieldVisual;
+            Vector3 shieldLocal = canBlock ? shieldVisual.transform.localPosition : Vector3.zero;
+            Vector3 shieldNormal = canBlock ? shieldVisual.transform.localRotation * Vector3.forward : Vector3.forward;
 
             for (int index = enemyShots.Count - 1; index >= 0; index--)
             {
@@ -1075,15 +1197,17 @@ namespace PicoArena
                     continue;
                 }
                 Vector3 prevPos = es.Body.localPosition;
-                es.Age += deltaTime;
-                es.Body.localPosition += es.Direction * (es.Speed * deltaTime);
+                float stepTime = AuthoritativeCombat ? Mathf.Min(deltaTime, Mathf.Max(0f, es.Lifetime - es.Age)) : deltaTime;
+                es.Age += stepTime;
+                es.Body.localPosition += es.Direction * (es.Speed * stepTime);
                 Vector3 pos = es.Body.localPosition;
                 float stepDist = Vector3.Distance(prevPos, pos);
                 Ray stepRay = stepDist > 1e-5f ? new Ray(prevPos, (pos - prevPos) / stepDist) : new Ray(pos, es.Direction);
 
-                if (es.IsFriendly)
+                // In LanDuel, server _tick_orbs is authoritative for PvP hits & shield blocks (resolved via MSG_HIT)
+                if (es.IsFriendly || selectedMode == ArenaMode.LanDuel)
                 {
-                    if (es.Age >= 2.8f)
+                    if (es.Age >= es.Lifetime || (AuthoritativeCombat && !ArenaSpace.InOnlineOrbBounds(pos)))
                     {
                         Destroy(es.Body.gameObject);
                         enemyShots.RemoveAt(index);
@@ -1091,45 +1215,61 @@ namespace PicoArena
                     continue;
                 }
 
-                // 1) Shield block / Perfect Parry Reflect check
-                if (shieldActive && shieldHp > 0 && Vector3.Distance(pos, shieldLocal) <= 0.56f)
+                // Compute symmetric dual-sphere torso + head hitbox with swept check
+                Vector3 chestCenter = new Vector3(playerLocal.x, Mathf.Max(0.55f, playerLocal.y - 0.36f), playerLocal.z);
+                float distToHead = Vector3.Distance(pos, playerLocal);
+                float distToChest = Vector3.Distance(pos, chestCenter);
+                float headDist = stepDist;
+                float chestDist = stepDist;
+                bool hitHeadSwept = stepDist > 0.001f && ArenaSpace.Intersect(stepRay, playerLocal, 0.32f, stepDist, out headDist);
+                bool hitChestSwept = stepDist > 0.001f && ArenaSpace.Intersect(stepRay, chestCenter, 0.48f, stepDist, out chestDist);
+                bool hitBody = distToHead <= 0.32f || distToChest <= 0.48f || hitHeadSwept || hitChestSwept;
+                float bodyLimit = stepDist;
+                if (hitHeadSwept) bodyLimit = Mathf.Min(bodyLimit, headDist);
+                if (hitChestSwept) bodyLimit = Mathf.Min(bodyLimit, chestDist);
+
+                // 1) Shield block / Perfect Parry Reflect check via ArenaSpace.IntersectShield
+                if (canBlock && shieldActive && ArenaSpace.IntersectShield(stepRay, shieldLocal, shieldNormal,
+                        hitBody ? bodyLimit : stepDist, out float shieldDist))
                 {
+                    Vector3 blockPos = stepRay.GetPoint(shieldDist);
+                    stage.MarkShieldContact(shieldVisual, stage.Root.TransformPoint(blockPos), stageTime);
                     bool parry = currentBuild == HadoBuild.Aegis || (stageTime - shieldRaisedAt <= 0.38f);
                     if (parry)
                     {
                         parryCount++;
                         // Reflect the enemy orb right back as a charged counter-shot!
-                        Vector3 reflectWorldO = stage.Root.TransformPoint(pos);
+                        Vector3 reflectWorldO = stage.Root.TransformPoint(blockPos);
                         Vector3 reflectWorldD = stage.Root.TransformDirection((-es.Direction).normalized);
                         lastShot = float.NegativeInfinity;
-                        Fire(new Ray(reflectWorldO, reflectWorldD), true);
+                        Fire(new Ray(reflectWorldO, reflectWorldD), true, countershot: true);
                         AddUlt(25f);
-                        AwardBonus(200, "完美弹反！", PracticeStage.Gold, pos);
-                        SpawnPopup3D("弹反! +200", PracticeStage.Gold, pos);
+                        AwardBonus(200, "完美弹反！", PracticeStage.Burst, blockPos);
+                        SpawnPopup3D("弹反! +200", PracticeStage.Burst, blockPos);
                         audioFx?.PlayBonus();
                         SendHaptic(XRNode.LeftHand, 0.85f, 0.14f);
-                        ShowImpact(pos, PracticeStage.Gold, 1.6f);
+                        ShowImpact(blockPos, PracticeStage.Burst, 1.6f);
                     }
                     else
                     {
-                        shieldHp--;
+                        shieldHp = Mathf.Max(0, shieldHp - 1);
                         if (shieldHp <= 0)
                         {
                             shieldBrokenAt = stageTime;
                             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
                             audioFx?.PlayShieldBreak();
-                            ShowCallout("护盾破碎！充能中...", PracticeStage.Crimson);
+                            ShowCallout("护盾破碎！充能中...", PracticeStage.Burst);
                             SendHaptic(XRNode.LeftHand, 0.9f, 0.18f);
                         }
                         else
                         {
                             audioFx?.PlayShieldBlock();
                             AddUlt(15f);
-                            AwardBonus(75, "格挡 +75", PracticeStage.ShieldBlue, pos);
-                            SpawnPopup3D("格挡 +75", PracticeStage.ShieldBlue, pos);
+                            AwardBonus(75, "格挡 +75", PracticeStage.ShieldBlue, blockPos);
+                            SpawnPopup3D("格挡 +75", PracticeStage.ShieldBlue, blockPos);
                             SendHaptic(XRNode.LeftHand, 0.65f, 0.10f);
                         }
-                        ShowImpact(pos, PracticeStage.ShieldBlue, 1.35f);
+                        ShowImpact(blockPos, PracticeStage.ShieldBlue, 1.35f);
                     }
                     if (clearGen != effectsClearGeneration || index >= enemyShots.Count)
                         break;
@@ -1138,33 +1278,9 @@ namespace PicoArena
                     continue;
                 }
 
-                // 2) Player body hit check (symmetric dual-sphere torso + head hitbox with swept check)
-                Vector3 chestCenter = new Vector3(playerLocal.x, Mathf.Max(0.55f, playerLocal.y - 0.36f), playerLocal.z);
-                float distToHead = Vector3.Distance(pos, playerLocal);
-                float distToChest = Vector3.Distance(pos, chestCenter);
-                bool hitBody = distToHead <= 0.32f || distToChest <= 0.48f ||
-                    (stepDist > 0.01f && (ArenaSpace.Intersect(stepRay, playerLocal, 0.32f, stepDist, out _) ||
-                                          ArenaSpace.Intersect(stepRay, chestCenter, 0.48f, stepDist, out _)));
+                // 2) Player body hit check (offline TargetDrill & PvE Practice)
                 if (hitBody)
                 {
-                    if (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.InRoom)
-                    {
-                        if (localPetals > 0 && stageTime >= spawnInvulnUntil)
-                        {
-                            chain = 0;
-                            timesDamaged++;
-                            lastDamaged = stageTime;
-                            lanSync.SendHit(lanSync.LocalId, es.Damage, es.AttackerSlot);
-                            audioFx?.PlayDamaged();
-                            ShowCallout($"被命中！-{es.Damage} 格生命", PracticeStage.Crimson, 1.0f);
-                            SendHaptic(XRNode.LeftHand, 0.85f, 0.16f);
-                            SendHaptic(XRNode.RightHand, 0.85f, 0.16f);
-                        }
-                        Destroy(es.Body.gameObject);
-                        enemyShots.RemoveAt(index);
-                        continue;
-                    }
-
                     chain = 0;
                     timesDamaged++;
                     score = Mathf.Max(0, score - 50);
@@ -1174,7 +1290,7 @@ namespace PicoArena
                         localPetals--;
                         if (localPetals <= 0)
                         {
-                            EnterSummary(false, "护甲花瓣全部碎裂");
+                            EnterSummary(false, "磁浮护翼全部碎裂");
                             break;
                         }
                     }
@@ -1200,7 +1316,7 @@ namespace PicoArena
                     }
                 }
 
-                if (es.Age >= 3.2f)
+                if (es.Age >= es.Lifetime)
                 {
                     Destroy(es.Body.gameObject);
                     enemyShots.RemoveAt(index);
@@ -1219,23 +1335,34 @@ namespace PicoArena
             ShowCallout(label, color, 1.0f);
         }
 
-        private void ShowImpact(Vector3 origin, Color color, float scale = 1f)
+        private void ShowImpact(Vector3 origin, Color color, float scale = 1f, bool enemyAccent = false)
         {
-            const int count = 8;
+            const int count = 14;
             var group = new GameObject("Hit feedback").transform;
             group.SetParent(stage.Root, false);
             group.localPosition = origin;
             group.rotation = ArenaSpace.SafeLookRotation(view.transform.position - group.position, Vector3.up, group.rotation);
-            MeshRenderer ring = stage.HitRing(group);
+            MeshRenderer ring = stage.HitRing(group, enemyAccent);
+            MeshRenderer flash = stage.Shape(group, PrimitiveType.Sphere, Vector3.zero,
+                Vector3.one * (0.42f * scale), stage.SoftFlash).GetComponent<MeshRenderer>();
+            flash.name = "Impact Core Flash";
+
             var sparks = new Transform[count];
+            var dirs = new Vector3[count];
+            var speeds = new float[count];
             for (int part = 0; part < count; part++)
             {
+                float yaw = part * (360f / count) + (part % 3) * 7f;
+                float zSpread = ((part % 5) - 2) * 0.24f;
+                Vector3 dir = new Vector3(Mathf.Cos(yaw * Mathf.Deg2Rad), Mathf.Sin(yaw * Mathf.Deg2Rad), zSpread).normalized;
                 var spark = stage.Shape(group, PrimitiveType.Cube, Vector3.zero,
-                    new Vector3(0.10f, 0.024f, 0.024f) * scale, stage.Spark).transform;
-                spark.localRotation = Quaternion.Euler(0f, 0f, part * 360f / count);
+                    new Vector3(0.11f, 0.026f, 0.026f) * scale, stage.Spark).transform;
+                spark.localRotation = Quaternion.FromToRotation(Vector3.right, dir);
                 sparks[part] = spark;
+                dirs[part] = dir;
+                speeds[part] = 0.56f + (part % 4) * 0.16f;
             }
-            var impact = new Impact(group, ring, sparks, color, scale);
+            var impact = new Impact(group, ring, flash, sparks, dirs, speeds, color, scale);
             impact.Apply();
             impacts.Add(impact);
         }
@@ -1265,7 +1392,7 @@ namespace PicoArena
             spawnCounter = 0;
             roundTime = 0;
             stageTime = 0;
-            lastShot = -ShotInterval;
+            lastShot = float.NegativeInfinity;
             lastHit = float.NegativeInfinity;
             lastDamaged = float.NegativeInfinity;
             charging = false;
@@ -1293,6 +1420,8 @@ namespace PicoArena
         private void ClearEffects()
         {
             effectsClearGeneration++;
+            resolvedOnlineOrbIds.Clear();
+            resolvedOnlineOrbOrder.Clear();
             foreach (Pulse pulse in pulses)
                 if (pulse.Body) Destroy(pulse.Body.gameObject);
             foreach (EnemyShot es in enemyShots)
@@ -1309,7 +1438,6 @@ namespace PicoArena
             }
             charging = false;
             chargeElapsed = 0f;
-            if (chargeVisual) chargeVisual.SetActive(false);
             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
             ClearJuiceEffects();
         }
@@ -1331,6 +1459,7 @@ namespace PicoArena
         private void OnApplicationPause(bool paused)
         {
             systemPaused = paused;
+            wifiLock?.SetPaused(paused);
             if (paused)
             {
                 if (!isDesktop)
@@ -1372,6 +1501,8 @@ namespace PicoArena
                 Cursor.visible = true;
             }
             StopLanSync();
+            wifiLock?.Dispose();
+            wifiLock = null;
             ClearPveOpponents();
             audioFx?.Dispose();
             stage?.Dispose();
@@ -1383,15 +1514,17 @@ namespace PicoArena
             internal readonly Vector3 Direction;
             internal readonly bool Charged;
             internal readonly float Radius;
+            internal readonly float Lifetime;
             internal float Age;
             private readonly HashSet<object> hitTargets = new HashSet<object>();
 
-            internal Pulse(Transform body, Vector3 direction, bool charged, float radius)
+            internal Pulse(Transform body, Vector3 direction, bool charged, float radius, float lifetime = ShotLifetime)
             {
                 Body = body;
                 Direction = direction;
                 Charged = charged;
                 Radius = radius;
+                Lifetime = lifetime;
             }
 
             internal bool HasHit(object target) => hitTargets.Contains(target);
@@ -1402,15 +1535,19 @@ namespace PicoArena
         {
             internal readonly Transform Body;
             internal readonly Vector3 Direction;
-            internal readonly float Speed;
+            internal float Speed;
             internal readonly int AttackerSlot;
             internal readonly int Damage;
             internal readonly bool IsFriendly;
+            internal int OrbId;
+            internal int ClientSequence = -1;
+            internal readonly float Lifetime;
             internal float Age;
             internal bool PassedPlayer;
 
             internal EnemyShot(Transform body, Vector3 direction, float speed = EnemySpeed,
-                int attackerSlot = 255, int damage = 1, bool isFriendly = false)
+                int attackerSlot = 255, int damage = 1, bool isFriendly = false, int orbId = 0, float lifetime = 3.2f,
+                float initialAge = 0f)
             {
                 Body = body;
                 Direction = direction;
@@ -1418,43 +1555,77 @@ namespace PicoArena
                 AttackerSlot = attackerSlot;
                 Damage = damage;
                 IsFriendly = isFriendly;
+                OrbId = orbId;
+                Lifetime = lifetime;
+                Age = initialAge;
             }
         }
 
         private sealed class Impact
         {
-            internal const float Duration = 0.43f;
+            internal const float Duration = 0.46f;
             private static readonly int ColorId = Shader.PropertyToID("_Color");
             internal readonly Transform Body;
             private readonly MeshRenderer ring;
+            private readonly MeshRenderer flash;
             private readonly Transform[] sparks;
+            private readonly Vector3[] dirs;
+            private readonly float[] speeds;
             private readonly Color tint;
             private readonly float scale;
             private readonly MaterialPropertyBlock properties = new MaterialPropertyBlock();
             internal float Age;
 
-            internal Impact(Transform body, MeshRenderer ring, Transform[] sparks, Color tint, float scale)
+            internal Impact(Transform body, MeshRenderer ring, MeshRenderer flash, Transform[] sparks,
+                Vector3[] dirs, float[] speeds, Color tint, float scale)
             {
                 Body = body;
                 this.ring = ring;
+                this.flash = flash;
                 this.sparks = sparks;
+                this.dirs = dirs;
+                this.speeds = speeds;
                 this.tint = tint;
                 this.scale = scale;
             }
 
             internal void Apply()
             {
-                float progress = Age / Duration;
+                float progress = Mathf.Clamp01(Age / Duration);
                 float expansion = 1f - (1f - progress) * (1f - progress);
-                ring.transform.localScale = Vector3.one * Mathf.Lerp(0.13f, 0.68f, expansion) * scale;
-                var color = tint;
-                color.a = (1f - progress) * 0.85f;
-                properties.SetColor(ColorId, color);
-                ring.SetPropertyBlock(properties);
-                foreach (Transform spark in sparks)
+                float easeOutCubic = 1f - Mathf.Pow(1f - progress, 3f);
+
+                if (ring)
                 {
-                    spark.localPosition = spark.localRotation * Vector3.right * (0.13f + expansion * 0.51f) * scale;
-                    spark.localScale = new Vector3(0.12f, 0.025f, 0.025f) * scale * (1f - progress);
+                    ring.transform.localScale = Vector3.one * Mathf.Lerp(0.14f, 0.82f, easeOutCubic) * scale;
+                    var ringCol = tint;
+                    ringCol.a = (1f - progress) * 0.90f;
+                    properties.SetColor(ColorId, ringCol);
+                    ring.SetPropertyBlock(properties);
+                }
+
+                if (flash)
+                {
+                    float flashP = Mathf.Clamp01(progress * 2.6f);
+                    float flashFade = (1f - flashP) * (1f - flashP);
+                    flash.transform.localScale = Vector3.one * Mathf.Lerp(0.32f, 1.05f, flashP) * scale;
+                    Color fCol = Color.Lerp(tint, Color.white, 0.55f);
+                    fCol.a = flashFade * 0.92f;
+                    properties.SetColor(ColorId, fCol);
+                    flash.SetPropertyBlock(properties);
+                }
+
+                for (int i = 0; i < sparks.Length; i++)
+                {
+                    Transform spark = sparks[i];
+                    if (!spark)
+                        continue;
+                    Vector3 pos = dirs[i] * ((0.10f + easeOutCubic * speeds[i]) * scale);
+                    pos.y -= progress * progress * 0.22f * scale;
+                    spark.localPosition = pos;
+                    float len = Mathf.Lerp(0.16f, 0.025f, progress) * scale;
+                    float thick = Mathf.Lerp(0.030f, 0.008f, expansion) * scale;
+                    spark.localScale = new Vector3(len, thick, thick);
                 }
             }
         }

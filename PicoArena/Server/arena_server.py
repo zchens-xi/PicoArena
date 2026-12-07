@@ -66,6 +66,30 @@ try:
     import camera_calibrator as _camera_calibrator
 except Exception:
     _camera_calibrator = None  # type: ignore[assignment]
+try:
+    import room_scan
+except ImportError:
+    room_scan = None  # type: ignore[assignment]
+
+
+@dataclass
+class SidelineRoomScan:
+    owner: str
+    anchor: str
+    scan_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    token: str = field(default_factory=lambda: uuid.uuid4().hex)
+    started: float = field(default_factory=time.monotonic)
+    frames: list = field(default_factory=list)
+    scene_map: Optional["room_scan.RoomMap"] = None
+    previous_map: Optional["room_scan.RoomMap"] = None
+    previous_at: float = 0.
+    building: bool = False
+    map_error: str = ""
+    working: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def ready(self) -> bool:
+        return self.scene_map is not None
 
 YOLO_VENDOR_MIME = {
     "ort.all.min.js": "application/javascript; charset=utf-8",
@@ -1544,6 +1568,7 @@ class ArenaRoom:
         self.bot_training = False
         self.state = STATE_WAITING
         self.anchor_id = ""
+        self.sideline_scan: Optional[SidelineRoomScan] = None
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
         self.countdown = 0.0
@@ -2212,6 +2237,8 @@ class ArenaServer:
         if self.room_code_url and parsed_url.scheme != "https" and parsed_url.hostname not in ("127.0.0.1", "localhost"):
             raise ValueError("云端发号服务必须使用 HTTPS")
         self.dashboard_path = dashboard_path or (Path(__file__).resolve().parent / "dashboard.html")
+        self.scan_demo_path = Path(os.getenv("PICOARENA_SCAN_DEMO_FILE") or
+                                   (Path.home() / ".local/share/picoarena/scan-demo.html"))
         self.marker_board_path = self.dashboard_path.parent / "marker_board.html"
         self.yolo_script_path = self.dashboard_path.parent / "yolo_seg_camera.js"
         self.yolo_vendor_dir = self.dashboard_path.parent / "vendor" / "yolo"
@@ -2291,6 +2318,174 @@ class ArenaServer:
             "inputHeight": YOLO_MODEL_INPUT_H,
             "missing": [name for name in required if name not in present],
         }
+
+    def handle_sideline_scan(self, code: str, action: str, body: dict, ip: str) -> dict:
+        if action not in {"start", "frame", "finish", "mesh", "cancel", "align", "align-marked"}:
+            raise room_scan.ScanError("未知的扫场标定操作。")
+        aligning = action in {"align", "align-marked"}
+        now = time.monotonic()
+        with self.lock:
+            room = self.rooms.get(code)
+            if not room or room.state != STATE_WAITING:
+                raise room_scan.ScanError("请在房间等待开赛时完成扫场标定。")
+            scan = room.sideline_scan
+            if scan:
+                if scan.anchor != room.anchor_id or (scan.ready and now - scan.started > 14400):
+                    room.sideline_scan = scan = None
+                elif not scan.ready and now - scan.started > 180:
+                    if scan.previous_map is not None and now - scan.previous_at <= 14400:
+                        room.sideline_scan = scan = SidelineRoomScan(
+                            scan.owner, scan.anchor, started=scan.previous_at, scene_map=scan.previous_map)
+                    else:
+                        room.sideline_scan = scan = None
+            if not aligning:
+                player = room.players.get(str(body.get("clientId", "")))
+                if (not player or player.device != "PICO" or player.is_bot or not player.addr
+                        or player.addr[0] != ip or not player.is_online(now)):
+                    raise room_scan.ScanError("请在已入房的 PICO 上操作扫场。")
+                if action not in {"cancel", "finish"} and not player.is_located(room.anchor_id, now):
+                    raise room_scan.ScanError("PICO 尚未完成当前房间的场地定位。")
+            if action == "start":
+                room_scan.vision()
+                if scan and not scan.ready and scan.owner != player.client_id:
+                    raise room_scan.ScanError("当前房间已有一台头显在扫场。")
+                next_scan = SidelineRoomScan(player.client_id, room.anchor_id)
+                if scan:
+                    next_scan.previous_map = scan.scene_map if scan.ready else scan.previous_map
+                    next_scan.previous_at = scan.started if scan.ready else scan.previous_at
+                room.sideline_scan = next_scan
+                return {"ok": True, "token": room.sideline_scan.token}
+            if scan is None:
+                raise room_scan.ScanError("当前房间没有有效的扫场数据，请先在 PICO 内扫场。")
+            if not aligning:
+                token = body.get("token")
+                if not isinstance(token, str) or not token.isascii() or scan.owner != player.client_id or not hmac.compare_digest(scan.token, token):
+                    raise room_scan.ScanError("扫场会话已失效，请重新开始。")
+            if action == "cancel":
+                if not scan.ready:
+                    if scan.previous_map is None or now - scan.previous_at > 14400:
+                        room.sideline_scan = None
+                    else:
+                        room.sideline_scan = SidelineRoomScan(
+                            scan.owner, scan.anchor, started=scan.previous_at, scene_map=scan.previous_map)
+                return {"ok": True}
+            if action == "finish":
+                if scan.ready:
+                    return {"ok": True, "frames": len(scan.scene_map.views), "points": len(scan.scene_map.points)}
+                if scan.building:
+                    return {"ok": True, "building": True, "frames": len(scan.frames)}
+                if scan.map_error:
+                    raise room_scan.ScanError(scan.map_error)
+                if not room_scan.can_finish(scan.frames):
+                    raise room_scan.ScanError("请继续从不同站位扫场，需要至少约半米的移动。")
+                scan.building = True
+                threading.Thread(target=self._build_sideline_scan_map, args=(room, scan, tuple(scan.frames)),
+                                 name="pico-room-scan-map", daemon=True).start()
+                return {"ok": True, "building": True, "frames": len(scan.frames)}
+            if action == "frame" and (scan.ready or scan.building or len(scan.frames) >= room_scan.MAX_KEYFRAMES):
+                raise room_scan.ScanError("扫场采集已满，请结束扫场。")
+            if action == "mesh" and (scan.ready or scan.building or scan.frames):
+                raise room_scan.ScanError("本次扫场已接收其他数据，请重新开始。")
+            if aligning and not scan.ready:
+                raise room_scan.ScanError("请先在 PICO 内结束扫场。")
+            if action == "align-marked" and body.get("mapId") != scan.scene_map.map_id:
+                raise room_scan.ScanError("扫场地图已更新。请在新图上重新选点。")
+
+        # Image decoding and vision must run outside the lock used by the game loop.
+        if not scan.working.acquire(blocking=False):
+            raise room_scan.ScanError("上一帧仍在处理，请稍后重试。")
+        try:
+            if action == "mesh":
+                mesh_map = room_scan.import_spatial_mesh(body.get("meshPoints"), body.get("meshViews"))
+                with self.lock:
+                    if (self.rooms.get(code) is not room or room.sideline_scan is not scan
+                            or scan.anchor != room.anchor_id or room.state != STATE_WAITING or scan.ready):
+                        raise room_scan.ScanError("扫场期间房间已切换，请重新开始。")
+                    scan.scene_map = mesh_map
+                    scan.previous_map = None
+                return {"ok": True, "frames": len(mesh_map.views), "points": len(mesh_map.points)}
+            if action == "frame":
+                frame = room_scan.make_keyframe(body)
+                with self.lock:
+                    if (self.rooms.get(code) is not room or room.sideline_scan is not scan
+                            or scan.anchor != room.anchor_id or scan.ready or scan.building):
+                        raise room_scan.ScanError("扫场期间房间已切换，请重新开始。")
+                    scan.frames.append(frame)
+                    scan.map_error = ""
+                return {"ok": True, "frames": len(scan.frames)}
+
+            if action == "align-marked":
+                result = room_scan.locate_marked_camera(body, scan.scene_map)
+            else:
+                result = room_scan.locate_camera(body.get("image"), scan.scene_map)
+            with self.lock:
+                if self.rooms.get(code) is not room or room.sideline_scan is not scan or scan.anchor != room.anchor_id or room.state != STATE_WAITING:
+                    raise room_scan.ScanError("解算期间房间或场地原点改变，未采用结果。")
+            result["anchorId"] = scan.anchor
+            result["roomCode"] = code
+            result["mapId"] = scan.scene_map.map_id
+            return result
+        finally:
+            scan.working.release()
+
+    def _build_sideline_scan_map(self, room: ArenaRoom, scan: SidelineRoomScan, frames: tuple) -> None:
+        try:
+            scene_map, error = room_scan.build_map(frames), ""
+        except room_scan.ScanError as exc:
+            scene_map, error = None, str(exc)
+        except Exception as exc:
+            self.log(f"扫场建图失败: {exc}")
+            scene_map, error = None, "建图失败，请重新扫场。"
+        with self.lock:
+            if (self.rooms.get(room.code) is room and room.sideline_scan is scan
+                    and scan.anchor == room.anchor_id and scan.building):
+                scan.scene_map = scene_map
+                scan.building = False
+                scan.map_error = error
+                if scene_map is not None:
+                    scan.frames.clear()
+                    scan.previous_map = None
+
+    def sideline_scan_map_snapshot(self, code: str) -> dict:
+        with self.lock:
+            room = self.rooms.get(code)
+            scan = room.sideline_scan if room else None
+            now = time.monotonic()
+            if not scan or scan.anchor != room.anchor_id:
+                return {"status": "empty"}
+            scene_map = scan.scene_map if now - scan.started <= 14400 else None
+            previous = scene_map is None and scan.previous_map is not None and now - scan.previous_at <= 14400
+            if previous:
+                scene_map = scan.previous_map
+            if scene_map is None:
+                if now - scan.started > 180:
+                    return {"status": "empty"}
+                status = "building" if scan.building else "failed" if scan.map_error else "scanning"
+                return {"status": status, "frames": len(scan.frames), "error": scan.map_error}
+            anchor = scan.anchor
+        # Export with the same Y-up, meter-scale axes the game uses.
+        axes = [1, -1, 1]
+        return {"status": "ready", "anchorId": anchor, "mapId": scene_map.map_id, "frames": len(scene_map.views),
+                "previous": previous,
+                "source": "mesh" if scene_map.descriptors is None else "rgb",
+                "points": (scene_map.points * axes).round(4).tolist(),
+                "views": (scene_map.views * axes).round(4).tolist()}
+
+    def sideline_scan_progress(self, code: str) -> dict:
+        now = time.monotonic()
+        with self.lock:
+            room = self.rooms.get(code)
+            scan = room.sideline_scan if room else None
+            if (not scan or room.state != STATE_WAITING or scan.anchor != room.anchor_id
+                    or now - scan.started > (14400 if scan.ready else 180)):
+                return {"status": "empty"}
+            if scan.ready:
+                status = "ready"
+            elif scan.building:
+                status = "building"
+            else:
+                status = "scanning"
+            return {"status": status, "id": scan.scan_id, "owner": scan.owner, "anchorId": scan.anchor}
 
     def _load_sideline_calibration(self) -> Optional[Dict[str, Any]]:
         try:
@@ -4554,14 +4749,23 @@ class ArenaServer:
                 query = urllib.parse.parse_qs(parsed.query)
                 parts = [p for p in path.strip("/").split("/") if p]
 
-                if path in ("/", "/index.html", "/dashboard.html"):
+                if path in ("/", "/index.html", "/dashboard.html", "/scan-map", "/scan-demo"):
+                    page = server_ref.dashboard_path
+                    if path == "/scan-map":
+                        page = page.with_name("scan_map.html")
+                    if path == "/scan-demo":
+                        if not self._is_local_console():
+                            self._send_json({"error": "实扫演示仅供本机打开。"}, HTTPStatus.FORBIDDEN)
+                            return
+                        page = server_ref.scan_demo_path
                     try:
-                        html = server_ref.dashboard_path.read_bytes()
+                        html = page.read_bytes()
                     except OSError:
-                        self._send_json({"error": "dashboard.html not found"}, HTTPStatus.NOT_FOUND)
+                        self._send_json({"error": f"{page.name} not found"}, HTTPStatus.NOT_FOUND)
                         return
                     self.send_response(HTTPStatus.OK)
-                    self._send_cors()
+                    if path != "/scan-demo":
+                        self._send_cors()
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Content-Length", str(len(html)))
@@ -4627,6 +4831,14 @@ class ArenaServer:
                     })
                     return
 
+                if len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3:] == ["sideline-scan", "map"]:
+                    self._send_json(server_ref.sideline_scan_map_snapshot(parts[2]))
+                    return
+
+                if len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3:] == ["sideline-scan", "status"]:
+                    self._send_json(server_ref.sideline_scan_progress(parts[2]))
+                    return
+
                 if path == "/api/info":
                     self._send_json({
                         "version": "V2",
@@ -4634,6 +4846,7 @@ class ArenaServer:
                         "tickRate": TICK_RATE_HZ,
                         "cloudRoomCodes": bool(server_ref.room_code_url),
                         "directorJoinEnabled": self._is_local_console(),
+                        "scanDemoReady": self._is_local_console() and server_ref.scan_demo_path.is_file(),
                         "udpPort": server_ref.udp_port,
                         "httpPort": server_ref.http_port,
                         "discoveryPort": server_ref.discovery_port,
@@ -4927,7 +5140,8 @@ class ArenaServer:
                     self._send_json({"ok": True, "id": cid, "seq": seq, "bytes": len(raw)})
                     return
 
-                max_json_bytes = 524288 if parts == ["api", "sideline", "calibrate"] else 65536
+                is_room_scan = len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3] == "sideline-scan"
+                max_json_bytes = 524288 if is_room_scan or parts == ["api", "sideline", "calibrate"] else 65536
                 try:
                     body = self._read_json_body(max_bytes=max_json_bytes)
                 except _HttpBodyError as exc:
@@ -4937,6 +5151,21 @@ class ArenaServer:
                     return
                 except (ValueError, UnicodeDecodeError):
                     self._send_json({"error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                if is_room_scan:
+                    if room_scan is None:
+                        self._send_json({"error": "当前部署缺少扫场标定模块。"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    if parts[4] == "align-marked" and not self._is_local_console():
+                        self._send_json({"error": "请在本机导播台标定。"}, HTTPStatus.FORBIDDEN)
+                        return
+                    try:
+                        result = server_ref.handle_sideline_scan(parts[2], parts[4], body, self.client_address[0])
+                    except room_scan.ScanError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    else:
+                        self._send_json(result)
                     return
 
                 # POST /api/fpv-watch (Explicit on-demand FPV viewer registration from Web Console / DirectorMonitor)
@@ -5011,6 +5240,7 @@ class ArenaServer:
                         height=height,
                         min_delay_ms=min_delay,
                         max_delay_ms=max_delay,
+                        verify_scan=body.get("verifyScan") is True,
                     )
                     if result.get("ok") and body.get("save", True):
                         result["cameraKey"] = str(body.get("cameraKey") or "")[:240]

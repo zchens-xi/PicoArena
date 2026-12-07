@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using NUnit.Framework;
 using UnityEngine;
 
@@ -7,10 +8,23 @@ namespace PicoArena.Tests.EditMode
     {
         private GameObject go;
         private ArenaPractice practice;
+        private bool hadPrefDifficulty;
+        private int savedPrefDifficulty;
+        private bool hadPrefHealth;
+        private int savedPrefHealth;
+        private bool hadPrefOffset;
+        private int savedPrefOffset;
 
         [SetUp]
         public void SetUp()
         {
+            hadPrefDifficulty = PlayerPrefs.HasKey("practice.difficulty");
+            savedPrefDifficulty = PlayerPrefs.GetInt("practice.difficulty", 1);
+            hadPrefHealth = PlayerPrefs.HasKey("practice.health");
+            savedPrefHealth = PlayerPrefs.GetInt("practice.health", 4);
+            hadPrefOffset = PlayerPrefs.HasKey("practice.distanceOffset");
+            savedPrefOffset = PlayerPrefs.GetInt("practice.distanceOffset", 0);
+
             go = new GameObject("ArenaPracticeRuleHost");
             // ArenaProbe is added automatically by [RequireComponent(typeof(ArenaProbe))]
             practice = go.AddComponent<ArenaPractice>();
@@ -26,6 +40,19 @@ namespace PicoArena.Tests.EditMode
             }
             if (go)
                 Object.DestroyImmediate(go);
+
+            RestorePref("practice.difficulty", hadPrefDifficulty, savedPrefDifficulty);
+            RestorePref("practice.health", hadPrefHealth, savedPrefHealth);
+            RestorePref("practice.distanceOffset", hadPrefOffset, savedPrefOffset);
+            PlayerPrefs.Save();
+        }
+
+        private static void RestorePref(string key, bool existed, int value)
+        {
+            if (existed)
+                PlayerPrefs.SetInt(key, value);
+            else
+                PlayerPrefs.DeleteKey(key);
         }
 
         [Test]
@@ -145,6 +172,51 @@ namespace PicoArena.Tests.EditMode
             Vector3 lowHead = new Vector3(0f, 0.80f, 0f);
             Vector3 lowChest = new Vector3(lowHead.x, Mathf.Max(0.55f, lowHead.y - 0.36f), lowHead.z);
             Assert.That(lowChest.y, Is.EqualTo(0.55f).Within(1e-4f));
+        }
+
+        [Test]
+        public void IsPlacementSpotOverlapping_RejectsSpotsWithinMinDistanceAndAllowsFarSpots()
+        {
+            var existing = new List<Vector3>
+            {
+                new Vector3(0f, 0f, 3.0f),
+                new Vector3(2.0f, 0f, 4.0f)
+            };
+
+            Assert.IsFalse(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0f, 0f, 3.0f), null));
+            Assert.IsFalse(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0f, 0f, 3.0f), new List<Vector3>()));
+
+            // Within default 0.9m spacing -> overlapping
+            Assert.IsTrue(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0f, 0f, 3.0f), existing));
+            Assert.IsTrue(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0.5f, 0f, 3.5f), existing));
+            Assert.IsTrue(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0.89f, 1.5f, 3.0f), existing));
+
+            // At or beyond 0.9m spacing -> allowed
+            Assert.IsFalse(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(0.95f, 0f, 3.0f), existing));
+            Assert.IsFalse(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(-1.5f, 0f, 3.0f), existing));
+
+            // Custom minDistance override
+            Assert.IsTrue(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(1.2f, 0f, 3.0f), existing, 1.5f));
+            Assert.IsFalse(ArenaPractice.IsPlacementSpotOverlapping(new Vector3(1.2f, 0f, 3.0f), existing, 1.0f));
+        }
+
+        [Test]
+        public void PracticeExtraDistance_CyclesThrough0_2_4_6_AndWrapsTo0()
+        {
+            practice.practiceExtraDistance = 0;
+            Assert.AreEqual(0, practice.practiceExtraDistance);
+
+            practice.CyclePracticeExtraDistance();
+            Assert.AreEqual(2, practice.practiceExtraDistance);
+
+            practice.CyclePracticeExtraDistance();
+            Assert.AreEqual(4, practice.practiceExtraDistance);
+
+            practice.CyclePracticeExtraDistance();
+            Assert.AreEqual(6, practice.practiceExtraDistance);
+
+            practice.CyclePracticeExtraDistance();
+            Assert.AreEqual(0, practice.practiceExtraDistance);
         }
     }
 }

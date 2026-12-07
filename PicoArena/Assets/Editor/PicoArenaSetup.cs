@@ -25,7 +25,7 @@ namespace PicoArena.Editor
         public static void Configure()
         {
             PlayerSettings.companyName = "PicoArena";
-            PlayerSettings.productName = "Pico Arena MR Probe";
+            PlayerSettings.productName = "PicoArena 混合现实竞技场";
             PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.picoarena.mrprobe");
             PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
             PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
@@ -165,10 +165,13 @@ namespace PicoArena.Editor
             Shader shader = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/PracticeSurface.shader");
             Shader glow = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/PracticeGlow.shader");
             Shader hexShield = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/HadoHexShield.shader");
+            Shader energyOrb = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/HadoEnergyOrb.shader");
+            Shader fpvCameraBlit = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/FpvCameraBlit.shader");
+            Shader torsoDepth = AssetDatabase.LoadAssetAtPath<Shader>("Assets/Shaders/PrismTorsoDepth.shader");
             Camera view = probe.GetComponentInChildren<Camera>(true);
-            if (!shader || !glow || !hexShield || !view)
+            if (!torsoDepth || !shader || !glow || !hexShield || !energyOrb || !fpvCameraBlit || !view)
                 throw new InvalidOperationException("Target practice requires shaders and a probe camera.");
-            EnsureAlwaysIncludedShaders(hexShield, glow, shader);
+            EnsureAlwaysIncludedShaders(hexShield, energyOrb, glow, shader, fpvCameraBlit, torsoDepth);
 
             bool added = !probe.TryGetComponent(out ArenaPractice component);
             if (added)
