@@ -77,6 +77,7 @@ except ImportError:
     room_scan = None  # type: ignore[assignment]
 try:
     import sideline_aruco
+    from aruco_field import load_field_profile
 except ImportError:
     sideline_aruco = None  # type: ignore[assignment]
 
@@ -2257,6 +2258,8 @@ class ArenaServer:
         self.yolo_vendor_dir = self.dashboard_path.parent / "vendor" / "yolo"
         self.sideline_calib_path = self.dashboard_path.parent / "sideline_calibration.json"
         self._sideline_calib_lock = threading.Lock()
+        self.aruco_profiles_path = self.dashboard_path.parent / "sideline_field_profiles.json"
+        self._aruco_pending = None  # Latest one-time draft; never trust a client-supplied projection.
         self._sideline_calibration: Optional[Dict[str, Any]] = self._load_sideline_calibration()
 
         self.lock = threading.RLock()
@@ -2506,6 +2509,8 @@ class ArenaServer:
                 return None
             raw = json.loads(self.sideline_calib_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("matrix"), list) and len(raw["matrix"]) == 3:
+                if raw.get("method") == "aruco-origin" and raw.get("verification", {}).get("status") != "verified":
+                    return None  # Old unchecked saves are retained on disk, not applied.
                 return raw
         except Exception:
             return None
@@ -2531,6 +2536,7 @@ class ArenaServer:
     def _clear_sideline_calibration(self) -> None:
         with self._sideline_calib_lock:
             self._sideline_calibration = None
+            self._aruco_pending = None
             try:
                 if self.sideline_calib_path.is_file():
                     self.sideline_calib_path.unlink()
@@ -5188,9 +5194,20 @@ class ArenaServer:
                         self._send_json({"error": "当前房间的 ArUco 原点已更改或尚未设置。"}, HTTPStatus.BAD_REQUEST)
                         return
                     try:
+                        camera_key = str(body.get("cameraKey") or "")[:240]
+                        identity = (code, anchor_id, camera_key)
+                        generation = uuid.uuid4().hex
+                        with server_ref._sideline_calib_lock:
+                            server_ref._aruco_pending = (generation, None)
+                        profile = load_field_profile(server_ref.aruco_profiles_path, *identity)
                         result = sideline_aruco.calibrate(
                             int(marker[1]), body.get("dictionary"), body.get("sizeMm"),
-                            body.get("horizontalFov"), body.get("frames"))
+                            body.get("horizontalFov"), body.get("frames"), profile=profile)
+                        if result["deployable"]:
+                            with server_ref._sideline_calib_lock:
+                                if server_ref._aruco_pending == (generation, None):
+                                    server_ref._aruco_pending = (generation, (time.monotonic()+120, identity, result))
+                                    result = {**result, "fieldDraft": generation}
                     except room_scan.ScanError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     else:
@@ -5308,6 +5325,18 @@ class ArenaServer:
                         if not MARKER_ANCHOR_RE.fullmatch(anchor_id or "") or anchor_id != body.get("anchorId"):
                             self._send_json({"error": "房间的 ArUco 原点已更改，请重新采集。"}, HTTPStatus.BAD_REQUEST)
                             return
+                        identity = (code, anchor_id, str(body.get("cameraKey") or "")[:240])
+                        with server_ref._sideline_calib_lock:
+                            pending = server_ref._aruco_pending
+                            valid = (pending and pending[1] and pending[0] == body.get("fieldDraft")
+                                     and time.monotonic() <= pending[1][0] and pending[1][1] == identity)
+                            if valid:
+                                server_ref._aruco_pending = None
+                                body = {**pending[1][2], "roomCode": code, "anchorId": anchor_id,
+                                        "cameraKey": identity[2], "delayMs": body.get("delayMs",0)}
+                        if not valid:
+                            self._send_json({"error":"未取得本机位的独立验证，或预览已过期。"}, HTTPStatus.BAD_REQUEST)
+                            return
                     width = _safe_int(body.get("width"), 1280, 64, 4096)
                     height = _safe_int(body.get("height"), 720, 64, 4096)
                     aspect = float(width) / max(1.0, float(height))
@@ -5381,6 +5410,9 @@ class ArenaServer:
                         "roomCode": str(body.get("roomCode") or "")[:32],
                         "anchorId": str(body.get("anchorId") or "")[:80],
                     }
+                    if saved_payload["method"] == "aruco-origin":
+                        saved_payload["verification"] = body["verification"]
+                        saved_payload["deployable"] = True
                     saved = server_ref._save_sideline_calibration(saved_payload)
                     self._send_json({"ok": True, "calibration": saved})
                     return

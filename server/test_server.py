@@ -3315,8 +3315,9 @@ class TestArenaServerV2(unittest.TestCase):
             self.server.sideline_calib_path = Path(temp_dir) / "sideline_calibration.json"
             payload = {**result, "roomCode": "4829", "anchorId": "marker:7", "cameraKey": "test-camera"}
             status, _, raw = self.http_req("POST", "/api/sideline/calibration", payload)
-            self.assertEqual(status, 200, raw)
-            self.assertEqual(self.server._load_sideline_calibration()["method"], "aruco-origin")
+            self.assertEqual(status, 400, raw)  # Unverified single-board previews are not deployable.
+            self.assertFalse(result["deployable"])
+            self.assertIsNone(self.server._load_sideline_calibration())
             self.server.get_room("4829").anchor_id = "marker:8"
             status, _, _ = self.http_req("POST", "/api/sideline/calibration", payload)
             self.assertEqual(status, 400)

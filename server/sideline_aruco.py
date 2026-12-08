@@ -4,12 +4,15 @@ import math
 
 from camera_calibrator import basis_to_euler, build_dashboard_matrix
 from room_scan import ScanError, decode_jpeg, vision
+from aruco_field import settings, check_field
 
 
 DICTIONARIES = {"4x4": "DICT_4X4_50", "5x5": "DICT_5X5_50", "6x6": "DICT_6X6_50"}
 
 
-def calibrate(marker_id, dictionary, size_mm, horizontal_fov, frames):
+def calibrate(marker_id, dictionary, size_mm, horizontal_fov, frames, profile=None):
+    if profile is not None:
+        size_mm, horizontal_fov = settings(profile, marker_id, dictionary)
     if not isinstance(dictionary, str) or dictionary not in DICTIONARIES or not 0 <= marker_id < 50:
         raise ScanError("请选择标定纸上的字典。首版支持打印页上的 0–49 号码。")
     if not isinstance(size_mm, (float, int)) or not 50 <= size_mm <= 2000:
@@ -26,7 +29,7 @@ def calibrate(marker_id, dictionary, size_mm, horizontal_fov, frames):
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     detector = cv2.aruco.ArucoDetector(
         cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, DICTIONARIES[dictionary])), params)
-    samples = []
+    samples, observations = [], []
     shape = None
     for frame in frames:
         image = decode_jpeg(frame, max_width=4096, max_height=4096)
@@ -34,6 +37,7 @@ def calibrate(marker_id, dictionary, size_mm, horizontal_fov, frames):
             raise ScanError("采集期间分辨率改变，请重试。")
         shape = image.shape
         corners, ids, _ = detector.detectMarkers(image)
+        observations.append((corners, ids))
         matches = np.flatnonzero(ids.ravel() == marker_id) if ids is not None else []
         if len(matches) != 1:
             raise ScanError(f"未能稳定识别唯一的 ArUco {marker_id}。请核对编号、字典和纸的可见度。")
@@ -81,10 +85,13 @@ def calibrate(marker_id, dictionary, size_mm, horizontal_fov, frames):
     pos = center[[0, 2, 1]].tolist()
     right, down, forward = rotation[:, [0, 2, 1]]
     pitch, yaw, roll = basis_to_euler(right, -down, forward)
-    return {
+    result = {
         "ok": True, "method": "aruco-origin", "width": width, "height": height,
         "matrix": build_dashboard_matrix(pos, pitch, yaw, roll, vertical_fov, width / height),
         "unity": dict(zip(("posX", "posY", "posZ", "pitch", "yaw", "roll", "fov"),
                           [*pos, pitch, yaw, roll, vertical_fov])),
         "rmsPx": rms, "markerEdgePx": shortest_edge,
     }
+    verification = check_field(result, profile, observations, np)
+    return {**result, "verification": verification, "deployable": verification["status"] == "verified",
+            "quality": "FIELD_VERIFIED" if verification["status"] == "verified" else "PREVIEW_ONLY"}

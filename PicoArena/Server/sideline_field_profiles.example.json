@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "cameraKey": "cam-A",
+      "roomCode": "4829",
+      "anchorId": "marker:0",
+      "profileId": "sim-r1",
+      "cameraSource": "synthetic pinhole ground truth",
+      "sizeSource": "synthetic black edge",
+      "surveySource": "independent renderer geometry",
+      "width": 1920,
+      "height": 1080,
+      "cameraModel": "rectified-centered-pinhole",
+      "horizontalFov": 66,
+      "sizeMm": 180,
+      "dictionary": "4x4",
+      "checkMarkers": [
+        {
+          "id": 2,
+          "centerWorldM": [
+            0.72,
+            0,
+            0.4
+          ]
+        },
+        {
+          "id": 3,
+          "centerWorldM": [
+            -0.82,
+            0.78,
+            0.72
+          ]
+        }
+      ]
+    }
+  ]
+}

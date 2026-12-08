@@ -2235,6 +2235,7 @@
   }
 
   function isSidelineCalibrationCompatible(cal) {
+    if (cal?.method === "aruco-origin" && cal?.verification?.status !== "verified") return false;
     if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin"].includes(cal?.method)) {
       return cal.roomCode === roomState?.code && (cal.anchorId || "") === (roomState?.anchorId || "")
         && (!sidelineKey || cal.cameraKey === sidelineKey);
@@ -2692,7 +2693,7 @@
     for (const id of ["sidelineArucoDict", "sidelineArucoSize", "sidelineArucoFov"]) {
       $(id).disabled = sidelineArucoBusy;
     }
-    $("sidelineArucoApply").hidden = !sidelineArucoDraft;
+    $("sidelineArucoApply").hidden = !sidelineArucoDraft?.fieldDraft;
     $("sidelineArucoCancel").hidden = !sidelineArucoDraft;
     $("sidelineArucoApply").disabled = sidelineArucoBusy;
     $("sidelineArucoCancel").disabled = sidelineArucoBusy;
@@ -2714,7 +2715,7 @@
     }
     const size = $("sidelineArucoSize");
     const fov = $("sidelineArucoFov");
-    if (!size.value || !fov.value || !size.checkValidity() || !fov.checkValidity()) {
+    if (!size.checkValidity() || !fov.checkValidity()) {
       sidelineMessage("请填写标定纸黑框实测边长与当前机位的水平视场角。");
       return;
     }
@@ -2744,11 +2745,15 @@
         frames.push(encoded);
       }
       const result = await api("POST", "/api/sideline/aruco", {
-        roomCode: context.roomCode, anchorId: context.anchorId, frames,
+        roomCode: context.roomCode, anchorId: context.anchorId, cameraKey: context.cameraKey, frames,
         sizeMm: Number(size.value), horizontalFov: Number(fov.value), dictionary: $("sidelineArucoDict").value,
       });
       if (!isCurrentSidelineArucoDraft(context)) throw new Error("房间或机位已改变，请重新采集。");
       sidelineArucoDraft = { ...result, ...context };
+      if (!result.fieldDraft) {
+        sidelineMessage("仅预览，不得转播：" + (result.verification?.reason || "尚未完成独立验证。"));
+        return;
+      }
       sidelineMessage(`已解算 · 码最短边 ${result.markerEdgePx.toFixed(0)} px。请在预监核对原点和黄色 1 米竖线，再应用。`);
     } catch (error) {
       sidelineMessage(`ArUco 标定失败：${error.message}`);
@@ -2761,7 +2766,7 @@
   async function applySidelineAruco() {
     if (sidelineArucoBusy) return;
     const draft = sidelineArucoDraft;
-    if (!isCurrentSidelineArucoDraft(draft)) {
+    if (!draft?.fieldDraft || !isCurrentSidelineArucoDraft(draft)) {
       sidelineArucoDraft = null;
       updateSidelineArucoControls();
       sidelineMessage("机位、房间或已应用的标定已改变，请重新采集。");
