@@ -115,6 +115,7 @@ namespace PicoArena
     internal sealed class ServerInfoDto
     {
         public string version = "V2";
+        public string buildHash = "";
         public int udpPort = ArenaLanSync.ServerUdpPort;
         public int httpPort = ArenaLanSync.DefaultHttpPort;
         public int discoveryPort = ArenaLanSync.DiscoveryPort;
@@ -274,7 +275,7 @@ namespace PicoArena
         internal const byte MsgDirectorJoin = 0x24;
         internal const byte MsgFpvCtrl = 0x23;
 
-        private const string ServerBeaconPrefix = "PICO_SRV_V2|";
+        private const string ServerBeaconPrefix = "PICO_SRV_HASH|";
         internal const int SeenKeyWindow = 512;
         private const float ServerSilenceTimeout = 5.5f;
         private const float InRoomSilenceRejoinSec = 6.5f;
@@ -334,6 +335,7 @@ namespace PicoArena
         private static readonly double InvStopwatchFreq = 1.0 / Stopwatch.Frequency;
         private static readonly long MonoOriginTicks = Stopwatch.GetTimestamp();
 
+        private readonly byte[] wireSendBuffer = new byte[8192 + ArenaBuildHash.HeaderSize];
         private readonly UdpClient gameSocket;
         private readonly UdpClient discoverySocket;
         private readonly HttpClient httpClient;
@@ -485,6 +487,8 @@ namespace PicoArena
             if (explicitHttpPort > 0)
                 serverHttpPort = explicitHttpPort;
             startedAt = Time.unscaledTime;
+            if (ArenaBuildHash.Header != null)
+                Buffer.BlockCopy(ArenaBuildHash.Header, 0, wireSendBuffer, 0, ArenaBuildHash.HeaderSize);
 
             gameSocket = BindEphemeralUdp();
             discoverySocket = BindBroadcastListener(DiscoveryPort);
@@ -514,7 +518,7 @@ namespace PicoArena
                 discRecvThread.Start();
             }
 
-            Debug.Log($"[PicoArena V3] Client started id={localId} name={localName} device={localDevice} disc={(discoverySocket != null ? "ok" : "fallback")}");
+            Debug.Log($"[PicoArena V3] Client started id={localId} name={localName} device={localDevice} buildHash={ArenaBuildHash.Value} disc={(discoverySocket != null ? "ok" : "fallback")}");
         }
 
         internal void SetServer(string ipText, int udpPort = ServerUdpPort, bool pin = true)
@@ -807,22 +811,7 @@ namespace PicoArena
             packet[0] = MsgClientAnnounce;
             Buffer.BlockCopy(payload, 0, packet, 1, payload.Length);
 
-            IPEndPoint ep = serverEndPoint;
-            if (ep != null)
-            {
-                SendRaw(packet, packet.Length);
-            }
-            else if (gameSocket != null && !disposed)
-            {
-                try
-                {
-                    gameSocket.Client.SendTo(packet, 0, packet.Length, SocketFlags.None,
-                        new IPEndPoint(IPAddress.Broadcast, ServerUdpPort));
-                }
-                catch
-                {
-                }
-            }
+            SendRaw(packet, packet.Length, serverEndPoint ?? new IPEndPoint(IPAddress.Broadcast, ServerUdpPort));
         }
 
         internal async Task<DeviceListDto> FetchDevicesAsync(string host = null, int port = -1)
@@ -859,7 +848,8 @@ namespace PicoArena
                 string json = await httpClient.GetStringAsync($"http://{targetHost}:{targetPort}/api/info").ConfigureAwait(false);
                 if (string.IsNullOrEmpty(json))
                     return null;
-                return JsonUtility.FromJson<ServerInfoDto>(json);
+                var info = JsonUtility.FromJson<ServerInfoDto>(json);
+                return info != null && ArenaBuildHash.Matches(info.buildHash) ? info : null;
             }
             catch
             {
@@ -902,6 +892,12 @@ namespace PicoArena
         {
             if (string.IsNullOrEmpty(code))
                 return;
+            if (ArenaBuildHash.Header == null)
+            {
+                RoomError = "此安装包缺少联机版本哈希，请安装同版本客户端";
+                roomStateDirty = true;
+                return;
+            }
             RoomError = "";
             pendingRoomCode = code.Trim();
             pendingDirectorJoinId = directorJoinId;
@@ -1130,13 +1126,14 @@ namespace PicoArena
             string teamPart = (team == 0 || team == 1) ? $",\"team\":{team}" : "";
             string manualPart = manual ? ",\"manual\":true" : "";
             string directorPart = directorJoinId == null ? "" : $",\"directorJoinId\":\"{EscapeJson(directorJoinId)}\"";
+            string alignmentPart = device == "PICO" ? ",\"requiresArenaAlignment\":true" : "";
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
                 $"\"name\":\"{EscapeJson(name)}\"," +
                 $"\"device\":\"{EscapeJson(device)}\"," +
                 $"\"code\":\"{EscapeJson(code)}\"," +
                 $"\"proto\":{protocolVersion}" +
-                $"{sessionPart}{teamPart}{manualPart}{directorPart}}}";
+                $"{sessionPart}{teamPart}{manualPart}{directorPart}{alignmentPart}}}";
         }
 
         private void SendJoinPacket(string code, int team, bool manual = false)
@@ -1239,14 +1236,15 @@ namespace PicoArena
             SendRaw(packet, packet.Length);
         }
 
-        private void SendRaw(byte[] data, int len)
+        private void SendRaw(byte[] data, int len, IPEndPoint target = null)
         {
-            IPEndPoint ep = serverEndPoint;
-            if (ep == null || gameSocket == null || disposed)
+            IPEndPoint ep = target ?? serverEndPoint;
+            if (ep == null || gameSocket == null || disposed || ArenaBuildHash.Header == null)
                 return;
             try
             {
-                gameSocket.Client.SendTo(data, 0, len, SocketFlags.None, ep);
+                Buffer.BlockCopy(data, 0, wireSendBuffer, ArenaBuildHash.HeaderSize, len);
+                gameSocket.Client.SendTo(wireSendBuffer, 0, len + ArenaBuildHash.HeaderSize, SocketFlags.None, ep);
             }
             catch
             {
@@ -1316,7 +1314,7 @@ namespace PicoArena
 
         private void GameReceiveLoop()
         {
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[8192 + ArenaBuildHash.HeaderSize];
             EndPoint remoteEp = new IPEndPoint(IPAddress.Any, 0);
             Socket sock = gameSocket.Client;
             var idCache = new Dictionary<ulong, string>(32);
@@ -1352,6 +1350,7 @@ namespace PicoArena
                     continue;
                 }
 
+                n = ArenaBuildHash.Unwrap(buf, n);
                 if (n < 1 || !(remoteEp is IPEndPoint ipEp))
                     continue;
 
@@ -1724,7 +1723,7 @@ namespace PicoArena
                 try
                 {
                     string[] parts = beacon.Text.Substring(ServerBeaconPrefix.Length).Split('|');
-                    if (parts.Length < 2)
+                    if (parts.Length != 4 || !ArenaBuildHash.Matches(parts[3]))
                         continue;
                     if (!int.TryParse(parts[0], out int udpPort) || udpPort <= 0)
                         udpPort = ServerUdpPort;
@@ -1766,8 +1765,7 @@ namespace PicoArena
                         lastBeaconTime = now;
                     }
 
-                    if (parts.Length >= 3)
-                        ParseBeaconRooms(parts[2]);
+                    ParseBeaconRooms(parts[2]);
                 }
                 catch
                 {

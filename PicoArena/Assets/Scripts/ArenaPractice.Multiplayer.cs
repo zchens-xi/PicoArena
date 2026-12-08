@@ -595,9 +595,9 @@ namespace PicoArena
                     bool headOk = !systemPaused && Application.isFocused
                         && IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
                     string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";
-                    publish = !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
+                    located = headOk && probe && probe.RoomAlignmentSettled;
+                    publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
                     anchorId = publish ? publishedAnchor : roomAnchor;
-                    located = headOk && probe && probe.SharedAnchorLocated;
                 }
                 lanSync.SendTracking(now, located, anchorId, publish);
             }

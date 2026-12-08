@@ -118,6 +118,7 @@ namespace PicoArena
         internal Transform ArenaRoot => arenaRoot;
         internal bool AnchorLocated { get; private set; }
         internal bool SharedAnchorLocated { get; private set; }
+        internal bool RoomAlignmentSettled => SharedAnchorLocated && (!markerFilter.IsLocked || !isAligning);
         internal string PublishedAnchorId { get; private set; } = "";
         internal string SharedAnchorStatus { get; private set; } = "";
         internal bool SharingAnchor { get; private set; }
@@ -130,6 +131,7 @@ namespace PicoArena
 
         private readonly HoldDeployTracker holdTracker = new HoldDeployTracker();
         private readonly MarkerLockFilter markerFilter = new MarkerLockFilter();
+        private bool isAligning;
         private bool offlineMarkerMode;
         private bool lbeOriginMode;
         private bool lbeEnabled;
@@ -166,11 +168,12 @@ namespace PicoArena
         internal void SetRoomAnchor(string anchorId)
         {
             bool wasLbeRequested = IsLbeOriginRequested;
+            bool wasMarkerRequested = ArenaMarkerAligner.TryParseMarkerAnchorId(currentRoomAnchor, out _);
             currentRoomAnchor = anchorId ?? "";
             if (IsLbeOriginRequested)
             {
                 if (lbeEnabled)
-                    EnableLbeOriginMode(autoDetected: false);
+                    EnableLbeOriginMode();
                 else if (!wasLbeRequested || lbeOriginMode)
                 {
                     ClearLbeAlignment();
@@ -190,15 +193,17 @@ namespace PicoArena
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(currentRoomAnchor) && lbeEnabled &&
-                (lbeOriginMode || wasLbeRequested || (!markerFilter.IsLocked && !AnchorLocated && !offlineMarkerMode)))
-            {
-                EnableLbeOriginMode(autoDetected: true);
-                return;
-            }
-
             if (lbeOriginMode || wasLbeRequested)
                 ClearLbeAlignment();
+            if (wasMarkerRequested && string.IsNullOrEmpty(currentRoomAnchor))
+            {
+                markerFilter.ResetLock();
+                AnchorLocated = false;
+                isAligning = false;
+#if UNITY_ANDROID && !UNITY_EDITOR
+                while (pendingMarkerSamples.TryDequeue(out _)) { }
+#endif
+            }
             if (ArenaMarkerAligner.TryParseMarkerAnchorId(anchorId, out int targetMarkerId))
             {
                 offlineMarkerMode = true;
@@ -265,6 +270,12 @@ namespace PicoArena
         internal void ClearRoomAnchor()
         {
             SetDirectorAdjustment(0f, 0f, 0f);
+            if (markerFilter.IsLocked || offlineMarkerMode)
+            {
+                markerFilter.ResetLock();
+                AnchorLocated = false;
+                isAligning = false;
+            }
             offlineMarkerMode = false;
             markerFilter.SetTargetMarkerId(-1);
             SetRoomAnchor("");
@@ -281,7 +292,7 @@ namespace PicoArena
         internal void ApplyEnterpriseLargeSpaceStatus(bool enabled)
         {
             lbeEnabled = enabled;
-            if (enabled || lbeOriginMode || IsLbeOriginRequested)
+            if (lbeOriginMode || IsLbeOriginRequested)
                 SetRoomAnchor(currentRoomAnchor);
         }
 
@@ -294,7 +305,7 @@ namespace PicoArena
             SharedAnchorStatus = "";
         }
 
-        private void EnableLbeOriginMode(bool autoDetected)
+        private void EnableLbeOriginMode()
         {
             if (lbeOriginMode)
                 return;
@@ -315,9 +326,7 @@ namespace PicoArena
             AnchorLocated = true;
             SharedAnchorLocated = true;
             PublishedAnchorId = ArenaMarkerAligner.LbeOriginAnchorId;
-            SharedAnchorStatus = autoDetected
-                ? "检测到企业版大空间模式 · 系统原点 (0,0,0) 已自动锁定"
-                : "企业版大空间直连 · 系统原点 (0,0,0) 已锁定（免码/跳过长按A）";
+            SharedAnchorStatus = "企业版大空间直连 · 系统原点 (0,0,0) 已锁定（免码/跳过长按A）";
             if (arenaRoot)
                 SetTrackedArenaPose(Vector3.zero, Quaternion.identity);
 #if UNITY_ANDROID && !UNITY_EDITOR
@@ -325,7 +334,7 @@ namespace PicoArena
 #endif
             NotifyDomainDeployed(Vector3.zero);
             NotifyDomainAligned();
-            Debug.Log($"[PicoArena][LBE] Engaged Enterprise LBE direct origin mode (auto={autoDetected}).");
+            Debug.Log("[PicoArena][LBE] Engaged the referee-selected Enterprise LBE origin.");
         }
 
         internal void RescanOfflineMarker(int preferredMarkerId = -1)
@@ -420,7 +429,7 @@ namespace PicoArena
             passthroughDesired = enabled;
             if (!enabled) PassthroughActive = false;
 #if UNITY_ANDROID && !UNITY_EDITOR
-            ApplyPassthroughAndBoundary();
+            ApplyPassthrough();
 #endif
         }
 
@@ -449,12 +458,11 @@ namespace PicoArena
         private CancellationTokenSource publishRequest;
         private float nextSharedAttempt;
         private bool anchorRequested;
-        private float reapplyBoundaryAt = -1f;
+        private float reapplyPassthroughAt = -1f;
         private float lastReportedProgress = -1f;
         private string permissionErrorText;
 
         // Smooth alignment after recalibration
-        private bool isAligning;
         private float alignElapsed;
         private Vector3 alignStartPos;
         private Quaternion alignStartRot;
@@ -658,8 +666,8 @@ namespace PicoArena
         {
             sharedProps ??= new MaterialPropertyBlock();
             mainCam = GetComponentInChildren<Camera>(true);
-            ApplyPassthroughAndBoundary();
-            reapplyBoundaryAt = Time.unscaledTime + 0.25f;
+            ApplyPassthrough();
+            reapplyPassthroughAt = Time.unscaledTime + 0.25f;
             EnsureChargeIndicator();
             EnsureDeployVfx();
             UpdateIdlePreviewPose();
@@ -668,33 +676,29 @@ namespace PicoArena
 
         private void OnApplicationPause(bool paused)
         {
-            if (!paused)
-            {
-                ApplyPassthroughAndBoundary();
-                reapplyBoundaryAt = Time.unscaledTime + 0.25f;
-            }
+            if (paused)
+                return;
+            ApplyPassthrough();
+            reapplyPassthroughAt = Time.unscaledTime + 0.25f;
         }
 
         private void OnApplicationFocus(bool focused)
         {
-            if (focused)
+            if (!focused)
+                return;
+            if (lbeStatusRead)
             {
-                if (lbeStatusRead)
-                {
-                    lbeStatusRequest = null;
-                    lbeStatusRead = false;
-                }
-                ApplyPassthroughAndBoundary();
-                reapplyBoundaryAt = Time.unscaledTime + 0.25f;
+                lbeStatusRequest = null;
+                lbeStatusRead = false;
             }
+            ApplyPassthrough();
+            reapplyPassthroughAt = Time.unscaledTime + 0.25f;
         }
 
-        private void ApplyPassthroughAndBoundary()
+        private void ApplyPassthrough()
         {
             PXR_Manager.EnableVideoSeeThrough = passthroughDesired;
             PXR_Plugin.Boundary.UPxr_SetSeeThroughBackground(passthroughDesired);
-            if (passthroughDesired)
-                PXR_Boundary.SetGuardianSystemDisable(false);
             if (mainCam)
             {
                 mainCam.clearFlags = CameraClearFlags.SolidColor;
@@ -704,10 +708,10 @@ namespace PicoArena
 
         private void Update()
         {
-            if (reapplyBoundaryAt >= 0f && Time.unscaledTime >= reapplyBoundaryAt)
+            if (reapplyPassthroughAt >= 0f && Time.unscaledTime >= reapplyPassthroughAt)
             {
-                reapplyBoundaryAt = -1f;
-                ApplyPassthroughAndBoundary();
+                reapplyPassthroughAt = -1f;
+                ApplyPassthrough();
             }
 
             ProbeEnterpriseLargeSpaceStatus();
@@ -1662,6 +1666,7 @@ namespace PicoArena
         private void OnDisable()
         {
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
+            PassthroughActive = false;
             if (enterpriseMarkerAcquired)
             {
                 enterpriseMarkerAcquired = false;

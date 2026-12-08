@@ -704,6 +704,18 @@
             <label>特效延迟 <input id="sidelineDelay" type="number" min="0" max="500" step="10" value="0"> ms</label>
           </div>
           <div class="sideline-actions">
+            <label>ArUco 字典
+              <select id="sidelineArucoDict">
+                <option value="4x4">4×4</option><option value="5x5">5×5</option><option value="6x6">6×6</option>
+              </select>
+            </label>
+            <label>黑框边长 <input id="sidelineArucoSize" type="number" min="50" max="2000" value="180"> mm</label>
+            <label>水平视场角 <input id="sidelineArucoFov" type="number" min="20" max="130" step="0.1" placeholder="相机参数"> °</label>
+            <button class="btn btn-xs btn-primary" id="sidelineArucoSolve" type="button">标定单张 ArUco</button>
+            <button class="btn btn-xs btn-gold" id="sidelineArucoApply" type="button" hidden>应用 ArUco 标定</button>
+            <button class="btn btn-xs" id="sidelineArucoCancel" type="button" hidden>取消预览</button>
+          </div>
+          <div class="sideline-actions">
             <select id="sidelineYoloPlayer" aria-label="YOLO 自动标定玩家"><option value="">自动选择在线头显</option></select>
             <button class="btn btn-xs btn-primary" id="sidelineYoloCalib" type="button" disabled>YOLO 自动标定 (8秒)</button>
             <button class="btn btn-xs btn-gold" id="sidelineYoloFinish" type="button" hidden>立即解算</button>
@@ -928,10 +940,10 @@
                 <option value="8">标定码 #8</option>
                 <option value="9">标定码 #9</option>
               </select>
-              <button class="btn btn-xs btn-gold" id="btnSetLbeOrigin" type="button" title="6 台 PICO 企业版已导入同一份大空间地图时，跳过长按 A 与扫码，直接锁死系统原点 (0,0,0)">大空间直连 (LBE)</button>
               <button class="btn btn-xs btn-primary" id="btnSetMarkerAnchor" type="button" title="无需 PICO App ID 与外网，将当前房间绑定到实体 ArUco 标定码">锁定离线标定码</button>
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
               <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
+              <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
             </div>
           </section>
 
@@ -1207,6 +1219,8 @@
   let sidelineScanBusy = false;
   let scanAssist = null;
   let sidelineCalibration = null;
+  let sidelineArucoDraft = null;
+  let sidelineArucoBusy = false;
   let sidelineClicks = null;
   let sidelineFloorDraft = null;
   let sidelineOpening = false;
@@ -2221,7 +2235,7 @@
   }
 
   function isSidelineCalibrationCompatible(cal) {
-    if (cal?.method === "pico-room-scan" || cal?.method === "pico-scan-synchronized-yolo") {
+    if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin"].includes(cal?.method)) {
       return cal.roomCode === roomState?.code && (cal.anchorId || "") === (roomState?.anchorId || "")
         && (!sidelineKey || cal.cameraKey === sidelineKey);
     }
@@ -2426,7 +2440,9 @@
 
   function renderSideline(c, width, height, players, orbs, impacts, nowSec) {
     const draft = c.canvas === sidelineEditorCanvas() ? sidelineFloorDraft : null;
-    const matrix = draft?.matrix || sidelineCalibration;
+    const arucoPreview = !cameraOutput && c.canvas === sidelineEditorCanvas()
+      && isCurrentSidelineArucoDraft(sidelineArucoDraft) ? sidelineArucoDraft : null;
+    const matrix = draft?.matrix || arucoPreview?.matrix || sidelineCalibration;
     const pureOverlay = Boolean(cameraOutput && sidelineCalibration && !draft && !sidelineClicks && sidelineOverlayMode !== "composite");
     if (pureOverlay && sidelineOverlayMode === "transparent") {
       c.clearRect(0, 0, width, height);
@@ -2474,6 +2490,19 @@
         isReal: true,
       };
       renderSidelineAr(c, width, height, cam, players, orbs, impacts, nowSec);
+      if (arucoPreview && !draft) {
+        const origin = cameraCoordinates(matrix, [0, 0, 0]);
+        for (const [point, color] of [[[.5, 0, 0], "#EB6D68"], [[0, 1, 0], "#FFDB83"], [[0, 0, .5], "#6EF2AE"]]) {
+          const end = cameraCoordinates(matrix, point);
+          if (origin[2] <= 0 || end[2] <= 0) continue;
+          c.beginPath();
+          c.moveTo(rect.x + (.5 + origin[0] / origin[2]) * rect.w, rect.y + (.5 + origin[1] / origin[2]) * rect.h);
+          c.lineTo(rect.x + (.5 + end[0] / end[2]) * rect.w, rect.y + (.5 + end[1] / end[2]) * rect.h);
+          c.strokeStyle = color;
+          c.lineWidth = 3;
+          c.stroke();
+        }
+      }
     }
     if (yoloCalib.active && window.YoloSegCameraEngine) {
       window.YoloSegCameraEngine.drawDebugOverlay(c, rect, yoloCalib.lastPersons, true);
@@ -2652,6 +2681,114 @@
     }
   }
 
+  function isCurrentSidelineArucoDraft(draft) {
+    return draft && draft.cameraKey === sidelineKey && sidelineGeometry() === sidelineKey
+      && draft.roomCode === roomState?.code && draft.anchorId === roomState?.anchorId
+      && draft.previous === sidelineCalibration;
+  }
+
+  function updateSidelineArucoControls() {
+    $("sidelineArucoSolve").disabled = sidelineArucoBusy;
+    for (const id of ["sidelineArucoDict", "sidelineArucoSize", "sidelineArucoFov"]) {
+      $(id).disabled = sidelineArucoBusy;
+    }
+    $("sidelineArucoApply").hidden = !sidelineArucoDraft;
+    $("sidelineArucoCancel").hidden = !sidelineArucoDraft;
+    $("sidelineArucoApply").disabled = sidelineArucoBusy;
+    $("sidelineArucoCancel").disabled = sidelineArucoBusy;
+  }
+
+  async function solveSidelineAruco() {
+    if (sidelineArucoBusy) return;
+    if (!sidelineKey || !sidelineVideo.videoWidth) {
+      sidelineMessage("请先接入正式机位的摄像头。");
+      return;
+    }
+    if (!/^marker:\d+$/.test(roomState?.anchorId || "")) {
+      sidelineMessage("请先选择已设定 ArUco 场地原点的比赛房间。");
+      return;
+    }
+    if (sidelineFloorDraft || sidelineClicks || sidelineScanBusy || scanAssist || yoloCalib.active || yoloCalib.solving) {
+      sidelineMessage("请先结束正在进行的标定。");
+      return;
+    }
+    const size = $("sidelineArucoSize");
+    const fov = $("sidelineArucoFov");
+    if (!size.value || !fov.value || !size.checkValidity() || !fov.checkValidity()) {
+      sidelineMessage("请填写标定纸黑框实测边长与当前机位的水平视场角。");
+      return;
+    }
+    const context = { cameraKey: sidelineKey, roomCode: roomState.code, anchorId: roomState.anchorId,
+      previous: sidelineCalibration };
+    sidelineArucoDraft = null;
+    sidelineArucoBusy = true;
+    updateSidelineArucoControls();
+    try {
+      sidelineMessage("正在采集三帧，请保持机位和原点纸固定。");
+      const frame = document.createElement("canvas");
+      const scale = Math.min(1, 4096 / sidelineVideo.videoWidth, 4096 / sidelineVideo.videoHeight);
+      frame.width = Math.round(sidelineVideo.videoWidth * scale);
+      frame.height = Math.round(sidelineVideo.videoHeight * scale);
+      const ctx = frame.getContext("2d");
+      const frames = [];
+      for (let i = 0; i < 3; i++) {
+        if (i) await new Promise((resolve) => setTimeout(resolve, 180));
+        if (!isCurrentSidelineArucoDraft(context)) throw new Error("房间或机位已改变，请重新采集。");
+        ctx.drawImage(sidelineVideo, 0, 0, frame.width, frame.height);
+        let encoded;
+        for (const quality of [.90, .80, .65]) {
+          encoded = frame.toDataURL("image/jpeg", quality).split(",")[1];
+          if (encoded?.length <= 524288) break;
+        }
+        if (!encoded || encoded.length > 524288) throw new Error("画面太大，请降低摄像头输出分辨率后重试。");
+        frames.push(encoded);
+      }
+      const result = await api("POST", "/api/sideline/aruco", {
+        roomCode: context.roomCode, anchorId: context.anchorId, frames,
+        sizeMm: Number(size.value), horizontalFov: Number(fov.value), dictionary: $("sidelineArucoDict").value,
+      });
+      if (!isCurrentSidelineArucoDraft(context)) throw new Error("房间或机位已改变，请重新采集。");
+      sidelineArucoDraft = { ...result, ...context };
+      sidelineMessage(`已解算 · 码最短边 ${result.markerEdgePx.toFixed(0)} px。请在预监核对原点和黄色 1 米竖线，再应用。`);
+    } catch (error) {
+      sidelineMessage(`ArUco 标定失败：${error.message}`);
+    } finally {
+      sidelineArucoBusy = false;
+      updateSidelineArucoControls();
+    }
+  }
+
+  async function applySidelineAruco() {
+    if (sidelineArucoBusy) return;
+    const draft = sidelineArucoDraft;
+    if (!isCurrentSidelineArucoDraft(draft)) {
+      sidelineArucoDraft = null;
+      updateSidelineArucoControls();
+      sidelineMessage("机位、房间或已应用的标定已改变，请重新采集。");
+      return;
+    }
+    sidelineArucoBusy = true;
+    updateSidelineArucoControls();
+    try {
+      const { previous, ...payload } = draft;
+      payload.delayMs = clamp(Number($("sidelineDelay").value) || 0, 0, 500);
+      await api("POST", "/api/sideline/calibration", payload);
+      sidelineArucoDraft = null;
+      if (!isCurrentSidelineArucoDraft(draft)) return;
+      sidelineCalibration = payload.matrix;
+      sidelineCalibDims = [payload.width, payload.height];
+      try { localStorage.setItem(`pico-sideline-v1:${payload.cameraKey}`, JSON.stringify(payload)); } catch (_) {}
+      $("sidelineLive").disabled = false;
+      applySidelineOverlayClass();
+      sidelineMessage("单张 ArUco 标定已应用。视频延迟沿用当前设置。");
+    } catch (error) {
+      sidelineMessage(`保存 ArUco 标定失败：${error.message}`);
+    } finally {
+      sidelineArucoBusy = false;
+      updateSidelineArucoControls();
+    }
+  }
+
   function grabSidelineFloor(event) {
     const draft = sidelineFloorDraft;
     if (!draft || draft.saving || draft.drag || event.button !== 0) return;
@@ -2730,6 +2867,21 @@
     });
     $("sidelineFloorStart").addEventListener("click", beginSidelineFloor);
     $("sidelineScanAlign").addEventListener("click", alignSidelineFromRoomScan);
+    $("sidelineArucoSolve").addEventListener("click", solveSidelineAruco);
+    $("sidelineArucoApply").addEventListener("click", applySidelineAruco);
+    for (const id of ["sidelineArucoDict", "sidelineArucoSize", "sidelineArucoFov"]) {
+      $(id).addEventListener("input", () => {
+        if (!sidelineArucoDraft) return;
+        sidelineArucoDraft = null;
+        updateSidelineArucoControls();
+        sidelineMessage("标定参数已改变，请重新采集。");
+      });
+    }
+    $("sidelineArucoCancel").addEventListener("click", () => {
+      sidelineArucoDraft = null;
+      updateSidelineArucoControls();
+      sidelineMessage("已取消 ArUco 标定预览。");
+    });
     $("sidelineScanAssist").addEventListener("click", armScanAssist);
     $("sidelineFloorSave").addEventListener("click", saveSidelineFloor);
     $("sidelineFloorCancel").addEventListener("click", cancelSidelineFloor);
@@ -4146,7 +4298,7 @@
       tag.textContent = "锚点已发布";
     } else {
       tag.className = "tag";
-      tag.textContent = "等待建立";
+      tag.textContent = "等待扫标定纸";
     }
 
     if (isLbeOrigin) {
@@ -4159,7 +4311,7 @@
       anchorEl.textContent = `云端锚点 · ${anchorId.slice(0, 8)}`;
       anchorEl.title = anchorId;
     } else {
-      anchorEl.textContent = "未绑定 (可选大空间直连或离线标定码)";
+      anchorEl.textContent = "让每台 PICO 扫同一张 ArUco 纸";
       anchorEl.title = "";
     }
     summaryEl.textContent = `${locatedCount}/${headsets.length} 已定位 · ${ownerName}`;
@@ -4668,7 +4820,7 @@
       try {
         const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { anchorId: "" });
         onStateUpdate(updated);
-        showToast("已清除房间锚点绑定");
+        showToast("已清除绑定，请让每台 PICO 扫同一张 ArUco 纸");
       } catch (err) {
         showToast(`清除失败: ${err.message}`);
       }

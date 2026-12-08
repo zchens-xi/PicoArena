@@ -17,6 +17,7 @@ import arena_server as wire
 
 HOST = "127.0.0.1"
 ROOM = "4829"
+LAN_HEADER = wire.packet_header(wire.load_build_hash())
 IDENTITY = (0, 0, 0, 1)
 RED_FORWARD = (0, 1, 0, 0)
 
@@ -45,7 +46,7 @@ class Peer:
         self.send(bytes([wire.MSG_JOIN_ROOM]) + json.dumps(payload).encode())
 
     def send(self, packet):
-        self.sock.sendto(packet, self.addr)
+        self.sock.sendto(LAN_HEADER + packet, self.addr)
 
     def pose(self):
         self.pose_seq += 1
@@ -69,7 +70,8 @@ class Peer:
         while True:
             try:
                 packet, _ = self.sock.recvfrom(65536)
-                self.inbox.append(packet)
+                if packet.startswith(LAN_HEADER):
+                    self.inbox.append(packet[len(LAN_HEADER):])
             except BlockingIOError:
                 break
         del self.inbox[:-1024]

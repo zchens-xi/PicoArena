@@ -35,13 +35,17 @@ namespace PicoArena.Tests
 
                 probe.ApplyEnterpriseLargeSpaceStatus(true);
                 probe.SetRoomAnchor("LBE:ORIGIN");
+                Assert.AreEqual(1, deployments);
                 probe.ClearRoomAnchor();
                 probe.SetRoomAnchor("");
+                Assert.IsFalse(probe.IsLbeOriginMode);
+                Assert.IsFalse(probe.SharedAnchorLocated);
+                Assert.IsEmpty(probe.PublishedAnchorId);
                 probe.SetRoomAnchor("lbe:origin");
                 probe.ApplyEnterpriseLargeSpaceStatus(true);
                 Assert.IsTrue(probe.SharedAnchorLocated);
                 Assert.AreEqual("lbe:origin", probe.PublishedAnchorId);
-                Assert.AreEqual(1, deployments);
+                Assert.AreEqual(2, deployments);
 
                 probe.ApplyEnterpriseLargeSpaceStatus(false);
                 Assert.IsFalse(probe.AnchorLocated);
@@ -50,7 +54,7 @@ namespace PicoArena.Tests
                 probe.SetRoomAnchor("marker:0");
                 probe.ApplyEnterpriseLargeSpaceStatus(true);
                 Assert.IsFalse(probe.IsLbeOriginMode);
-                Assert.AreEqual(1, deployments);
+                Assert.AreEqual(2, deployments);
             }
             finally
             {

@@ -300,6 +300,7 @@ namespace PicoArena.Tests.EditMode
 
             string joinJson = ArenaLanSync.BuildJoinJson("p0000001", "Alpha", "PICO", "4829", "sess");
             StringAssert.Contains("\"proto\":3", joinJson);
+            StringAssert.Contains("\"requiresArenaAlignment\":true", joinJson);
             string annJson = ArenaLanSync.BuildClientAnnounceJson(
                 "p0000001", "Alpha", "PICO", "4829", "Playing", "Online", "player", 4, 4, 3, 3, true, 90f, 3, 12.5f);
             StringAssert.Contains("\"proto\":3", annJson);
@@ -327,11 +328,19 @@ namespace PicoArena.Tests.EditMode
                     // Wait for client's initial PING / LIST_ROOMS packet so we know its ephemeral port
                     mockSrv.Client.ReceiveTimeout = 2000;
                     IPEndPoint clientEp = new IPEndPoint(IPAddress.Any, 0);
+                    void SendPayload(byte[] payload)
+                    {
+                        var datagram = new byte[ArenaBuildHash.HeaderSize + payload.Length];
+                        Buffer.BlockCopy(ArenaBuildHash.Header, 0, datagram, 0, ArenaBuildHash.HeaderSize);
+                        Buffer.BlockCopy(payload, 0, datagram, ArenaBuildHash.HeaderSize, payload.Length);
+                        mockSrv.Send(datagram, datagram.Length, clientEp);
+                    }
+
                     byte[] pingOrCtrl = null;
                     for (int tries = 0; tries < 6; tries++)
                     {
                         byte[] pkt = mockSrv.Receive(ref clientEp);
-                        if (pkt != null && pkt.Length >= 9 && pkt[0] == ArenaLanSync.MsgPing)
+                        if (ArenaBuildHash.Unwrap(pkt, pkt.Length) >= 9 && pkt[0] == ArenaLanSync.MsgPing)
                         {
                             pingOrCtrl = pkt;
                             break;
@@ -351,7 +360,7 @@ namespace PicoArena.Tests.EditMode
                     ArenaLanSync.PutUInt(pong, ref wo, 50000u);
                     pong[wo++] = 2;
                     pong[wo++] = 10;
-                    mockSrv.Send(pong, pong.Length, clientEp);
+                    SendPayload(pong);
 
                     // Send a 0x04 POSE_BATCH with 1 remote player entry
                     byte[] peerId = new byte[8];
@@ -366,14 +375,14 @@ namespace PicoArena.Tests.EditMode
                     ArenaLanSync.PutUInt(batch, ref bo, 50016u);
                     batch[bo++] = 1;
                     Buffer.BlockCopy(poseEntry76, 1, batch, bo, 75);
-                    mockSrv.Send(batch, batch.Length, clientEp);
+                    SendPayload(batch);
 
                     // Send a 44-byte timestamped 0x02 FIRE
                     byte[] fire44 = new byte[44];
                     int fo = ArenaLanSync.PackFirePacket(fire44, 3, peerId, 77,
                         new Vector3(1.5f, 1.5f, 2.5f), Vector3.back, true, 1);
                     ArenaLanSync.PutUInt(fire44, ref fo, 50000u);
-                    mockSrv.Send(fire44, fire44.Length, clientEp);
+                    SendPayload(fire44);
 
                     // Give background recv thread a few ms, then drain on main thread
                     Thread.Sleep(40);
@@ -390,7 +399,7 @@ namespace PicoArena.Tests.EditMode
 
                     // Send 0x23 FPV_CTRL turning demand off
                     byte[] fpvOff = { ArenaLanSync.MsgFpvCtrl, 0, 0 };
-                    mockSrv.Send(fpvOff, fpvOff.Length, clientEp);
+                    SendPayload(fpvOff);
                     Thread.Sleep(25);
                     Assert.AreEqual(0, sync.FpvDemandLevel);
                 }

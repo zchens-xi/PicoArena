@@ -71,7 +71,7 @@ def _number_array(value, size, name):
     return array
 
 
-def _features(encoded):
+def decode_jpeg(encoded, max_width=1600, max_height=1200):
     cv2, np = vision()
     if not isinstance(encoded, str) or len(encoded) > (MAX_IMAGE_BYTES * 4 // 3 + 4):
         raise ScanError("扫场图像必须为 384 KB 以内的 JPEG。")
@@ -92,7 +92,7 @@ def _features(encoded):
         if marker in (0xc0, 0xc1, 0xc2):
             height = int.from_bytes(jpeg[cursor + 5:cursor + 7], "big")
             width = int.from_bytes(jpeg[cursor + 7:cursor + 9], "big")
-            if length < 8 or not (160 <= width <= 1600 and 120 <= height <= 1200):
+            if length < 8 or not (160 <= width <= max_width and 120 <= height <= max_height):
                 raise ScanError("扫场 JPEG 尺寸不受支持。")
             break
         if marker == 0xda:
@@ -105,6 +105,13 @@ def _features(encoded):
     image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
     if image is None or image.shape != (height, width):
         raise ScanError("无法解码扫场 JPEG。")
+    return image
+
+
+def _features(encoded):
+    cv2, _ = vision()
+    image = decode_jpeg(encoded)
+    height, width = image.shape
     keypoints, descriptors = cv2.SIFT_create(nfeatures=1500).detectAndCompute(image, None)
     if descriptors is None or len(keypoints) < 45:
         raise ScanError("画面特征太少，请对准有清晰纹理的固定物体，避开纯白墙或运动物体。")

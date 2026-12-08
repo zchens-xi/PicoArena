@@ -8,10 +8,13 @@ Services:
   - UDP Game & Control Server   : 0.0.0.0:47910
   - UDP LAN Discovery Broadcast : <broadcast>:47911 (1 Hz)
 
-Exact V2 Wire Protocol (Little-Endian):
+LAN wire protocol (little-endian gameplay payloads):
   Discovery Beacon (UTF-8 ASCII, :47911, 1 Hz):
-    PICO_SRV_V2|<udp_port>|<http_port>|<rooms_csv>
+    PICO_SRV_HASH|<udp_port>|<http_port>|<rooms_csv>|<sha256_hex>
     rooms_csv = semicolon-separated code:count:max:hp:dur:state
+
+  Every game datagram starts with 0xfa and the 32 raw bytes of the build hash.
+  Offsets below describe the payload after that header.
 
   Control Packets (UDP :47910, byte[0]=type, byte[1..]=UTF-8 JSON):
     0x10 JOIN_ROOM      (C->S)
@@ -62,6 +65,8 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 _SERVER_DIR = str(Path(__file__).resolve().parent)
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
+from arena_build_hash import load_build_hash, packet_header
+
 try:
     import camera_calibrator as _camera_calibrator
 except Exception:
@@ -70,6 +75,10 @@ try:
     import room_scan
 except ImportError:
     room_scan = None  # type: ignore[assignment]
+try:
+    import sideline_aruco
+except ImportError:
+    sideline_aruco = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -758,6 +767,7 @@ class PlayerState:
     )
     tracking: bool = False
     anchor_id: str = ""
+    requires_arena_alignment: bool = False
     session_key: str = ""
     last_seen: float = field(default_factory=time.monotonic)
     bot_seq: int = 1
@@ -876,7 +886,7 @@ class PlayerState:
         if self.device != "PICO":
             return True
         if not room_anchor:
-            return True
+            return not self.requires_arena_alignment
         pose_ok = self.last_pose_at <= 0.0 or (now - self.last_pose_at) <= TRACKING_TIMEOUT_SEC
         return pose_ok and self.tracking and self.anchor_id == room_anchor
 
@@ -2218,7 +2228,10 @@ class ArenaServer:
         enable_mediamtx: Optional[bool] = None,
         mediamtx_bin: Optional[str] = None,
         mediamtx_ephemeral_ports: bool = False,
+        build_hash_file: Optional[Path] = None,
     ) -> None:
+        self.build_hash = load_build_hash(build_hash_file)
+        self._lan_header = packet_header(self.build_hash)
         self.host = host
         self.http_port = http_port
         self.udp_port = udp_port
@@ -3102,12 +3115,15 @@ class ArenaServer:
     def build_discovery_beacon(self) -> bytes:
         with self.lock:
             csv = ";".join(r.to_beacon_csv_item() for r in self.rooms.values())
-        text = f"PICO_SRV_V2|{self.udp_port}|{self.http_port}|{csv}"
+        text = f"PICO_SRV_HASH|{self.udp_port}|{self.http_port}|{csv}|{self.build_hash}"
         return text.encode("utf-8")
 
     # ---- UDP Send Helpers ----
 
     def _send_udp(self, data: bytes, addr: Tuple[str, int]) -> None:
+        self._send_datagram(self._lan_header + data, addr)
+
+    def _send_datagram(self, data: bytes, addr: Tuple[str, int]) -> None:
         sock = self._udp_sock
         if sock is None:
             return
@@ -3124,7 +3140,7 @@ class ArenaServer:
             return
         for data, addr in packets:
             try:
-                sock.sendto(data, addr)
+                sock.sendto(self._lan_header + data, addr)
             except OSError:
                 pass
 
@@ -3641,6 +3657,7 @@ class ArenaServer:
                         player.tracking = False
                     player.session_key = key
                     player.proto_version = proto_ver
+                    player.requires_arena_alignment |= body.get("requiresArenaAlignment") is True
                     if proto_ver >= PROTO_V4 and not room.combat_v4 and room.state == STATE_WAITING:
                         room.combat_v4 = True
                         for participant in room.players.values():
@@ -3708,13 +3725,13 @@ class ArenaServer:
                 room.state == STATE_WAITING
                 and not room.anchor_id
                 and anchor_id
+                and anchor_id != LBE_ORIGIN_ANCHOR_ID
                 and body.get("publish") is True
+                and (not player.requires_arena_alignment or player.tracking)
                 and can_publish
             ):
                 room.anchor_id = anchor_id
-                if anchor_id == LBE_ORIGIN_ANCHOR_ID:
-                    room.push_event("头显已启用企业版大空间直连，等待其他头显定位", "info")
-                elif is_offline_marker:
+                if is_offline_marker:
                     room.push_event(f"离线标定码 #{anchor_id.split(':', 1)[1]} 已绑定，等待头显扫码对齐", "info")
                 else:
                     room.push_event("场地锚点已发布，等待头显定位", "info")
@@ -4414,14 +4431,15 @@ class ArenaServer:
                             sender.sendto(beacon, target)
                     except OSError:
                         continue
-            self._send_udp(beacon, target)
+            self._send_datagram(beacon, target)
 
     def _udp_recv_loop(self) -> None:
         sock = self._udp_sock
         assert sock is not None
+        header = self._lan_header
         while not self._stop_event.is_set():
             try:
-                data, addr = sock.recvfrom(4096)
+                data, addr = sock.recvfrom(4096 + len(header))
             except socket.timeout:
                 continue
             except OSError:
@@ -4429,7 +4447,8 @@ class ArenaServer:
                     break
                 continue
             try:
-                self.handle_udp_packet(data, addr)
+                if data.startswith(header):
+                    self.handle_udp_packet(data[len(header):], addr)
             except Exception as exc:
                 self.log(f"UDP packet error from {addr}: {exc}")
 
@@ -4843,6 +4862,7 @@ class ArenaServer:
                     self._send_json({
                         "version": "V2",
                         "proto": PROTO_V3,
+                        "buildHash": server_ref.build_hash,
                         "tickRate": TICK_RATE_HZ,
                         "cloudRoomCodes": bool(server_ref.room_code_url),
                         "directorJoinEnabled": self._is_local_console(),
@@ -5141,7 +5161,10 @@ class ArenaServer:
                     return
 
                 is_room_scan = len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3] == "sideline-scan"
-                max_json_bytes = 524288 if is_room_scan or parts == ["api", "sideline", "calibrate"] else 65536
+                is_aruco = parts == ["api", "sideline", "aruco"]
+                max_json_bytes = 1600000 if is_aruco else (
+                    524288 if is_room_scan or parts == ["api", "sideline", "calibrate"] else 65536
+                )
                 try:
                     body = self._read_json_body(max_bytes=max_json_bytes)
                 except _HttpBodyError as exc:
@@ -5151,6 +5174,27 @@ class ArenaServer:
                     return
                 except (ValueError, UnicodeDecodeError):
                     self._send_json({"error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                if is_aruco:
+                    if sideline_aruco is None:
+                        self._send_json({"error": "当前部署缺少 ArUco 标定模块。"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    code = body.get("roomCode")
+                    room = server_ref.get_room(code) if isinstance(code, str) and code.strip() else None
+                    anchor_id = room.anchor_id if room else ""
+                    marker = MARKER_ANCHOR_RE.fullmatch(anchor_id or "")
+                    if not marker or anchor_id != body.get("anchorId"):
+                        self._send_json({"error": "当前房间的 ArUco 原点已更改或尚未设置。"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        result = sideline_aruco.calibrate(
+                            int(marker[1]), body.get("dictionary"), body.get("sizeMm"),
+                            body.get("horizontalFov"), body.get("frames"))
+                    except room_scan.ScanError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    else:
+                        self._send_json(result)
                     return
 
                 if is_room_scan:
@@ -5257,6 +5301,13 @@ class ArenaServer:
                         server_ref._clear_sideline_calibration()
                         self._send_json({"ok": True, "calibration": None})
                         return
+                    if body.get("method") == "aruco-origin":
+                        code = body.get("roomCode")
+                        room = server_ref.get_room(code) if isinstance(code, str) and code.strip() else None
+                        anchor_id = room.anchor_id if room else ""
+                        if not MARKER_ANCHOR_RE.fullmatch(anchor_id or "") or anchor_id != body.get("anchorId"):
+                            self._send_json({"error": "房间的 ArUco 原点已更改，请重新采集。"}, HTTPStatus.BAD_REQUEST)
+                            return
                     width = _safe_int(body.get("width"), 1280, 64, 4096)
                     height = _safe_int(body.get("height"), 720, 64, 4096)
                     aspect = float(width) / max(1.0, float(height))
@@ -5448,7 +5499,9 @@ class ArenaServer:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
                             if err_resp is None and room.has_pico_players() and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "有头显尚未完成同场锚点定位，请等待定位后再开赛"},
+                                    {"error": "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
+                                              if not room.anchor_id or room.anchor_id.startswith("marker:")
+                                              else "有头显尚未完成同场锚点定位，请等待定位后再开赛"},
                                     HTTPStatus.CONFLICT,
                                 )
                             if err_resp is None:
@@ -5505,6 +5558,9 @@ class ArenaServer:
                                     if norm_anchor is None:
                                         err_resp = ({"error": "Invalid anchorId (expected 'lbe:origin', 'marker:<id>', UUID, or empty)"}, HTTPStatus.BAD_REQUEST)
                                     else:
+                                        if room.anchor_id != norm_anchor:
+                                            for participant in room.players.values():
+                                                participant.tracking = False
                                         room.anchor_id = norm_anchor
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
@@ -5969,6 +6025,7 @@ class ArenaServer:
         self.log(f"  Web Console : http://localhost:{self.http_port}  (LAN: http://{ips_str.split(',')[0].strip()}:{self.http_port})")
         self.log(f"  UDP Game    : {self.host}:{self.udp_port} (SO_RCVBUF/SNDBUF tuned + DSCP EF)")
         self.log(f"  LAN Beacon  : UDP broadcast :{self.discovery_port} (1 Hz)")
+        self.log(f"  Build Hash  : {self.build_hash}")
         if net_info.get("warning"):
             self.log(f"  [NET WARN]  : {net_info['warning']}")
 
@@ -6038,21 +6095,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-port-fallback", action="store_true", help="Fail instead of falling back to another port when UDP/HTTP port is busy")
     parser.add_argument("--no-mediamtx", action="store_true", help="Disable embedded MediaMTX zero-transcoding WebRTC router")
     parser.add_argument("--mediamtx-bin", default="", help="Explicit path to mediamtx binary")
+    parser.add_argument("--build-hash-file", type=Path, help="Version stamp from the matching Unity client build for a server-only deployment")
     parser.add_argument("--quiet", action="store_true", help="Suppress stdout server logs")
     args = parser.parse_args(argv)
 
     default_room = None if (args.no_default_room or not args.default_room) else args.default_room
-    server = ArenaServer(
-        host=args.host,
-        http_port=args.http_port,
-        udp_port=args.udp_port,
-        discovery_port=args.discovery_port,
-        default_room=default_room,
-        quiet=args.quiet,
-        allow_port_fallback=not args.no_port_fallback,
-        enable_mediamtx=not args.no_mediamtx,
-        mediamtx_bin=args.mediamtx_bin or None,
-    )
+    try:
+        server = ArenaServer(
+            host=args.host,
+            http_port=args.http_port,
+            udp_port=args.udp_port,
+            discovery_port=args.discovery_port,
+            default_room=default_room,
+            quiet=args.quiet,
+            allow_port_fallback=not args.no_port_fallback,
+            enable_mediamtx=not args.no_mediamtx,
+            mediamtx_bin=args.mediamtx_bin or None,
+            build_hash_file=args.build_hash_file,
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
         server._stop_event.set()

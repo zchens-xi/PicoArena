@@ -45,7 +45,9 @@ def get_free_udp_port() -> int:
 
 
 class UdpTestClient:
-    """Helper UDP client speaking exact V2 wire protocol."""
+    """Helper UDP client using the build hash of this source tree."""
+
+    lan_header = srv.packet_header(srv.load_build_hash())
 
     def __init__(
         self,
@@ -72,9 +74,17 @@ class UdpTestClient:
 
     def send_ctrl(self, msg_type: int, payload: Dict[str, Any]) -> None:
         raw = bytes([msg_type]) + json.dumps(payload).encode("utf-8")
-        self.sock.sendto(raw, self.server_addr)
+        self.send_packet(raw)
 
-    def join(self, code: str, team: Optional[int] = None, manual: Optional[bool] = None) -> None:
+    def send_packet(self, payload: bytes) -> None:
+        self.sock.sendto(self.lan_header + payload, self.server_addr)
+
+    def recv_packet(self) -> bytes:
+        data, _ = self.sock.recvfrom(4096 + len(self.lan_header))
+        return data[len(self.lan_header):] if data.startswith(self.lan_header) else b""
+
+    def join(self, code: str, team: Optional[int] = None, manual: Optional[bool] = None,
+             requires_arena_alignment: bool = False) -> None:
         body: Dict[str, Any] = {
             "id": self.client_id,
             "name": self.name,
@@ -87,6 +97,8 @@ class UdpTestClient:
             body["team"] = team
         if manual is not None:
             body["manual"] = manual
+        if requires_arena_alignment:
+            body["requiresArenaAlignment"] = True
         self.send_ctrl(srv.MSG_JOIN_ROOM, body)
 
     def leave(self) -> None:
@@ -166,7 +178,7 @@ class UdpTestClient:
             petals,
             ko,
         )
-        self.sock.sendto(pkt, self.server_addr)
+        self.send_packet(pkt)
 
     def send_fire(
         self,
@@ -187,7 +199,7 @@ class UdpTestClient:
             charged,
             team,
         )
-        self.sock.sendto(pkt, self.server_addr)
+        self.send_packet(pkt)
 
     def send_hit(
         self,
@@ -206,7 +218,7 @@ class UdpTestClient:
         )
         if reporter_id is not None:
             pkt += srv.encode_client_id_8(reporter_id)
-        self.sock.sendto(pkt, self.server_addr)
+        self.send_packet(pkt)
 
     def drain(self) -> None:
         self.sock.setblocking(False)
@@ -224,7 +236,7 @@ class UdpTestClient:
             rem = max(0.02, deadline - time.monotonic())
             self.sock.settimeout(min(0.25, rem))
             try:
-                data, _ = self.sock.recvfrom(4096)
+                data = self.recv_packet()
                 if data and data[0] == expected_type:
                     return data
             except socket.timeout:
@@ -240,7 +252,7 @@ class UdpTestClient:
         while time.monotonic() < deadline:
             self.sock.settimeout(0.05)
             try:
-                data, _ = self.sock.recvfrom(4096)
+                data = self.recv_packet()
                 if data and data[0] == unexpected_type:
                     raise AssertionError(f"Received unexpected UDP msg type 0x{unexpected_type:02x}")
             except socket.timeout:
@@ -418,13 +430,34 @@ class TestArenaServerV2(unittest.TestCase):
 
         text = data.decode("utf-8")
         parts = text.split("|")
-        self.assertEqual(len(parts), 4)
-        self.assertEqual(parts[0], "PICO_SRV_V2")
+        self.assertEqual(len(parts), 5)
+        self.assertEqual(parts[0], "PICO_SRV_HASH")
+        _, _, raw_info = self.http_req("GET", "/api/info")
+        self.assertEqual(parts[4], json.loads(raw_info)["buildHash"])
+        self.assertEqual(parts[4], srv.load_build_hash())
         self.assertEqual(int(parts[1]), self.server.udp_port)
         self.assertEqual(int(parts[2]), self.http_port)
         entries = set(parts[3].split(";"))
         self.assertIn("4829:0:6:4:80:WAITING", entries)
         self.assertIn("1024:0:6:6:60:WAITING", entries)
+
+    def test_other_builds_cannot_register_discover_or_join_via_udp(self) -> None:
+        peer = self.make_client("87654321", "Other version")
+        bad_hash = bytes([peer.lan_header[0], peer.lan_header[1] ^ 1]) + peer.lan_header[2:]
+        body = json.dumps({"id": peer.client_id, "code": "4829", "device": "PC"}).encode("utf-8")
+        for header in (b"", bad_hash):
+            for msg in (srv.MSG_CLIENT_ANNOUNCE, srv.MSG_LIST_ROOMS, srv.MSG_JOIN_ROOM):
+                peer.sock.sendto(header + bytes([msg]) + body, self.udp_addr)
+        with self.assertRaises(socket.timeout):
+            peer.sock.recvfrom(4096)
+        _, _, raw_devices = self.http_req("GET", "/api/devices")
+        self.assertEqual(json.loads(raw_devices)["devices"], [])
+        _, _, raw_state = self.http_req("GET", "/api/state?code=4829")
+        self.assertEqual(json.loads(raw_state)["players"], [])
+
+        peer.join("4829")
+        room = peer.recv_json(srv.MSG_ROOM_STATE)
+        self.assertEqual(room["players"][0]["id"], peer.client_id)
 
     # 3. UDP Control Flow: LIST_ROOMS, JOIN_ROOM (3v3 auto-balance + cap), SWITCH_TEAM, LEAVE_ROOM
     def test_udp_control_and_3v3_roster(self) -> None:
@@ -2666,7 +2699,7 @@ class TestArenaServerV2(unittest.TestCase):
         c2.recv_json(srv.MSG_ROOM_STATE)
 
         # PING -> PONG with RTT reporting & default fpv_demand == 0
-        c1.sock.sendto(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, 123456, 7, 18), c1.server_addr)
+        c1.send_packet(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, 123456, 7, 18))
         pong = c1.recv_type(srv.MSG_PONG, timeout=1.0)
         self.assertEqual(len(pong), srv.PONG_STRUCT.size)
         mtype, echoed_ms, pseq, srv_ms, demand, tfps = srv.PONG_STRUCT.unpack(pong)
@@ -2898,7 +2931,7 @@ class TestArenaServerV2(unittest.TestCase):
         rtts_ms: List[float] = []
         for seq in range(1, 21):
             t0 = time.monotonic()
-            probe.sock.sendto(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, seq * 10, seq, 0), probe.server_addr)
+            probe.send_packet(srv.PING_RTT_STRUCT.pack(srv.MSG_PING, seq * 10, seq, 0))
             probe.recv_type(srv.MSG_PONG, timeout=1.0)
             rtts_ms.append((time.monotonic() - t0) * 1000.0)
             time.sleep(0.01)
@@ -3119,12 +3152,22 @@ class TestArenaServerV2(unittest.TestCase):
 
         code = "7620"
         self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
-        p1 = self.make_client("picoent_a", "PICO-A", "PICO")
-        p2 = self.make_client("picoent_b", "PICO-B", "PICO")
-        p1.join(code, team=0)
-        p2.join(code, team=1)
+        p1 = self.make_client("picent_a", "PICO-A", "PICO")
+        p2 = self.make_client("picent_b", "PICO-B", "PICO")
+        p1.join(code, team=0, requires_arena_alignment=True)
+        p2.join(code, team=1, requires_arena_alignment=True)
         p1.recv_json(srv.MSG_ROOM_STATE)
         p2.recv_json(srv.MSG_ROOM_STATE)
+
+        # A headset in large-space mode cannot choose the room origin by itself.
+        p1.tracking("lbe:origin", True, publish=True)
+        p1.list_rooms()
+        p1.recv_json(srv.MSG_ROOM_LIST)
+        waiting = self.wait_state(code, lambda s: len(s["players"]) == 2)
+        self.assertEqual(waiting["anchorId"], "")
+        self.assertFalse(waiting["canStart"])
+        self.assertFalse(any(p["located"] for p in waiting["players"]))
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
 
         # Invalid marker IDs rejected
         self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": -1})[0], 400)
@@ -3150,7 +3193,11 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(json.loads(raw_clr.decode("utf-8"))["anchorId"], "")
         p2.tracking("marker:3", True, publish=True)
         st_m3 = self.wait_state(code, lambda s: s["anchorId"] == "marker:3")
-        self.assertEqual(st_m3["anchorId"], "marker:3")
+        self.assertFalse(st_m3["canStart"])
+        p1.tracking("marker:4", True, publish=True)
+        p1.list_rooms()
+        p1.recv_json(srv.MSG_ROOM_LIST)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
         p1.tracking("marker:3", True, publish=False)
         self.wait_state(code, lambda s: bool(s["canStart"]))
         self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
@@ -3219,6 +3266,60 @@ class TestArenaServerV2(unittest.TestCase):
         # Path traversal & unknown asset names must be rejected cleanly
         self.assertEqual(self.http_req_raw("GET", "/vendor/yolo/not-allowed.txt")[0], 404)
         self.assertEqual(self.http_req_raw("GET", "/vendor/yolo/..%2Farena_server.py")[0], 404)
+
+    def test_sideline_aruco_origin_projection_and_small_marker_rejection(self) -> None:
+        import base64
+        import math
+        import camera_calibrator as cc
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("OpenCV and NumPy are optional sideline dependencies")
+
+        width, height, fov = 1920, 1080, 61.0
+        pos = (-1.2, 1.1, -1.6)
+        vertical_fov = math.degrees(2 * math.atan(height / width * math.tan(math.radians(fov / 2))))
+        reference = np.array(cc.build_dashboard_matrix(pos, 29, 37, 4, vertical_fov, width / height))
+
+        def pixels(matrix, point):
+            projected = np.asarray(matrix) @ [point[0] / 3, (point[1] - .75) / 3, (point[2] - 1.25) / 3, 1]
+            return (projected[:2] / projected[2] + .5) * [width, height]
+
+        def image(half):
+            dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+            marker = cv2.aruco.generateImageMarker(dictionary, 7, 240)
+            corners = [(-half, 0, half), (half, 0, half), (half, 0, -half), (-half, 0, -half)]
+            transform = cv2.getPerspectiveTransform(
+                np.float32([[-.5, -.5], [239.5, -.5], [239.5, 239.5], [-.5, 239.5]]),
+                np.float32([pixels(reference, point) for point in corners]),
+            )
+            synthetic = cv2.warpPerspective(marker, transform, (width, height), borderValue=255)
+            return base64.b64encode(cv2.imencode(".jpg", synthetic)[1]).decode()
+
+        self.server.get_room("4829").anchor_id = "marker:7"
+        request = {"roomCode": "4829", "anchorId": "marker:7", "dictionary": "4x4",
+                   "sizeMm": 400, "horizontalFov": fov, "frames": [image(.2)] * 3}
+        status, _, raw = self.http_req("POST", "/api/sideline/aruco", request)
+        self.assertEqual(status, 200, raw)
+        result = json.loads(raw)
+        for point in [(0, 0, 0), (0, 1, 0), (.9, 1.3, 2.5), (-1, 0, 2)]:
+            error = np.linalg.norm(pixels(result["matrix"], point) - pixels(reference, point))
+            self.assertLess(error, 12, (point, error))
+        status, _, raw = self.http_req("POST", "/api/sideline/aruco", {**request, "frames": [image(.019)] * 3})
+        self.assertEqual(status, 400, raw)
+        self.assertIn("太小", json.loads(raw)["error"])
+        status, _, _ = self.http_req("POST", "/api/sideline/aruco", {**request, "anchorId": "marker:8"})
+        self.assertEqual(status, 400)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.server.sideline_calib_path = Path(temp_dir) / "sideline_calibration.json"
+            payload = {**result, "roomCode": "4829", "anchorId": "marker:7", "cameraKey": "test-camera"}
+            status, _, raw = self.http_req("POST", "/api/sideline/calibration", payload)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(self.server._load_sideline_calibration()["method"], "aruco-origin")
+            self.server.get_room("4829").anchor_id = "marker:8"
+            status, _, _ = self.http_req("POST", "/api/sideline/calibration", payload)
+            self.assertEqual(status, 400)
 
     # 59. Markerless YOLO-Seg 6DoF + FOV + Capture-Latency Calibration API & Unity Bidirectional Sync
     def test_sideline_yolo_markerless_calibration_api_roundtrip(self) -> None:
