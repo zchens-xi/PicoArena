@@ -423,6 +423,17 @@ namespace PicoArena
             BeginPracticePlacement();
         }
 
+        private void EnterParryLesson()
+        {
+            EnterPracticePlacement();
+            Vector3 head = stage.Root.InverseTransformPoint(view.transform.position);
+            Vector3 forward = Vector3.ProjectOnPlane(stage.Root.InverseTransformDirection(view.transform.forward), Vector3.up);
+            if (forward.sqrMagnitude < .001f) forward = Vector3.forward;
+            SpawnPracticeDummy(new Vector3(head.x, 0f, head.z) + forward.normalized * 3.5f, head);
+            RequestStartPracticeCombat();
+            parryLesson = ParryLesson.Block;
+        }
+
         private void BeginPracticeCombat()
         {
             selectedMode = ArenaMode.PveCampaign;
@@ -612,6 +623,7 @@ namespace PicoArena
             parryCount = 0;
             ultUsedCount = 0;
             timesDamaged = 0;
+            lastTeamSave = null;
             pveKoCount = 0;
             spawnCounter = 0;
             roundTime = 0f;
@@ -663,7 +675,9 @@ namespace PicoArena
                     audioFx?.PlayCountdown(true);
                     SendHaptic(XRNode.LeftHand, 0.7f, 0.12f);
                     SendHaptic(XRNode.RightHand, 0.7f, 0.12f);
-                    if (selectedMode == ArenaMode.PveCampaign)
+                    if (parryLesson != ParryLesson.Off)
+                        ShowCallout(LessonHint, PracticeStage.ShieldBlue, 2.5f);
+                    else if (selectedMode == ArenaMode.PveCampaign)
                         ShowCallout($"训练开始 · 共 {PlacedDummyCount} 名假人（{PracticeDifficultyName}）！", PracticeStage.Gold, 2.0f);
                     else
                         ShowCallout("标靶训练 · 开始！", PracticeStage.Cyan, 1.4f);
@@ -833,8 +847,11 @@ namespace PicoArena
             AddSpatialButton(modeSelectRoot, "流派：铁壁\n5格护盾弹反", new Vector3(0.95f, 0.84f, 2.35f), 0.28f, stage.ShieldEdge, PracticeStage.ShieldBlue,
                 () => CycleHadoBuild(2));
 
+            AddSpatialButton(modeSelectRoot, "第一次弹反\n两步练习", new Vector3(-.8f, .34f, 2.35f), .24f,
+                stage.ShieldEdge, PracticeStage.ShieldBlue, EnterParryLesson);
+
             // Row 3: PC Director Monitor & AR Viewfinder entry (zero overlap below Row 2)
-            AddSpatialButton(modeSelectRoot, "导播监控台\nAR寻像 · 建房总控", new Vector3(0f, 0.34f, 2.35f), 0.24f, stage.VrAccent, PracticeStage.Cyan,
+            AddSpatialButton(modeSelectRoot, "导播监控台\nAR寻像 · 建房总控", new Vector3(.8f, 0.34f, 2.35f), 0.24f, stage.VrAccent, PracticeStage.Cyan,
                 EnterDirectorMonitor);
         }
 

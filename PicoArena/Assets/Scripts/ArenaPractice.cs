@@ -234,7 +234,7 @@ namespace PicoArena
             }
 
             bool wasOverdrive = IsOverdrive;
-            if (flowState == FlowState.Playing && started)
+            if (flowState == FlowState.Playing && started && parryLesson == ParryLesson.Off)
                 roundTime = Mathf.Min(CurrentRoundLimit, roundTime + Time.deltaTime);
             stageTime += Time.deltaTime;
             if (desktopCalloutTimer > 0f)
@@ -477,6 +477,11 @@ namespace PicoArena
 
             if (Input.GetKeyDown(KeyCode.R) && flowState == FlowState.Playing && selectedMode != ArenaMode.LanDuel)
                 ResetRound();
+            if (Input.GetKeyDown(KeyCode.L) && (flowState == FlowState.Title || flowState == FlowState.ModeSelect))
+            {
+                EnterParryLesson();
+                return;
+            }
             if (Input.GetKeyDown(KeyCode.P))
                 EnterPracticePlacement();
             if (Input.GetKeyDown(KeyCode.M))
@@ -866,6 +871,7 @@ namespace PicoArena
 
         private void Fire(Ray worldRay, bool charged = false, bool countershot = false)
         {
+            if (parryLesson != ParryLesson.Off && flowState == FlowState.Playing && !countershot) return;
             if (shieldActive && !countershot)
                 charged = false;
             float interval = CurrentShotInterval * (shieldActive ? ShieldedShotMultiplier : 1f);
@@ -1240,7 +1246,25 @@ namespace PicoArena
                 {
                     Vector3 blockPos = stepRay.GetPoint(shieldDist);
                     stage.MarkShieldContact(shieldVisual, stage.Root.TransformPoint(blockPos), stageTime);
-                    bool parry = currentBuild == HadoBuild.Aegis || (stageTime - shieldRaisedAt <= 0.38f);
+                    bool timed = stageTime - shieldRaisedAt <= 0.38f;
+                    bool lessonComplete = parryLesson == ParryLesson.Reflect && timed;
+                    if (parryLesson != ParryLesson.Off && !lessonComplete)
+                    {
+                        if (parryLesson == ParryLesson.Block) Debug.Log("[PicoArena] Parry lesson: block complete");
+                        parryLesson = ParryLesson.Reflect;
+                        audioFx?.PlayShieldBlock();
+                        ShowOnlineContact(blockPos, PracticeStage.ShieldBlue, .24f);
+                        ShowCallout(LessonHint, PracticeStage.ShieldBlue, 2.2f);
+                        Destroy(es.Body.gameObject);
+                        enemyShots.RemoveAt(index);
+                        continue;
+                    }
+                    if (lessonComplete)
+                    {
+                        parryLesson = ParryLesson.Off;
+                        Debug.Log("[PicoArena] Parry lesson: timed reflection complete");
+                    }
+                    bool parry = currentBuild == HadoBuild.Aegis || timed;
                     if (parry)
                     {
                         parryCount++;
@@ -1250,11 +1274,10 @@ namespace PicoArena
                         lastShot = float.NegativeInfinity;
                         Fire(new Ray(reflectWorldO, reflectWorldD), true, countershot: true);
                         AddUlt(25f);
-                        AwardBonus(200, "完美弹反！", PracticeStage.Burst, blockPos);
-                        SpawnPopup3D("弹反! +200", PracticeStage.Burst, blockPos);
-                        audioFx?.PlayBonus();
+                        AwardBonus(200, lessonComplete ? "弹反成功 · 进入自由训练" : "完美弹反 +200", PracticeStage.Burst, blockPos);
+                        audioFx?.PlayPerfectParry(reflectWorldO);
                         SendHaptic(XRNode.LeftHand, 0.85f, 0.14f);
-                        ShowImpact(blockPos, PracticeStage.Burst, 1.6f);
+                        ShowOnlineContact(blockPos, PracticeStage.Burst, .40f);
                     }
                     else
                     {
@@ -1285,6 +1308,13 @@ namespace PicoArena
                 }
 
                 // 2) Player body hit check (offline TargetDrill & PvE Practice)
+                if (parryLesson != ParryLesson.Off && (hitBody || es.Age >= es.Lifetime))
+                {
+                    ShowCallout(LessonHint, PracticeStage.ShieldBlue, 1.6f);
+                    Destroy(es.Body.gameObject);
+                    enemyShots.RemoveAt(index);
+                    continue;
+                }
                 if (hitBody)
                 {
                     chain = 0;
@@ -1312,7 +1342,7 @@ namespace PicoArena
                 }
 
                 // 3) Close dodge bonus once the orb passes behind player
-                if (!es.PassedPlayer && Vector3.Dot(pos - playerLocal, es.Direction) > 0.35f)
+                if (parryLesson == ParryLesson.Off && !es.PassedPlayer && Vector3.Dot(pos - playerLocal, es.Direction) > 0.35f)
                 {
                     es.PassedPlayer = true;
                     if (distToHead < 1.35f)

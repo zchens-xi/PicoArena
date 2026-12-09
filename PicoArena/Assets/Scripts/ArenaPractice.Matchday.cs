@@ -291,7 +291,7 @@ namespace PicoArena
         private void PaintCrewReceipt(){
             var r=lanSync?.CurrentRoom;if(r==null||!receiptDetail)return;
             if(receiptRoster){int saves=0,parries=0;if(r.players!=null)foreach(var p in r.players)if(p!=null&&p.team==lanSync.LocalTeam){saves+=p.saves;parries+=p.parries;}
-                receiptDetail.text=$"本队数据   /   救援 {saves}    弹反 {parries}";}
+                receiptDetail.text=$"救援 {saves}    弹反 {parries}" + (lastTeamSave == null ? "" : $"  /  {lastTeamSave}");}
             else receiptDetail.text="房间 "+r.code+"    /    留在本房，等待裁判下一局";
         }
     }

@@ -125,11 +125,11 @@ namespace PicoArena
 
             Fill(new Rect(32, height - 71, 1080, 42), Ink);
             Fill(new Rect(32, height - 72, 1080, 1), Line);
-            string hint = flowState == FlowState.PracticeSetup
+            string hint = parryLesson != ParryLesson.Off ? LessonHint : flowState == FlowState.PracticeSetup
                 ? $"WASD移动 · 右键视角 · X放假人({PlacedDummyCount}/3) · C清空 · -/=血量({practiceDummyHp}) · F1-F3难度 · G加距(+{practiceExtraDistance}m) · B开战 · Esc返回"
                 : (desktopLanMode || flowState == FlowState.Playing || flowState == FlowState.Countdown)
                     ? $"WASD移动 · 空格跳 · Shift蹲 · 左键射击/蓄力 · 右键护盾弹反 · 1/2/3流派({BuildDisplayName}) · Q大招({Mathf.FloorToInt(ultMeter)}%) · Esc解锁"
-                    : $"点击选择模式/按钮 · 1/2/3流派({BuildDisplayName}) · P单人训练 · M联机房间 · V导播台";
+                    : $"点击选择模式/按钮 · 1/2/3流派({BuildDisplayName}) · L弹反入门 · P自由训练 · M联机房间 · V导播台";
             Label(new Rect(49, height - 66, 1055, 31), hint, text, Muted);
 
             string roomError = lanSync != null ? lanSync.RoomError : "";

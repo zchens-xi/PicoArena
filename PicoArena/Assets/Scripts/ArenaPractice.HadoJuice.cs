@@ -376,7 +376,7 @@ namespace PicoArena
 
         private void UpdatePowerUp(float deltaTime)
         {
-            if (isCapturing || Finished || !started || selectedMode == ArenaMode.LanDuel)
+            if (isCapturing || Finished || !started || parryLesson != ParryLesson.Off || selectedMode == ArenaMode.LanDuel)
                 return;
 
             if (powerUpBody)

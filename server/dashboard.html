@@ -6149,6 +6149,15 @@
   const prismContactDuration = .26;
 
   function prismContactSegments(cam, eff, fn) {
+    // Animate along the recorded incoming directions, including during replay.
+    for (const dir of eff.incoming || []) {
+      const progress = clamp(eff.age / eff.ttl, 0, 1);
+      const outward = eff.kind === "parry";
+      const travel = outward ? progress : 1 - progress;
+      const tip = vecSub(eff.pos, vecScale(dir, .08 + travel * 1.25));
+      const tail = vecSub(eff.pos, vecScale(dir, .08 + (outward ? 0 : 1) * 1.25));
+      if (Math.abs(travel - (outward ? 0 : 1)) > .015) fn(tail, tip, 1 - progress * .7);
+    }
     if (eff.age >= prismContactDuration) return;
     const progress = clamp(eff.age / prismContactDuration, 0, 1);
     const radius = .40 * (.70 + .30 * progress);

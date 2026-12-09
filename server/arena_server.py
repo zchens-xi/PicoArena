@@ -1557,10 +1557,12 @@ class ImpactEffect:
     team: int
     age: float = 0.0
     ttl: float = 0.55
+    incoming: Tuple[Tuple[float, ...], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.effect_id,
+            **({"incoming": self.incoming} if self.incoming else {}),
             "pos": [round(c, 3) for c in self.pos],
             "kind": self.kind,
             "team": self.team,
@@ -1661,7 +1663,8 @@ class ArenaRoom:
     def max_petals(self) -> int:
         return 1 if self.overtime else self.rules.max_petals
 
-    def tactical(self, kind: str, actor: PlayerState, target: Optional[PlayerState], pos: List[float], now: float) -> None:
+    def tactical(self, kind: str, actor: PlayerState, target: Optional[PlayerState], pos: List[float], now: float,
+                 *, incoming: Tuple[Tuple[float, ...], ...] = ()) -> None:
         self._event_serial += 1
         self.tactical_events.append({
             "serial": self._event_serial, "kind": kind, "actor": actor.client_id, "target": target.client_id if target else "",
@@ -1671,7 +1674,7 @@ class ArenaRoom:
                  "shieldBreak": "破盾", "parry": "完美弹反"}[kind]
         self.push_event(f"{actor.name} · {label}" + (f" · {target.name}" if target else ""), kind, actor=actor)
         if kind in ("crossfire", "guardian", "overdrive"):
-            self.add_impact(pos, kind, actor.team)
+            self.add_impact(pos, kind, actor.team, incoming=incoming)
 
     def crossfire(self, attacker: Optional[PlayerState], victim: PlayerState, direction: List[float],
                   pos: List[float], now: float) -> int:
@@ -1691,7 +1694,7 @@ class ArenaRoom:
             return 0
         attacker.gain_energy(15)
         teammate.gain_energy(15)
-        self.tactical("crossfire", attacker, victim, pos, now)
+        self.tactical("crossfire", attacker, victim, pos, now, incoming=((prior[2], 0.0, prior[3]), (x, 0.0, z)))
         return 1
 
     def begin_overtime(self) -> None:
@@ -1933,9 +1936,11 @@ class ArenaRoom:
             self.orbs = self.orbs[-64:]
         return orb
 
-    def add_impact(self, pos: List[float], kind: str, team: int, ttl: float = 0.55) -> None:
+    def add_impact(self, pos: List[float], kind: str, team: int, ttl: float = 0.55,
+                   *, incoming: Tuple[Tuple[float, ...], ...] = ()) -> None:
         eff = ImpactEffect(
             effect_id=self._next_effect_id,
+            incoming=incoming,
             pos=list(pos),
             kind=kind,
             team=team,
@@ -4421,7 +4426,8 @@ class ArenaServer:
                         self._guardian_save(room, orb, victim, now)
                         state_changed = True
                     name = {HIT_BLOCK: "shield", HIT_PARRY: "parry", HIT_SHATTER: "shieldBreak"}[kind]
-                    room.add_impact(orb.pos, name, victim.team, ttl=.65 if kind == HIT_SHATTER else .4)
+                    room.add_impact(orb.pos, name, victim.team, ttl=.65 if kind == HIT_SHATTER else .4,
+                                    incoming=(tuple(orb.direction),) if kind == HIT_PARRY else ())
                 elif now >= max(victim.invuln_until, victim.damage_protected_until):
                     bonus = room.crossfire(attacker, victim, orb.direction, orb.pos, now) if room.combat_v4 else 0
                     damage = orb.damage + bonus

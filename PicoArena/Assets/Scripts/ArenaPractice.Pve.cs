@@ -640,7 +640,7 @@ namespace PicoArena
             if (flowState != FlowState.Playing)
                 return;
 
-            float strafeRange = CurrentDummyStrafeRange;
+            float strafeRange = parryLesson == ParryLesson.Off ? CurrentDummyStrafeRange : 0f;
             float strafeFreq = CurrentDummyStrafeFreq;
             float telegraphDur = CurrentDummyTelegraphDuration;
             float attackInterval = CurrentDummyAttackInterval;
@@ -717,7 +717,7 @@ namespace PicoArena
                         op.NextAttackAt = stageTime + attackInterval + UnityEngine.Random.Range(0f, attackJitter);
                     }
                 }
-                else if (stageTime >= op.NextAttackAt)
+                else if (stageTime >= op.NextAttackAt && (parryLesson == ParryLesson.Off || enemyShots.Count == 0))
                 {
                     op.SetTelegraph(true);
                     op.FireAt = stageTime + telegraphDur;
@@ -733,6 +733,12 @@ namespace PicoArena
             }
         }
 
+        private enum ParryLesson { Off, Block, Reflect }
+        private ParryLesson parryLesson;
+        private string LessonHint => parryLesson == ParryLesson.Reflect
+            ? "第二球 · 松开盾，等球靠近再举盾"
+            : isDesktop ? "第一球 · 按住鼠标右键格挡" : "第一球 · 举起左手盾，按住扳机格挡";
+
         private void FireOpponentAttack(HadoOpponent op, Vector3 playerLocal)
         {
             Vector3 origin = (op.Motion != null && op.Core)
@@ -742,6 +748,11 @@ namespace PicoArena
             float dist = diff.magnitude;
             Vector3 toPlayer = dist > 1e-4f ? (diff / dist) : Vector3.back;
             float speed = CurrentDummyOrbSpeed;
+            if (parryLesson != ParryLesson.Off)
+            {
+                speed = 2.3f;
+                ShowCallout(LessonHint, PracticeStage.ShieldBlue, 2.2f);
+            }
             float lifetime = Mathf.Max(3.2f, dist / Mathf.Max(1f, speed) + 0.45f);
             SpawnEnemyOrbDir(origin, toPlayer, speed, lifetime: lifetime);
         }
@@ -843,6 +854,7 @@ namespace PicoArena
 
         private void ClearPveOpponents()
         {
+            parryLesson = ParryLesson.Off;
             foreach (HadoOpponent op in pveOpponents)
                 if (op.Body) Destroy(op.Body.gameObject);
             pveOpponents.Clear();

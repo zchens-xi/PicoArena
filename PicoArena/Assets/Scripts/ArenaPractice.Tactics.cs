@@ -11,6 +11,7 @@ namespace PicoArena
         private int onlineTacticalSerial;
         private float guardianPulseUntil;
         private float nextTeammateCue;
+        private string lastTeamSave;
         private Transform onlineOverdriveRing;
         private MeshRenderer[] proximityGround;
         private MeshRenderer[] proximityView;
@@ -27,6 +28,7 @@ namespace PicoArena
             onlineOvertime = false;
             onlineOverdriveUntil = onlineOverloadUntil = guardianPulseUntil = 0f;
             onlineTacticalSerial = 0;
+            lastTeamSave = null;
         }
 
         private void ReceiveOnlineTactics(RoomStateDto room)
@@ -55,11 +57,16 @@ namespace PicoArena
                             ShowCallout("交叉破击 · CROSSFIRE", PracticeStage.Burst, 1.2f);
                         break;
                     case "guardian":
+                        if (ev.team == lanSync.LocalTeam)
+                        {
+                            string Name(string id) => CrewName(System.Array.Find(room.players ?? System.Array.Empty<RoomPlayerDto>(), p => p != null && p.id == id)?.name ?? "队友");
+                            lastTeamSave = $"{Name(ev.actor)} 护住了 {Name(ev.target)}";
+                        }
                         if (!actor && !target)
                             break;
                         guardianPulseUntil = stageTime + 0.62f;
                         audioFx?.PlayGuardianSave();
-                        ShowCallout(actor ? "掩护格挡 · +25 能量" : "掩护格挡 · 队友已保护你",
+                        ShowCallout(lastTeamSave ?? "掩护格挡",
                             BuildAccentColor(), 1.3f);
                         break;
                     case "overdrive":
