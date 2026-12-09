@@ -86,6 +86,7 @@ namespace PicoArena
             string rttTag = (lanSync != null && lanSync.RttMs > 0.1f) ? $" · {Mathf.RoundToInt(lanSync.RttMs)}ms" : "";
             string subTitle = (lanSync != null && lanSync.InRoom)
                 ? $"3v3 {lanSync.RemoteLabel} · {(lanSync.LocalTeam == 0 ? "蓝队" : "红队")}{rttTag}"
+                : parryLesson != ParryLesson.Off ? "第一次弹反 · 不限时练习"
                 : flowState == FlowState.PracticeSetup
                     ? $"单人布阵 · 假人 {PlacedDummyCount}/3 · 血量{practiceDummyHp} · 加距+{practiceExtraDistance}米"
                     : (pveMode ? $"单人自由训练 · 剩余{PlacedDummyCount}假人 · {PracticeDifficultyName}" : (IsOverdrive ? "双倍积分时间 ×2" : "MR 混合现实竞技场 · 3v3与单人训练"));
@@ -95,6 +96,13 @@ namespace PicoArena
 
             if (selectedMode == ArenaMode.LanDuel)
                 DrawOnlineDesktopHud(lanSync?.CurrentRoom);
+            else if (parryLesson != ParryLesson.Off)
+            {
+                Fill(new Rect(518, 26, 404, 84), Ink);
+                Fill(new Rect(518, 26, 404, 2), PracticeStage.ShieldBlue);
+                Label(new Rect(538, 38, 360, 18), "教学进度", small, Muted);
+                Label(new Rect(538, 58, 360, 40), LessonStep, heading, PracticeStage.Titanium);
+            }
             else
             {
                 var clock = OnlineOverdrive || onlineOvertime ? PracticeStage.Burst
@@ -174,6 +182,7 @@ namespace PicoArena
                 : flowState == FlowState.OnlineRoomBrowse ? "联机房间大厅"
                 : flowState == FlowState.OnlineRoomWait ? "等待云控台开始"
                 : flowState == FlowState.Countdown ? "准备开始..."
+                : parryLesson != ParryLesson.Off ? "弹反练习"
                 : Finished ? "对局结算"
                 : IsOnlineDead ? "复活倒计时..."
                 : OnlineOverdrive ? "OVERDRIVE"

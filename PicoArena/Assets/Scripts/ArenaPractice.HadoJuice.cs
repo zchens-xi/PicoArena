@@ -8,7 +8,7 @@ namespace PicoArena
     {
         Rapid, // Fast fire & high speed
         Titan, // Huge energy balls & heavy damage
-        Aegis  // 5-HP shield & easy Parry Reflect
+        Aegis  // 5-HP shield
     }
 
     internal enum PowerUpKind
@@ -120,13 +120,15 @@ namespace PicoArena
             audioFx?.PlayDodge();
             string desc = currentBuild == HadoBuild.Rapid ? "流派：疾风（极速连射）"
                 : currentBuild == HadoBuild.Titan ? "流派：泰坦（巨型重炮）"
-                : "流派：铁壁（5格护盾+弹反）";
+                : "流派：铁壁（5格护盾）";
             Color c = currentBuild == HadoBuild.Rapid ? PracticeStage.Cyan
                 : currentBuild == HadoBuild.Titan ? PracticeStage.Gold
                 : PracticeStage.ShieldBlue;
             ShowCallout(desc, c, 1.5f);
             SendHaptic(XRNode.LeftHand, 0.45f, 0.07f);
         }
+
+        private string UltimateHint => isDesktop ? "按 Q 释放大招" : "按右手侧握键释放大招";
 
         private void AddUlt(float amount)
         {
@@ -137,7 +139,7 @@ namespace PicoArena
             if (!wasReady && ultMeter >= 100f)
             {
                 audioFx?.PlayBonus();
-                ShowCallout("能量已满！按右手侧握键释放大招", PracticeStage.Gold, 1.8f);
+                ShowCallout($"能量已满 · {UltimateHint}", PracticeStage.Gold, 1.8f);
                 SendHaptic(XRNode.RightHand, 0.7f, 0.14f);
             }
         }
@@ -738,7 +740,8 @@ namespace PicoArena
                     ? "比赛已暂停 · 等待设备恢复定位"
                     : "连接已中断 · 正在重新连接";
             }
-            string ultStr = ultMeter >= 100f ? "大招就绪!" : $"大招 {Mathf.FloorToInt(ultMeter)}%";
+            if (parryLesson != ParryLesson.Off) return LessonStep + "\n" + LessonHint;
+            string ultStr = ultMeter >= 100f ? UltimateHint : $"大招 {Mathf.FloorToInt(ultMeter)}%";
             if (lanSync != null && lanSync.InRoom)
                 return $"3v3 击倒 {pveKoCount} · 生命 {localPetals}/{CurrentMaxPetals} · {BuildDisplayName} · {ultStr}";
             if (flowState == FlowState.PracticeSetup)

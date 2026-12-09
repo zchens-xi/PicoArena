@@ -371,7 +371,7 @@ namespace PicoArena
                 return;
             }
 
-            shieldRequested = Input.GetMouseButton(1);
+            ReadShieldRequest(Input.GetMouseButton(1));
             UpdateShieldPose(shieldRequested && shieldHp > 0,
                 view.transform.position + view.transform.forward * 0.85f, view.transform.rotation);
 

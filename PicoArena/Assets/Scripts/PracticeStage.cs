@@ -315,7 +315,7 @@ namespace PicoArena
         }
 
         internal void SetScore(int score, int seconds, int streak, float feedback,
-            int shieldHp = 3, bool overdrive = false, float now = 0f, string extraLine = null, bool detectShieldBreak = true)
+            int shieldHp = 3, bool overdrive = false, float now = 0f, string extraLine = null, bool detectShieldBreak = true, bool lessonHud = false)
         {
             // Detect shield shatter transition even on desktop where scoreboard is null
             if (detectShieldBreak && lastKnownShieldHp > 0 && shieldHp <= 0 && !isDisposing && localShieldFx && localShieldFx.HasCachedPose)
@@ -329,7 +329,7 @@ namespace PicoArena
             string top = streak < 2
                 ? $"剩余 {seconds:00}秒 · 积分 {score} · 护盾 {shieldGlyph}{od}"
                 : $"剩余 {seconds:00}秒 · 积分 {score} · 连击 ×{streak} · 护盾 {shieldGlyph}{od}";
-            string label = string.IsNullOrEmpty(extraLine) ? top : $"{top}\n{extraLine}";
+            string label = lessonHud ? extraLine : string.IsNullOrEmpty(extraLine) ? top : $"{top}\n{extraLine}";
             if (scoreLabel != label)
             {
                 scoreboard.text = label;

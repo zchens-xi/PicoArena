@@ -735,9 +735,10 @@ namespace PicoArena
 
         private enum ParryLesson { Off, Block, Reflect }
         private ParryLesson parryLesson;
+        private string LessonStep => parryLesson == ParryLesson.Block ? "① 格挡 → ② 弹反" : "① 已格挡 → ② 弹反";
         private string LessonHint => parryLesson == ParryLesson.Reflect
-            ? "第二球 · 松开盾，等球靠近再举盾"
-            : isDesktop ? "第一球 · 按住鼠标右键格挡" : "第一球 · 举起左手盾，按住扳机格挡";
+            ? "松开盾，等下一球靠近再举盾"
+            : isDesktop ? "按住右键格挡；球靠近时按下可直接弹反" : "按住左扳机举盾；球靠近时举盾可直接弹反";
 
         private void FireOpponentAttack(HadoOpponent op, Vector3 playerLocal)
         {

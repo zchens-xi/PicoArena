@@ -55,6 +55,15 @@ namespace PicoArena.Tests.EditMode
                 PlayerPrefs.DeleteKey(key);
         }
 
+        [TestCase(-0.001f, false)]
+        [TestCase(0f, true)]
+        [TestCase(0.38f, true)]
+        [TestCase(0.381f, false)]
+        public void ParryUsesTheInclusiveLanWindow(float shieldAge, bool expected)
+        {
+            Assert.AreEqual(expected, ArenaPractice.IsTimedParry(shieldAge));
+        }
+
         [Test]
         public void PveDummyHp_ClampsStrictlyTo1Through8AndMaxDummiesIs3()
         {

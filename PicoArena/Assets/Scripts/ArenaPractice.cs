@@ -229,7 +229,7 @@ namespace PicoArena
                 }
                 FlushLanOutbound(allowPose: true);
                 stage.UpdateHudPose(view.transform);
-                stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat);
+                stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat, lessonHud: parryLesson != ParryLesson.Off);
                 return;
             }
 
@@ -315,7 +315,7 @@ namespace PicoArena
             FlushLanOutbound(allowPose: true);
 
             stage.UpdateHudPose(view.transform);
-            stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat);
+            stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat, lessonHud: parryLesson != ParryLesson.Off);
         }
 
         private void HandleDomainAligned()
@@ -561,7 +561,7 @@ namespace PicoArena
                 if (!fpsMouseLocked)
                     Cursor.visible = true;
 
-                shieldRequested = flowState == FlowState.Playing && Input.GetMouseButton(1);
+                ReadShieldRequest(flowState == FlowState.Playing && Input.GetMouseButton(1));
                 UpdateShieldPose(shieldRequested && shieldHp > 0,
                     view.transform.position + view.transform.forward * 0.85f, view.transform.rotation);
 
@@ -656,7 +656,7 @@ namespace PicoArena
                 (left.TryGetFeatureValue(CommonUsages.gripButton, out bool lg) && lg));
             Vector3 leftWorldPos = leftTracked ? trackingSpace.TransformPoint(leftPos) : Vector3.zero;
             Quaternion leftWorldRot = leftTracked ? trackingSpace.rotation * leftRot : Quaternion.identity;
-            shieldRequested = leftPress && flowState == FlowState.Playing;
+            ReadShieldRequest(leftPress && flowState == FlowState.Playing);
             if (leftTracked)
                 UpdateShieldPose(shieldRequested && shieldHp > 0, leftWorldPos, leftWorldRot, keepTrackedPose: true);
             else
@@ -838,12 +838,18 @@ namespace PicoArena
             triggerHeld = pressed;
         }
 
+        private void ReadShieldRequest(bool requested)
+        {
+            // A shield that recovers under a held button may block, but only a new press can parry.
+            if (requested && !shieldRequested)
+                shieldRaisedAt = shieldHp > 0 && !IsOnlineDead ? stageTime : float.NegativeInfinity;
+            shieldRequested = requested;
+        }
+
         private void UpdateShieldPose(bool active, Vector3 worldPos, Quaternion worldRot, bool keepTrackedPose = false)
         {
             if (IsOnlineDead)
                 active = false;
-            if (active && !shieldActive)
-                shieldRaisedAt = stageTime;
             shieldActive = active;
             if (!shieldVisual)
                 return;
@@ -1189,6 +1195,9 @@ namespace PicoArena
             return TargetKind.Standard;
         }
 
+        // Same inclusive shield-up window as PARRY_WINDOW_SEC on the authoritative LAN server.
+        internal static bool IsTimedParry(float shieldAge) => shieldAge >= 0f && shieldAge <= 0.38f;
+
         private void AdvanceEnemyShots(float deltaTime)
         {
             int clearGen = effectsClearGeneration;
@@ -1246,8 +1255,8 @@ namespace PicoArena
                 {
                     Vector3 blockPos = stepRay.GetPoint(shieldDist);
                     stage.MarkShieldContact(shieldVisual, stage.Root.TransformPoint(blockPos), stageTime);
-                    bool timed = stageTime - shieldRaisedAt <= 0.38f;
-                    bool lessonComplete = parryLesson == ParryLesson.Reflect && timed;
+                    bool parry = IsTimedParry(stageTime - shieldRaisedAt);
+                    bool lessonComplete = parryLesson != ParryLesson.Off && parry;
                     if (parryLesson != ParryLesson.Off && !lessonComplete)
                     {
                         if (parryLesson == ParryLesson.Block) Debug.Log("[PicoArena] Parry lesson: block complete");
@@ -1264,7 +1273,6 @@ namespace PicoArena
                         parryLesson = ParryLesson.Off;
                         Debug.Log("[PicoArena] Parry lesson: timed reflection complete");
                     }
-                    bool parry = currentBuild == HadoBuild.Aegis || timed;
                     if (parry)
                     {
                         parryCount++;
@@ -1474,6 +1482,7 @@ namespace PicoArena
             }
             charging = false;
             chargeElapsed = 0f;
+            ReadShieldRequest(false);
             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
             ClearJuiceEffects();
         }

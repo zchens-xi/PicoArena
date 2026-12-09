@@ -334,7 +334,7 @@ namespace PicoArena
             BuildTitleMenu();
             PositionMenuInFrontOfPlayer(titleRoot);
             titleRoot.gameObject.SetActive(true);
-            ShowCallout("请将射线对准「开始游戏」并扣动右手扳机", PracticeStage.Cyan, 4.0f);
+            ShowCallout(isDesktop ? "点击「开始游戏」" : "请将射线对准「开始游戏」并扣动右手扳机", PracticeStage.Cyan, 4.0f);
         }
 
         private void EnterLobby() => EnterModeSelect();
@@ -819,7 +819,7 @@ namespace PicoArena
             CreateWorldLabel(titleRoot, "磁浮折翼 · 混合现实竞技场", new Vector3(0f, 2.22f, 2.55f), 0.22f, PracticeStage.Titanium);
             CreateWorldLabel(titleRoot, "MR 空间竞技 · 3v3 联机对战 & 无界单人训练", new Vector3(0f, 1.88f, 2.55f), 0.105f, PracticeStage.Amber);
 
-            AddSpatialButton(titleRoot, "开始游戏\n扣动右手扳机", new Vector3(0f, 1.32f, 2.40f), 0.56f, stage.VrAccent, PracticeStage.Gold,
+            AddSpatialButton(titleRoot, isDesktop ? "开始游戏\n鼠标左键" : "开始游戏\n扣动右手扳机", new Vector3(0f, 1.32f, 2.40f), 0.56f, stage.VrAccent, PracticeStage.Gold,
                 EnterModeSelect);
         }
 
@@ -832,7 +832,7 @@ namespace PicoArena
 
             stage.TacticalPanel(modeSelectRoot, new Vector3(0f, 2.23f, 2.65f), new Vector3(2.93f, 0.63f, 0.045f), stage.VrAccent);
             CreateWorldLabel(modeSelectRoot, "选择游戏模式", new Vector3(0f, 2.38f, 2.55f), 0.22f, PracticeStage.Cyan);
-            CreateWorldLabel(modeSelectRoot, "扣动右手扳机选择模式 · 下方可切换战斗流派", new Vector3(0f, 2.08f, 2.55f), 0.10f, PracticeStage.Amber);
+            CreateWorldLabel(modeSelectRoot, isDesktop ? "点击选择模式 · 下方可切换流派" : "扣动右手扳机选择模式 · 下方可切换流派", new Vector3(0f, 2.08f, 2.55f), 0.10f, PracticeStage.Amber);
 
             AddSpatialButton(modeSelectRoot, "单人自由训练\n无界MR · 自由布阵", new Vector3(-0.92f, 1.52f, 2.48f), 0.48f, stage.PetalMat, PracticeStage.Crimson,
                 EnterPracticePlacement);
@@ -844,7 +844,7 @@ namespace PicoArena
                 () => CycleHadoBuild(0));
             AddSpatialButton(modeSelectRoot, "流派：泰坦\n巨型重炮", new Vector3(0f, 0.84f, 2.35f), 0.28f, stage.ChargedPulse, PracticeStage.Gold,
                 () => CycleHadoBuild(1));
-            AddSpatialButton(modeSelectRoot, "流派：铁壁\n5格护盾弹反", new Vector3(0.95f, 0.84f, 2.35f), 0.28f, stage.ShieldEdge, PracticeStage.ShieldBlue,
+            AddSpatialButton(modeSelectRoot, "流派：铁壁\n5格护盾", new Vector3(0.95f, 0.84f, 2.35f), 0.28f, stage.ShieldEdge, PracticeStage.ShieldBlue,
                 () => CycleHadoBuild(2));
 
             AddSpatialButton(modeSelectRoot, "第一次弹反\n两步练习", new Vector3(-.8f, .34f, 2.35f), .24f,
