@@ -72,6 +72,10 @@ try:
 except Exception:
     _camera_calibrator = None  # type: ignore[assignment]
 try:
+    import eight_point_camera
+except ImportError:
+    eight_point_camera = None  # type: ignore[assignment]
+try:
     import room_scan
 except ImportError:
     room_scan = None  # type: ignore[assignment]
@@ -2511,6 +2515,18 @@ class ArenaServer:
             if isinstance(raw, dict) and isinstance(raw.get("matrix"), list) and len(raw["matrix"]) == 3:
                 if raw.get("method") == "aruco-origin" and raw.get("verification", {}).get("status") != "verified":
                     return None  # Old unchecked saves are retained on disk, not applied.
+                if raw.get("method") == "8-point-shared-height":
+                    if eight_point_camera is None or not isinstance(raw.get("measurement"), dict):
+                        return None
+                    measurement = raw["measurement"]
+                    if measurement.get("version") != 1:
+                        return None
+                    # Restore the physical pose from the saved source observations;
+                    # don't apply a stale matrix from a partial or malformed file.
+                    verified_pose = eight_point_camera.solve_eight_point({
+                        **measurement, "width": raw.get("width"), "height": raw.get("height"),
+                    })
+                    return {**raw, **verified_pose}
                 return raw
         except Exception:
             return None
@@ -2520,18 +2536,19 @@ class ArenaServer:
         with self._sideline_calib_lock:
             return dict(self._sideline_calibration) if self._sideline_calibration is not None else None
 
-    def _save_sideline_calibration(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    def _save_sideline_calibration(self, data: Dict[str, Any], *, require_disk: bool = False) -> Dict[str, Any]:
         payload = dict(data)
         payload["updatedAt"] = round(time.time(), 3)
         with self._sideline_calib_lock:
-            self._sideline_calibration = payload
             try:
                 tmp_path = self.sideline_calib_path.with_suffix(".json.tmp")
                 tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(tmp_path, self.sideline_calib_path)
             except OSError:
-                pass
-            return dict(self._sideline_calibration)
+                if require_disk:
+                    raise
+            self._sideline_calibration = payload
+            return dict(payload)
 
     def _clear_sideline_calibration(self) -> None:
         with self._sideline_calib_lock:
@@ -5317,6 +5334,36 @@ class ArenaServer:
                     if body.get("clear"):
                         server_ref._clear_sideline_calibration()
                         self._send_json({"ok": True, "calibration": None})
+                        return
+                    if body.get("method") == "8-point-shared-height":
+                        if eight_point_camera is None:
+                            self._send_json({"error": "八点标定模块暂不可用。"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                            return
+                        code = body.get("roomCode")
+                        camera_key = body.get("cameraKey")
+                        anchor_id = body.get("anchorId", "")
+                        room = server_ref.get_room(code) if isinstance(code, str) and code.strip() else None
+                        if (room is None or not isinstance(camera_key, str) or not camera_key.strip()
+                                or len(camera_key) > 240 or not isinstance(anchor_id, str)
+                                or anchor_id != (room.anchor_id or "")):
+                            self._send_json({"error": "房间、空间原点或机位已改变，请重新开始八点标定。"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        try:
+                            result = eight_point_camera.solve_eight_point(body)
+                        except ValueError as err:
+                            self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
+                            return
+                        result.update(cameraKey=camera_key, roomCode=str(code)[:32], anchorId=anchor_id,
+                                      delayMs=_safe_int(body.get("delayMs"), 0, 0, 500))
+                        if body.get("preview") is True:
+                            self._send_json({"ok": True, "calibration": result})
+                            return
+                        try:
+                            saved = server_ref._save_sideline_calibration(result, require_disk=True)
+                        except OSError:
+                            self._send_json({"error": "八点标定无法写入磁盘；已保留上一份标定。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                            return
+                        self._send_json({"ok": True, "calibration": saved})
                         return
                     if body.get("method") == "aruco-origin":
                         code = body.get("roomCode")

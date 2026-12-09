@@ -8,7 +8,7 @@ import re
 # Keep these source inputs and the record format in sync with ArenaBuildHashSources.cs.
 FILES = (
     "Packages/manifest.json", "Server/arena_build_hash.py", "Server/arena_server.py",
-    "Server/camera_calibrator.py", "Server/room_codes.py", "Server/room_scan.py",
+    "Server/camera_calibrator.py", "Server/eight_point_camera.py", "Server/room_codes.py", "Server/room_scan.py",
 )
 FOLDERS = ("Assets/Scripts", "Assets/Shaders", "Assets/Resources/Models", "Assets/Resources/Practice")
 TEXT_EXTENSIONS = {".asmdef", ".cs", ".hlsl", ".json", ".py", ".shader"}

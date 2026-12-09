@@ -14,7 +14,7 @@ namespace PicoArena
         private static readonly string[] Files =
         {
             "Packages/manifest.json", "Server/arena_build_hash.py", "Server/arena_server.py",
-            "Server/camera_calibrator.py", "Server/room_codes.py", "Server/room_scan.py"
+            "Server/camera_calibrator.py", "Server/eight_point_camera.py", "Server/room_codes.py", "Server/room_scan.py"
         };
         private static readonly string[] Folders = { "Assets/Scripts", "Assets/Shaders", "Assets/Resources/Models", "Assets/Resources/Practice" };
         private static readonly HashSet<string> TextExtensions = new HashSet<string>
