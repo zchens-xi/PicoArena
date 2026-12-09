@@ -1,0 +1,64 @@
+using System;using System.Collections;using System.IO;using System.Linq;using UnityEngine;
+namespace PicoArena {
+public sealed partial class ArenaPractice {
+ [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]private static void ArtProofInit(){var a=Environment.GetCommandLineArgs();int n=Array.IndexOf(a,"-art-proof");if(n<0)return;var h=FindObjectOfType<ArenaPractice>();h.StartCoroutine(h.ArtProof(a[n+1]));}
+ private IEnumerator ArtProof(string dir){
+  Directory.CreateDirectory(dir);yield return new WaitForSeconds(.4f);Time.captureFramerate=30;UnityEngine.Random.InitState(2468);
+  EnterPracticePlacement();yield return null;practiceDummyHp=3;
+  var pl=stage.Root.InverseTransformPoint(view.transform.position);SpawnPracticeDummy(new Vector3(0,0,2.65f),pl);RequestStartPracticeCombat();
+  var op=pveOpponents[0];while(flowState!=FlowState.Playing)yield return null;
+  var rows=new System.Collections.Generic.List<string>(); var body=op.Body;
+  foreach(var t in op.Motion.GetComponentsInChildren<Transform>(true)){
+   var po=body.InverseTransformPoint(t.position);rows.Add("NODE "+t.name+" parent="+(t.parent?t.parent.name:"")+" p="+po.ToString("F3"));
+  }
+  var rs=body.GetComponentsInChildren<Renderer>(true);int tri=0,draw=0,shown=0;
+  foreach(var rr in rs)if(rr.enabled && rr.gameObject.activeInHierarchy){
+   Mesh m=rr is SkinnedMeshRenderer sm?sm.sharedMesh:rr.GetComponent<MeshFilter>()?.sharedMesh;
+   if(m){tri+=(int)(m.GetIndexCount(0)/3);for(int j=1;j<m.subMeshCount;j++)tri+=(int)(m.GetIndexCount(j)/3);}
+   draw+=rr.sharedMaterials.Length;shown++; rows.Add("RENDER "+rr.name+" mats="+rr.sharedMaterials.Length+" b="+body.InverseTransformPoint(rr.bounds.center).ToString("F3")+" / "+rr.bounds.size.ToString("F3"));
+  }
+  rows.Add("ACTIVE_RENDERERS "+shown+" MATERIAL_SLOTS "+draw+" TRIANGLES "+tri);
+  rows.Add("CONTRACT radius="+op.HitRadius+" centerHeight="+DummyHitHeight+" clips="+op.Motion.GetClipCount()+" core="+body.InverseTransformPoint(op.Core.transform.position).ToString("F3")+" colliders="+body.GetComponentsInChildren<Collider>(true).Length+" hp="+op.PetalsLeft);
+  File.WriteAllLines(Path.Combine(dir,"geometry.txt"),rows);
+  yield return new WaitForSeconds(.22f);ArtSnap(dir,"01-待机",op.Body,0);
+  ArtSnap(dir,"01b-训练场",op.Body,1);ArtSnap(dir,"01c-侧面",op.Body,2);
+  var art=op.Body.GetComponentsInChildren<SkinnedMeshRenderer>(true).FirstOrDefault(x=>x.enabled && x.sharedMesh && x.sharedMesh.name.StartsWith("ARC-03"));
+  if(art)WriteNewArtOnly(dir,art);
+  var fixedFrame=new GameObject("Test scene framing only").transform; fixedFrame.position=op.Body.position;fixedFrame.rotation=op.Body.rotation;
+  float limit=stageTime+9;while(!op.Telegraphing && stageTime<limit)yield return null;
+  if(!op.Telegraphing)throw new Exception("never reached natural anticipation");
+  float lead=op.FireAt-stageTime;yield return new WaitForSeconds(lead*.50f);ArtSnap(dir,"02-蓄力",op.Body,0);
+  while(op.Telegraphing)yield return null;
+  Vector3 pos=op.Body.localPosition+Vector3.up*DummyHitHeight;
+  int old=op.PetalsLeft;var ray=new Ray(pos+Vector3.back*1.5f,Vector3.forward);
+  bool hit=TryHitPveDrone(ray,4,new Pulse(null,Vector3.forward,false,.08f),out _);
+  if(!hit||op.PetalsLeft>=old)throw new Exception("no hit");
+  yield return null;ArtSnap(dir,"03-受击",op.Body,0);int k=0;
+  while(pveOpponents.Count>0 && k++<6){pos=op.Body.localPosition+Vector3.up*DummyHitHeight;TryHitPveDrone(new Ray(pos+Vector3.back*1.5f,Vector3.forward),4,new Pulse(null,Vector3.forward,false,.08f),out _);}
+  yield return null; bool cleared=!op.Body && pveOpponents.Count==0 && flowState==FlowState.Summary;
+  ArtSnap(dir,"04-清除后",fixedFrame,1);Destroy(fixedFrame.gameObject);
+  File.AppendAllText(Path.Combine(dir,"geometry.txt"),"\nRESULT telegraph=true hit="+hit+" cleared="+cleared+" summary="+flowState+"\n");
+  Application.Quit(cleared?0:5);
+ }
+ private static void WriteNewArtOnly(string dir,SkinnedMeshRenderer sk){
+   var rest=new Mesh();var open=new Mesh();float prior=sk.GetBlendShapeWeight(0);
+   sk.SetBlendShapeWeight(0,0);sk.BakeMesh(rest);sk.SetBlendShapeWeight(0,100);sk.BakeMesh(open);sk.SetBlendShapeWeight(0,prior);
+   var pos=rest.vertices;var np=open.vertices;var n=rest.normals;var col=sk.sharedMesh.colors32;var ids=rest.triangles;
+   using(var b=new BinaryWriter(File.Create(Path.Combine(dir,"original-shell.bin")))){
+      b.Write(pos.Length);b.Write(ids.Length);
+      for(int k=0;k<pos.Length;k++){for(int a=0;a<3;a++)b.Write(pos[k][a]);for(int a=0;a<3;a++)b.Write(n[k][a]);
+      b.Write(col[k].r);b.Write(col[k].g);b.Write(col[k].b);b.Write(col[k].a);
+      for(int a=0;a<3;a++)b.Write(np[k][a]-pos[k][a]);}
+      foreach(var id in ids)b.Write(id);
+   }Destroy(rest);Destroy(open);
+ }
+ private void ArtSnap(string dir,string filename,Transform target,int wide){
+  var cam=view;var origPos=cam.transform.position;var origRot=cam.transform.rotation;float origFov=cam.fieldOfView;
+  Vector3 mid=target.TransformPoint(new Vector3(0,1.035f,0));Vector3 look=target.forward;Vector3 side=target.right;
+  var pos=wide==2?mid+look*1.95f+side*2.55f+Vector3.up*.26f:mid+look*(wide==1?4.50f:2.78f)+side*(wide==1?.28f:.55f)+Vector3.up*.11f;
+  cam.transform.position=pos;cam.transform.rotation=Quaternion.LookRotation(mid-pos,Vector3.up);cam.fieldOfView=wide==1?48:43;
+  var tex=new RenderTexture(1000,1100,24);var old=cam.targetTexture;var active=RenderTexture.active;cam.targetTexture=tex;cam.Render();
+  RenderTexture.active=tex;var img=new Texture2D(1000,1100,TextureFormat.RGB24,false);img.ReadPixels(new Rect(0,0,1000,1100),0,0);img.Apply();File.WriteAllBytes(Path.Combine(dir,filename+".png"),img.EncodeToPNG());
+  cam.targetTexture=old;RenderTexture.active=active;cam.fieldOfView=origFov;cam.transform.SetPositionAndRotation(origPos,origRot);Destroy(img);tex.Release();Destroy(tex);
+ }
+}}

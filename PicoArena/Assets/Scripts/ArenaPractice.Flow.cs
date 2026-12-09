@@ -117,6 +117,8 @@ namespace PicoArena
             if (alignmentTarget) alignmentTarget.SetActive(false);
             if (directorPanelRoot) directorPanelRoot.gameObject.SetActive(false);
             if (summaryRoot) summaryRoot.gameObject.SetActive(false);
+            if (crewReceipt) crewReceipt.gameObject.SetActive(false);
+            if (crewLive) crewLive.gameObject.SetActive(false);
             if (countdownText) countdownText.gameObject.SetActive(false);
         }
 
@@ -701,6 +703,7 @@ namespace PicoArena
             SendHaptic(XRNode.LeftHand, 0.7f, 0.16f);
             SendHaptic(XRNode.RightHand, 0.7f, 0.16f);
 
+            if (selectedMode == ArenaMode.LanDuel && lanSync?.CurrentRoom != null) { ShowCrewReceipt(); return; }
             BuildSummaryPanel();
             RebuildSummaryButtons();
             PositionMenuInFrontOfPlayer(summaryRoot);
@@ -1135,19 +1138,7 @@ namespace PicoArena
                 alignmentTarget.SetActive(false);
             }
 
-            stage.Shape(roomWaitRoot, PrimitiveType.Cube, new Vector3(0f, 1.65f, 2.68f), new Vector3(3.35f, 1.55f, 0.05f), stage.VrFloor);
-            stage.TacticalPanel(roomWaitRoot, new Vector3(0f, 1.84f, 2.68f), new Vector3(3.05f, 1.13f, 0.052f), stage.VrAccent);
-            roomWaitHeader = CreateWorldLabel(roomWaitRoot, "房间 #----", new Vector3(0f, 2.24f, 2.60f), 0.19f, PracticeStage.Gold);
-            roomWaitRules = CreateWorldLabel(roomWaitRoot, "等待 PC 云控台点击开始...", new Vector3(0f, 1.96f, 2.60f), 0.090f, PracticeStage.Amber);
-            roomWaitBlueRoster = CreateWorldLabel(roomWaitRoot, "蓝队 (0/3)", new Vector3(-0.82f, 1.46f, 2.60f), 0.098f, PracticeStage.Cyan);
-            roomWaitRedRoster = CreateWorldLabel(roomWaitRoot, "红队 (0/3)", new Vector3(0.82f, 1.46f, 2.60f), 0.098f, PracticeStage.Crimson);
-
-            AddSpatialButton(roomWaitRoot, "加入蓝队", new Vector3(-1.02f, 0.78f, 2.42f), 0.28f, stage.VrAccent, PracticeStage.Cyan,
-                () => lanSync?.SwitchTeam(0));
-            AddSpatialButton(roomWaitRoot, "加入红队", new Vector3(0f, 0.78f, 2.42f), 0.28f, stage.PetalMat, PracticeStage.Crimson,
-                () => lanSync?.SwitchTeam(1));
-            AddSpatialButton(roomWaitRoot, "退出房间", new Vector3(1.02f, 0.78f, 2.42f), 0.28f, stage.ChargedPulse, PracticeStage.Amber,
-                LeaveOnlineRoomToBrowse);
+            BuildCrewBoard(roomWaitRoot);
 
             if (!isDesktop)
             {
@@ -1274,50 +1265,7 @@ namespace PicoArena
                 rulesColor = PracticeStage.Gold;
             }
 
-            string headerText = $"房间 #{r.code}  ·  3v3 备战大厅";
-            if (roomWaitHeader.text != headerText)
-                roomWaitHeader.text = headerText;
-
-            string speedText = r.combatVersion >= ArenaLanSync.CombatProtocolVersion
-                ? $"球速倍率 {rules.orbSpeed / 16f:0.00}×{(rules.standardMode ? " · 统一标准" : "")}"
-                : $"球速 {rules.orbSpeed:0} m/s";
-            string rulesText = $"血量 {rules.maxPetals} · 基础盾 {rules.shieldHp} · 时长 {rules.duration}秒 · {speedText} · 目标 {rules.winKo} 击倒\n{anchorStatus}";
-            if (roomWaitRules.text != rulesText)
-                roomWaitRules.text = rulesText;
-            roomWaitRules.color = rulesColor;
-
-            var blue = new StringBuilder();
-            var red = new StringBuilder();
-            int bCount = 0;
-            int rCount = 0;
-            if (r.players != null)
-            {
-                for (int i = 0; i < r.players.Length; i++)
-                {
-                    RoomPlayerDto p = r.players[i];
-                    if (p == null)
-                        continue;
-                    string you = p.id == lanSync.LocalId ? " (我)" : "";
-                    string presence = !p.online ? "离线" : p.located ? "已定位" : "定位中";
-                    string line = $"• {p.name} [{p.device}]{you} · {presence}";
-                    if (p.team == 0)
-                    {
-                        bCount++;
-                        blue.AppendLine(line);
-                    }
-                    else
-                    {
-                        rCount++;
-                        red.AppendLine(line);
-                    }
-                }
-            }
-            string blueText = $"蓝队 ({bCount}/3)\n{(bCount > 0 ? blue.ToString().TrimEnd() : "(空位)")}";
-            string redText = $"红队 ({rCount}/3)\n{(rCount > 0 ? red.ToString().TrimEnd() : "(空位)")}";
-            if (roomWaitBlueRoster.text != blueText)
-                roomWaitBlueRoster.text = blueText;
-            if (roomWaitRedRoster.text != redText)
-                roomWaitRedRoster.text = redText;
+            RefreshCrewBoard(r, anchorStatus);
         }
 
         private void BuildSummaryPanel()

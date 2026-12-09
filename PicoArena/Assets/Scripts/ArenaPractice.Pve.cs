@@ -565,7 +565,7 @@ namespace PicoArena
             for (int i = 0; i < allRenderers.Length; i++)
             {
                 Renderer r = allRenderers[i];
-                if (!r || r == core || r.name == "Ground Anchor" || r.name == "HandChargeOrb")
+                if (!r || !r.enabled || r == core || r.name == "Ground Anchor" || r.name == "HandChargeOrb")
                     continue;
                 if (r.GetComponent<TextMesh>() != null)
                     continue;
@@ -858,6 +858,7 @@ namespace PicoArena
             internal readonly Transform Body;
             internal readonly MeshRenderer Core;
             internal readonly Animation Motion;
+            private readonly RiftRunnerSuit presentation;
             internal readonly Transform StatusRoot;
             internal readonly TextMesh StatusLabel;
             internal readonly Transform HealthFill;
@@ -901,6 +902,7 @@ namespace PicoArena
                 Body = body;
                 Core = core;
                 Motion = motion;
+                presentation = body.GetComponentInChildren<RiftRunnerSuit>();
                 hideCoreWhenIdle = motion != null;
                 StatusRoot = statusRoot;
                 StatusLabel = statusLabel;
@@ -1020,6 +1022,7 @@ namespace PicoArena
 
             internal void UpdateMotion(float now, float moveSpeed, PracticeStage stageRef, float stridePhase, float shootRecoil, float chargeRatio)
             {
+                if (presentation) presentation.SetCharge(chargeRatio);
                 if (Motion)
                 {
                     if (now >= oneShotUntil)

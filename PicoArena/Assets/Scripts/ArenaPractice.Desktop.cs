@@ -58,6 +58,27 @@ namespace PicoArena
                 Fill(new Rect(LayoutWidth - 24, 24, 24, height - 48), flash);
             }
 
+            if (CrewScene)
+            {
+                // The score and radio live in world space; keep desktop interaction,
+                // charge, contact and system feedback rather than drawing the old HUD twice.
+                bool live = flowState == FlowState.Playing || flowState == FlowState.Countdown;
+                if (live)
+                    DrawAimFeedback(LayoutWidth, height, scale);
+                if (!isCapturing && (desktopCalloutTimer > 0f || !string.IsNullOrEmpty(lanSync.RoomError)))
+                {
+                    string notice = !string.IsNullOrEmpty(lanSync.RoomError) ? lanSync.RoomError : desktopCalloutText;
+                    if (!string.IsNullOrEmpty(notice))
+                    {
+                        Fill(new Rect(360, 22, 720, 40), Ink);
+                        Label(new Rect(375, 30, 690, 26), notice, text, Color.white);
+                    }
+                }
+                GUI.matrix = originalMatrix;
+                GUI.color = originalColor;
+                return;
+            }
+
             Fill(new Rect(32, 26, 372, 80), Ink);
             Fill(new Rect(32, 26, 372, 1), Line);
             Fill(new Rect(32, 26, 4, 80), IsOverdrive ? PracticeStage.Gold : PracticeStage.Cyan);
@@ -170,6 +191,13 @@ namespace PicoArena
             Fill(new Rect(1192, height - 53, 5, 5), statusColor);
             Label(new Rect(1207, height - 62, 185, 24), status, small, statusColor);
 
+            DrawAimFeedback(LayoutWidth, height, scale);
+            GUI.matrix = originalMatrix;
+            GUI.color = originalColor;
+        }
+
+        private void DrawAimFeedback(float LayoutWidth, float height, float scale)
+        {
             bool centerReticle = desktopLanMode || fpsMouseLocked;
             if (centerReticle || view.pixelRect.Contains(desktopAim))
             {
@@ -203,8 +231,6 @@ namespace PicoArena
                 }
             }
 
-            GUI.matrix = originalMatrix;
-            GUI.color = originalColor;
         }
 
         private void DrawOnlineDesktopHud(RoomStateDto room)

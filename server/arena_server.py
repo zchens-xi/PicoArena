@@ -144,6 +144,7 @@ MSG_LIST_ROOMS = 0x13
 MSG_CLIENT_ANNOUNCE = 0x14
 MSG_TRACKING = 0x15
 MSG_OVERDRIVE = 0x16
+MSG_CREW_CALL = 0x17  # optional, allies only; no changes to score or combat rules
 
 MSG_ROOM_STATE = 0x20
 MSG_ROOM_LIST = 0x21
@@ -741,6 +742,7 @@ class PlayerState:
     shield_hold: bool = False
     build: int = 0
     effective_build: int = 0
+    last_crew_at: float = -math.inf
     last_fire_at: float = -math.inf
     hand_wire: Tuple[int, ...] = (0, 0, 0, 0, 0, 0, 32767, 0, 0, 0, 0)
     fire_pulse: int = 0
@@ -1598,6 +1600,8 @@ class ArenaRoom:
         self._event_serial = 0
         self._snapshot_serial = 0
 
+        self.crew_calls = {}  # team -> (serial, sender, expiry)
+        self.crew_seq = 0
         self.players: Dict[str, PlayerState] = {}
         self.orbs: List[EnergyOrb] = []
         self.impacts: List[ImpactEffect] = []
@@ -1942,6 +1946,7 @@ class ArenaRoom:
             self.impacts = self.impacts[-32:]
 
     def start_match(self, countdown: float = DEFAULT_COUNTDOWN_SEC) -> None:
+        self.crew_calls.clear()
         now = time.monotonic()
         self.combat_v4 |= any(p.proto_version >= PROTO_V4 for p in self.players.values())
         self.blue_score = 0
@@ -1986,6 +1991,7 @@ class ArenaRoom:
         )
 
     def reset_match(self) -> None:
+        self.crew_calls.clear()
         now = time.monotonic()
         self.state = STATE_WAITING
         self.paused_from = STATE_WAITING
@@ -3370,7 +3376,7 @@ class ArenaServer:
             MSG_LIST_ROOMS,
             MSG_CLIENT_ANNOUNCE,
             MSG_TRACKING,
-            MSG_OVERDRIVE,
+            MSG_OVERDRIVE, MSG_CREW_CALL,
         ):
             try:
                 body = json.loads(data[1:].decode("utf-8")) if len(data) > 1 else {}
@@ -3390,8 +3396,43 @@ class ArenaServer:
                 self._handle_client_announce(body, addr, now)
             elif msg_type == MSG_TRACKING:
                 self._handle_tracking(body, addr, now)
+            elif msg_type == MSG_CREW_CALL:
+                self._handle_crew_call(body, addr, now)
             elif msg_type == MSG_OVERDRIVE:
                 self._handle_overdrive(body, addr, now)
+
+    def _handle_crew_call(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
+        # Fixed vocabulary, no player-provided text, coordinates or team. Ack refers
+        # to an actually observed request, so two simultaneous asks cannot mean consent.
+        with self.lock:
+            room, p = self._resolve_sender(body.get("id"), addr)
+            if (room is None or p is None or room.state != STATE_PLAYING or p.addr != addr or
+                    p.is_bot or not p.alive or not p.is_online(now) or now - p.last_crew_at < 1.25):
+                return
+            team = p.team
+            peers = [q for q in room.players.values() if q.team == team and not q.is_bot and q.addr and q.is_online(now)]
+            if len(peers) < 2:
+                return
+            prev = room.crew_calls.get(team)
+            kind = body.get("kind")
+            if kind == "ask":
+                if prev and prev[2] > now: return
+                room.crew_seq += 1
+                ref = room.crew_seq
+                room.crew_calls[team] = (ref, p.client_id, now + 4.0)
+            elif kind == "ack":
+                if (not prev or prev[2] <= now or prev[1] == p.client_id or
+                        type(body.get("ref")) is not int or body["ref"] != prev[0]): return
+                ref = prev[0]
+                room.crew_calls.pop(team,None)
+            else: return
+            p.last_crew_at = now
+            room.crew_seq += 1
+            payload = bytes([MSG_CREW_CALL]) + json.dumps(
+                {"room":room.code,"team":team,"serial":room.crew_seq,"kind":kind,"actor":p.client_id,"reference":ref},
+                separators=(",",":")).encode("utf-8")
+            out = [(payload,q.addr) for q in peers]
+        self._dispatch_udp(out)
 
     def _handle_overdrive(self, body: Dict[str, Any], addr: Tuple[str, int], now: float) -> None:
         with self.lock:

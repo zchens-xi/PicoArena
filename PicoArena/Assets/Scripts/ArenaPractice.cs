@@ -204,6 +204,7 @@ namespace PicoArena
             DrainLanInbound(Time.deltaTime, pumpOnly: false);
 
             bool paused = MatchPaused;
+            TickCrew(paused);
             ShowRecoveryMessage(paused,
                 lanSync != null && lanSync.HasRoomTraffic
                     ? "比赛已暂停\n等待设备恢复定位"
@@ -1505,6 +1506,7 @@ namespace PicoArena
             wifiLock = null;
             ClearPveOpponents();
             audioFx?.Dispose();
+            DisposeCrew();
             stage?.Dispose();
         }
 

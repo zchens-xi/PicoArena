@@ -1,0 +1,58 @@
+using System;using System.Collections;using System.IO;using UnityEngine;
+namespace PicoArena {
+public sealed partial class ArenaPractice {
+ [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)] private static void MatchProofInit(){
+    var a=Environment.GetCommandLineArgs();int n=Array.IndexOf(a,"-matchday-qa");if(n<0||n+2>=a.Length)return;
+    var host=UnityEngine.Object.FindObjectOfType<ArenaPractice>();if(host!=null)host.StartCoroutine(host.MatchProof(a[n+1],a[n+2]));
+ }
+ private IEnumerator MatchProof(string dir,string role){
+    yield return null;float end=Time.realtimeSinceStartup+90f;bool wait=false,live=false,ack=false,finished=false,sent=false,seenAsk=false;float at=-1;int received=0;bool sawPoint=false;
+    while(Time.realtimeSinceStartup<end&&!finished){
+      var r=lanSync?.CurrentRoom;
+      if(r!=null&&flowState==FlowState.OnlineRoomWait&&r.players!=null&&r.players.Length>=4&&!wait){
+          yield return null;
+          if(role!="B")SnapMatch(dir,role+"-01-出场",roomWaitRoot.TransformPoint(new Vector3(0f,1.76f,2.60f)),roomWaitRoot.forward,3.1f);
+          wait=true;File.WriteAllText(Path.Combine(dir,role+"-waiting"),"ok");
+      }
+      if(r!=null&&flowState==FlowState.Playing){
+          if(at<0)at=Time.realtimeSinceStartup;
+          if(role=="A"&&!sent&&Time.realtimeSinceStartup-at>.9f){lanSync.SendCrewCall();sent=true;}
+          if(lanSync.HasCrewCall){
+              var c=lanSync.CrewCall;
+              if(received!=c.serial){received=c.serial;Debug.Log("[MatchdayQA] "+role+" "+c.kind+" serial="+c.serial);}
+              if(c.kind=="ask" && c.actor!=lanSync.LocalId && role=="B"&&!seenAsk){
+                 seenAsk=true; yield return new WaitForSeconds(.65f);lanSync.SendCrewCall();
+              }
+              if(c.kind=="ack"&&!ack){ack=true;File.WriteAllText(Path.Combine(dir,role+"-ack"),"ok");
+                 if(role=="A"){yield return new WaitForSeconds(.33f);SnapMatch(dir,role+"-02-队内接应",Vector3.zero,Vector3.zero,0);}
+              }
+          }
+          if(role=="C" && !ack && Time.realtimeSinceStartup-at>2f){
+              if(lanSync.HasCrewCall)throw new Exception("opposing team saw blue message");
+              SnapMatch(dir,"C-02-红方比赛",Vector3.zero,Vector3.zero,0);
+              ack=true;File.WriteAllText(Path.Combine(dir,role+"-opposing-clear"),"ok");
+          }
+          if(role=="C" && lanSync.HasCrewCall)throw new Exception("opposing team saw private call");
+          if(r.blueScore==1 && r.redScore==0 && !sawPoint && phasePoint && phasePoint.gameObject.activeSelf){
+               sawPoint=true;if(role=="C")SnapMatch(dir,"C-04-得分信号",Vector3.zero,Vector3.zero,0);
+               File.WriteAllText(Path.Combine(dir,role+"-point"),"ok");
+          }
+          live=true;
+      }
+      if(r!=null && flowState==FlowState.Summary && crewReceipt && live){yield return null;
+          if(role!="B"){yield return new WaitForSeconds(.34f);SnapMatch(dir,role+"-03-赛果",crewReceipt.TransformPoint(new Vector3(0,1.70f,2.61f)),crewReceipt.forward,3.1f);}
+          File.WriteAllText(Path.Combine(dir,role+"-summary"),"ok");finished=true;
+      }
+      yield return null;
+    }
+    Debug.Log("[MatchdayQA] role="+role+" wait="+wait+" play="+live+" ack="+ack+" summary="+finished);Application.Quit(wait&&live&&ack&&finished&&sawPoint?0:4);
+ }
+ private void SnapMatch(string dir,string file,Vector3 center,Vector3 direction,float distance){
+    var cam=view;var origPos=cam.transform.position;var origRot=cam.transform.rotation;float origFov=cam.fieldOfView;
+    if(distance>0){cam.transform.position=center-direction*distance;cam.transform.rotation=Quaternion.LookRotation(direction,Vector3.up);cam.fieldOfView=42f;}
+    else {cam.fieldOfView=55f;}
+    var tex=new RenderTexture(1320,900,24);var old=cam.targetTexture;var active=RenderTexture.active;
+    cam.targetTexture=tex;cam.Render();RenderTexture.active=tex;var s=new Texture2D(1320,900,TextureFormat.RGB24,false);s.ReadPixels(new Rect(0,0,1320,900),0,0);s.Apply();File.WriteAllBytes(Path.Combine(dir,file+".png"),s.EncodeToPNG());
+    cam.targetTexture=old;RenderTexture.active=active;cam.fieldOfView=origFov;cam.transform.SetPositionAndRotation(origPos,origRot);Destroy(s);tex.Release();Destroy(tex);
+ }
+}}

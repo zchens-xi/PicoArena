@@ -17,6 +17,9 @@ using Debug = UnityEngine.Debug;
 namespace PicoArena
 {
     [Serializable, Preserve]
+    internal sealed class CrewCallDto { public string room,kind,actor; public int team,serial,reference; }
+
+    [Serializable, Preserve]
     internal sealed class RoomRulesDto
     {
         public int maxPetals = 4;
@@ -269,6 +272,32 @@ namespace PicoArena
         internal const byte MsgClientAnnounce = 0x14;
         internal const byte MsgTracking = 0x15;
         private const byte MsgOverdrive = 0x16;
+        internal const byte MsgCrewCall = 0x17;
+        internal CrewCallDto CrewCall { get; private set; }
+        internal float CrewCallUntil { get; private set; }
+        private int crewLastSerial;
+        private string crewRoom = "";
+        internal bool HasCrewCall => CrewCall != null && Time.unscaledTime < CrewCallUntil && CurrentRoom != null
+            && CrewCall.room == CurrentRoom.code && CurrentRoom.state == "PLAYING" && CrewCall.team == LocalTeam;
+        internal void SendCrewCall()
+        {
+            if (!InRoom || !HasRoomTraffic || CurrentRoom.state != "PLAYING") return;
+            bool answer = HasCrewCall && CrewCall.kind == "ask" && CrewCall.actor != LocalId;
+            string op = answer ? "ack" : "ask"; int id = answer ? CrewCall.reference : 0;
+            SendJsonControl(MsgCrewCall, "{\"id\":\"" + EscapeJson(LocalId) + "\",\"kind\":\"" + op + "\",\"ref\":" + id + "}");
+        }
+        private void ReadCrewCall(string json, float now)
+        {
+            if (!InRoom || CurrentRoom.state != "PLAYING") return;
+            CrewCallDto call;
+            try { call = JsonUtility.FromJson<CrewCallDto>(json); }
+            catch (ArgumentException) { return; }
+            if (call == null || call.room != CurrentRoom.code || call.team != LocalTeam || call.reference <= 0 ||
+                (call.kind != "ask" && call.kind != "ack")) return;
+            if (crewRoom != call.room) { crewLastSerial = 0; crewRoom = call.room; }
+            if (call.serial <= crewLastSerial) return;
+            crewLastSerial = call.serial; CrewCall = call; CrewCallUntil = now + (call.kind == "ask" ? 3.8f : 2f);
+        }
         private const byte MsgRoomState = 0x20;
         private const byte MsgRoomList = 0x21;
         private const byte MsgKicked = 0x22;
@@ -928,6 +957,7 @@ namespace PicoArena
 
         internal void LeaveRoom()
         {
+            CrewCall = null; crewRoom = ""; crewLastSerial = 0;
             RoomError = "";
             pendingRoomCode = null;
             pendingDirectorJoinId = null;
@@ -1355,7 +1385,7 @@ namespace PicoArena
                     continue;
 
                 IPEndPoint curSrv = serverEndPoint;
-                if (curSrv == null && buf[0] == MsgDirectorJoin)
+                if (curSrv == null && (buf[0] == MsgDirectorJoin || buf[0] == MsgCrewCall))
                     continue;
                 if (curSrv == null && !serverPinned)
                 {
@@ -1381,7 +1411,7 @@ namespace PicoArena
                         fpvTargetFps = buf[2];
                         Volatile.Write(ref fpvDemandUpdatedMonoSec, monoNow);
                     }
-                    else if ((type == MsgRoomState || type == MsgDirectorJoin) && n > 1)
+                    else if ((type == MsgRoomState || type == MsgDirectorJoin || (type == MsgCrewCall && n < 384)) && n > 1)
                     {
                         inboundControls.Enqueue(new InboundControl
                         {
@@ -1785,7 +1815,8 @@ namespace PicoArena
             int budget = 64;
             while (budget-- > 0 && inboundControls.TryDequeue(out InboundControl ctrl))
             {
-                if (ctrl.Type == MsgRoomState)
+                if (ctrl.Type == MsgCrewCall && monoNow - ctrl.MonoSec < 1.0) ReadCrewCall(ctrl.Json, now);
+                else if (ctrl.Type == MsgRoomState)
                     HandleRoomState(ctrl.Json, now);
                 else if (ctrl.Type == MsgRoomList)
                     HandleRoomList(ctrl.Json);

@@ -142,6 +142,7 @@ namespace PicoArena
         }
 
         private TextMesh scoreboard;
+        private readonly GameObject legacyScoreBacking;
         private TextMesh callout;
         private readonly GameObject calloutBacking;
         private string scoreLabel;
@@ -274,7 +275,7 @@ namespace PicoArena
                 hudHolder.SetParent(root, false);
                 hudHolder.localPosition = Vector3.zero;
 
-                TacticalPanel(hudHolder, new Vector3(0f, 2.13f, 2.38f), new Vector3(1.62f, 0.26f, 0.025f), prismBlue);
+                legacyScoreBacking = TacticalPanel(hudHolder, new Vector3(0f, 2.13f, 2.38f), new Vector3(1.62f, 0.26f, 0.025f), prismBlue);
                 var notice = TacticalPanel(hudHolder, new Vector3(0f, 1.86f, 2.34f), new Vector3(1.46f, 0.16f, 0.024f), prismBlue);
                 scoreboard = Label("0 分", new Vector3(0f, 2.15f, 2.34f), 0.165f, Cyan, hudHolder);
                 callout = Label("", new Vector3(0f, 1.86f, 2.29f), 0.145f, Titanium, hudHolder);
@@ -301,6 +302,16 @@ namespace PicoArena
             float t = Mathf.Clamp01(Time.deltaTime * 5.5f);
             hudHolder.localPosition = Vector3.Lerp(hudHolder.localPosition, targetPos, t);
             hudHolder.localRotation = Quaternion.Slerp(hudHolder.localRotation, targetRot, t);
+        }
+
+        // The multiplayer world ribbon replaces only the old scoreboard. Leave
+        // tracking / recovery notices, shield FX and system callouts independent.
+        internal void SetMatchdayScoreVisible(bool replaced)
+        {
+            if (legacyScoreBacking && legacyScoreBacking.activeSelf == replaced)
+                legacyScoreBacking.SetActive(!replaced);
+            if (scoreboard && scoreboard.gameObject.activeSelf == replaced)
+                scoreboard.gameObject.SetActive(!replaced);
         }
 
         internal void SetScore(int score, int seconds, int streak, float feedback,
@@ -455,16 +466,25 @@ namespace PicoArena
                 avatar.localPosition = -feet * scale;
             }
 
-            var armor = AddArmorFins(body, 1.36f, true);
-            body.gameObject.AddComponent<PrismArmorPose>().Initialize(armor);
-            CreateMeshObject(body, "Obsidian visor chassis", prismPanel, new Vector3(0f, 1.53f, 0.21f),
-                new Vector3(0.225f, 0.061f, 0.047f), prismInk);
-            CreateMeshObject(body, "Enemy visor blade", prismFin, new Vector3(0f, 1.534f, 0.241f),
-                new Vector3(0.181f, 0.034f, 0.035f), prismRed);
+            // A rig mismatch falls back to the unmodified original training appearance.
+            bool fitted = RiftRunnerSuit.TryFit(body, model);
+            if (!fitted)
+            {
+                var armor = AddArmorFins(body, 1.36f, true);
+                body.gameObject.AddComponent<PrismArmorPose>().Initialize(armor);
+                CreateMeshObject(body, "Obsidian visor chassis", prismPanel, new Vector3(0f, 1.53f, 0.21f),
+                    new Vector3(0.225f, 0.061f, 0.047f), prismInk);
+                CreateMeshObject(body, "Enemy visor blade", prismFin, new Vector3(0f, 1.534f, 0.241f),
+                    new Vector3(0.181f, 0.034f, 0.035f), prismRed);
+            }
             var coreObj = CreateMeshObject(body, "Reactor Core", reactorCoreMesh, new Vector3(0f, 1.12f, 0.25f),
                 new Vector3(0.17f, 0.17f, 0.11f), practiceAccent);
-            Shape(coreObj.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.25f, EnemyHalo);
+            if (!fitted)
+                Shape(coreObj.transform, PrimitiveType.Sphere, Vector3.zero, Vector3.one * 2.25f, EnemyHalo);
             coreRenderer = coreObj.GetComponent<MeshRenderer>();
+            // Keep the exact gameplay transform and SetActive timing. The custom skin
+            // owns the visible charge cue; the legacy oversized crystal would obscure it.
+            if (fitted) coreRenderer.enabled = false;
             return body;
         }
 
