@@ -317,6 +317,32 @@ namespace PicoArena.Tests.EditMode
         }
 
         [Test]
+        public void DiscoveryReportsWrongBuildAndStillAcceptsMatchingBeacon()
+        {
+            using var sender = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            using var sync = new ArenaLanSync("PC", "DiscoveryTest");
+            int port = ((IPEndPoint)sender.Client.LocalEndPoint).Port;
+            void AdvertiseUntil(string hash, Func<bool> accepted)
+            {
+                byte[] packet = Encoding.UTF8.GetBytes($"PICO_SRV_HASH|{port}|8765||{hash}");
+                for (int i = 0; i < 50 && !accepted(); i++)
+                {
+                    sender.Send(packet, packet.Length, new IPEndPoint(IPAddress.Loopback, ArenaLanSync.DiscoveryPort));
+                    Thread.Sleep(10);
+                    sync.PollInbound(Time.unscaledTime);
+                }
+                Assert.IsTrue(accepted());
+            }
+
+            string wrong = new string(ArenaBuildHash.Value[0] == 'a' ? 'b' : 'a', 64);
+            AdvertiseUntil(wrong, () => sync.VersionNotice.Contains(wrong.Substring(0, 8)));
+            Assert.IsFalse(sync.HasServer);
+            StringAssert.Contains(ArenaBuildHash.Value.Substring(0, 8), sync.VersionNotice);
+            AdvertiseUntil(ArenaBuildHash.Value, () => sync.HasServer && sync.VersionNotice == "");
+            Assert.AreEqual(port, sync.ServerUdpPortActual);
+        }
+
+        [Test]
         public void BackgroundUdpReceiver_HandlesPongFpvCtrlPoseBatchAndTimestampedFire()
         {
             using (var mockSrv = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))

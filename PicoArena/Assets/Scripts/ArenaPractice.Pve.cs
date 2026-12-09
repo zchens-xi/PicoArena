@@ -184,7 +184,7 @@ namespace PicoArena
             stage.Shape(holder, PrimitiveType.Cylinder, new Vector3(0f, 0.42f, 0f), new Vector3(0.032f, 0.42f, 0.032f), stage.ShieldSurface);
             stage.Shape(holder, PrimitiveType.Sphere, new Vector3(0f, 0.86f, 0f), Vector3.one * 0.11f, stage.VrAccent);
 
-            placementReticleLabel = CreateWorldLabel(holder, "落点预览\n按左手 X 放置", new Vector3(0f, 1.12f, 0f), 0.115f, PracticeStage.Cyan);
+            placementReticleLabel = CreateWorldLabel(holder, $"落点预览\n按{PracticePlaceKey} 放置", new Vector3(0f, 1.12f, 0f), 0.115f, PracticeStage.Cyan);
 
             placementReticle = holder;
             placementReticle.gameObject.SetActive(false);
@@ -230,7 +230,7 @@ namespace PicoArena
             if (anchorOriginBeacon)
                 anchorOriginBeacon.gameObject.SetActive(true);
             RefreshPracticeSetupPanel();
-            ShowCallout("请瞄准地面 · 按左手 X 放置假人 (0/3) · 按右手 B 开始训练", PracticeStage.Cyan, 5.0f);
+            ShowCallout($"请瞄准地面 · 按{PracticePlaceKey} 放置假人 (0/3) · 按{PracticeStartKey} 开始训练", PracticeStage.Cyan, 5.0f);
         }
 
         internal void AdjustPracticeDummyHp(int delta)
@@ -294,7 +294,7 @@ namespace PicoArena
             audioFx?.PlayDodge();
             SendHaptic(XRNode.LeftHand, 0.30f, 0.05f);
             RefreshPracticeSetupPanel();
-            ShowPracticePlacementNotice("已清空全部假人 (0/3) · 按左手 X 重新放置", PracticeStage.Amber, 2.5f);
+            ShowPracticePlacementNotice($"已清空全部假人 (0/3) · 按{PracticePlaceKey} 重新放置", PracticeStage.Amber, 2.5f);
         }
 
         private void RequestStartPracticeCombat()
@@ -306,7 +306,7 @@ namespace PicoArena
             {
                 audioFx?.PlayDamaged();
                 SendHaptic(XRNode.LeftHand, 0.45f, 0.08f);
-                ShowPracticePlacementNotice("请先瞄准地面，按左手 X 放置至少 1 个假人！", PracticeStage.Crimson, 2.8f);
+                ShowPracticePlacementNotice($"请先瞄准地面，按{PracticePlaceKey} 放置至少 1 个假人！", PracticeStage.Crimson, 2.8f);
                 return;
             }
 
@@ -379,7 +379,7 @@ namespace PicoArena
                 {
                     placementReticleLabel.text = overlapping
                         ? "与已有假人过近\n请换个位置"
-                        : $"落点 {aimDistance:0.0} 米 (+{practiceExtraDistance}米)\n按左手 X 放置";
+                        : $"落点 {aimDistance:0.0} 米 (+{practiceExtraDistance}米)\n按{PracticePlaceKey} 放置";
                     placementReticleLabel.color = overlapping ? PracticeStage.Crimson : PracticeStage.Cyan;
                     placementReticleLabel.transform.rotation = ArenaSpace.SafeLookRotation(
                         placementReticleLabel.transform.position - view.transform.position,
@@ -394,7 +394,7 @@ namespace PicoArena
                 Color statusColor;
                 if (PlacedDummyCount >= MaxPracticeDummies)
                 {
-                    statusText = "最多放置 3 个假人，按右手 B 开始";
+                    statusText = $"最多放置 3 个假人，按{PracticeStartKey} 开始";
                     statusColor = PracticeStage.Gold;
                 }
                 else if (overlapping)
@@ -409,7 +409,7 @@ namespace PicoArena
                 }
                 else
                 {
-                    statusText = "右手向下瞄准地面 · 按左手 X 放置";
+                    statusText = $"{PracticeAimHint} · 按{PracticePlaceKey} 放置";
                     statusColor = PracticeStage.Amber;
                 }
                 if (practiceNoticeLabel.text != statusText)
@@ -439,13 +439,13 @@ namespace PicoArena
                 {
                     audioFx?.PlayDamaged();
                     SendHaptic(XRNode.LeftHand, 0.35f, 0.06f);
-                    ShowPracticePlacementNotice("最多放置 3 个假人，按右手 B 开始", PracticeStage.Amber, 2.8f);
+                    ShowPracticePlacementNotice($"最多放置 3 个假人，按{PracticeStartKey} 开始", PracticeStage.Amber, 2.8f);
                 }
                 else if (!floorValid)
                 {
                     audioFx?.PlayDamaged();
                     SendHaptic(XRNode.LeftHand, 0.35f, 0.06f);
-                    ShowPracticePlacementNotice("右手向下瞄准地面", PracticeStage.Amber, 2.4f);
+                    ShowPracticePlacementNotice($"{PracticeAimHint}", PracticeStage.Amber, 2.4f);
                 }
                 else if (overlapping)
                 {
@@ -464,8 +464,8 @@ namespace PicoArena
                     RefreshPracticeSetupPanel();
 
                     string msg = PlacedDummyCount >= MaxPracticeDummies
-                        ? $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · 按右手 B 开始训练"
-                        : $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · 左手 X 续放 · 右手 B 开始";
+                        ? $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · 按{PracticeStartKey} 开始训练"
+                        : $"假人已锁定地面 ({PlacedDummyCount}/{MaxPracticeDummies}) · {PracticePlaceKey} 续放 · {PracticeStartKey} 开始";
                     ShowPracticePlacementNotice(msg, PracticeStage.Cyan, 3.0f);
                 }
             }

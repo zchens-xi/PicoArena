@@ -3156,8 +3156,20 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(status, 200)
         first = json.loads(raw)["anchorId"]
         self.assertTrue(first.startswith("manual:"))
+        blue.tracking(first, True, publish=False)
+        red.tracking(first, True, publish=False)
+        self.wait_state(code, lambda s: s["canStart"])
         status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "manual"})
         self.assertEqual(status, 200)
+        repeated = json.loads(raw)
+        self.assertEqual(repeated["anchorId"], first)
+        self.assertTrue(repeated["canStart"])
+
+        restart = {"mode": "restartManual", "expectedAnchorId": first}
+        status, _, raw = self.http_req("POST", base + "/anchor", restart)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(raw)["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/anchor", restart)[0], 409)
         current = json.loads(raw)["anchorId"]
         self.assertNotEqual(current, first)
 

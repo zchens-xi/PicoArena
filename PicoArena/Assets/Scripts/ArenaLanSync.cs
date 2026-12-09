@@ -420,6 +420,10 @@ namespace PicoArena
         private uint nextPingSeq = 1;
         private bool roomStateDirty;
         private bool roomListDirty;
+        private string incompatibleHash;
+        private string displayedIncompatibleHash;
+        private float incompatibleSeenAt;
+        internal string VersionNotice { get; private set; } = "";
         private string pendingRoomCode;
         private int pendingTeam = -1;
         private bool pendingJoinManual;
@@ -610,6 +614,7 @@ namespace PicoArena
             ApplyPendingHttpFallback(now);
             DrainDiscoveryQueue(now);
             DrainGameQueues(now, monoNow);
+            UpdateVersionNotice(now);
             MaybeStartHttpDiscoveryFallback(now);
 
             // Auto-expire FPV demand if server stops refreshing it (e.g., server restarted or network lost)
@@ -878,7 +883,7 @@ namespace PicoArena
                 if (string.IsNullOrEmpty(json))
                     return null;
                 var info = JsonUtility.FromJson<ServerInfoDto>(json);
-                return info != null && ArenaBuildHash.Matches(info.buildHash) ? info : null;
+                return info;
             }
             catch
             {
@@ -1674,6 +1679,13 @@ namespace PicoArena
             if (info == null || string.IsNullOrEmpty(host))
                 return;
 
+            if (!ArenaBuildHash.Matches(info.buildHash))
+            {
+                if (!serverPinned && !InRoom)
+                    RecordIncompatibleBuild(info.buildHash, now);
+                return;
+            }
+
             if (!serverPinned && !InRoom &&
                 (serverEndPoint == null || (now - lastBeaconTime > ServerSilenceTimeout && now - lastServerPacketTime > ServerSilenceTimeout)))
             {
@@ -1722,19 +1734,24 @@ namespace PicoArena
                         ? new[] { 8765, 8766, 8767, 8768 }
                         : new[] { basePort, 8765, 8766 };
 
+                    ServerInfoDto candidate = null;
                     foreach (int port in candidatePorts)
                     {
                         if (disposed)
                             return;
                         ServerInfoDto info = await FetchServerInfoAsync("127.0.0.1", port).ConfigureAwait(false);
-                        if (info != null && info.udpPort > 0)
+                        if (info == null || info.udpPort <= 0 || string.IsNullOrEmpty(info.buildHash))
+                            continue;
+                        candidate = info;
+                        if (ArenaBuildHash.Matches(info.buildHash))
+                            break;
+                    }
+                    if (candidate != null)
+                    {
+                        lock (httpFallbackLock)
                         {
-                            lock (httpFallbackLock)
-                            {
-                                pendingFallbackInfo = info;
-                                pendingFallbackHost = "127.0.0.1";
-                            }
-                            return;
+                            pendingFallbackInfo = candidate;
+                            pendingFallbackHost = "127.0.0.1";
                         }
                     }
                 }
@@ -1745,6 +1762,29 @@ namespace PicoArena
             });
         }
 
+        private void RecordIncompatibleBuild(string hash, float now)
+        {
+            if (hash == null || hash.Length != 64)
+                return;
+            foreach (char c in hash)
+                if (!Uri.IsHexDigit(c)) return;
+
+            incompatibleSeenAt = now;
+            incompatibleHash = hash;
+        }
+
+        private void UpdateVersionNotice(float now)
+        {
+            if (IsConnected || InRoom || now - incompatibleSeenAt > ServerSilenceTimeout)
+                incompatibleHash = null;
+            if (displayedIncompatibleHash == incompatibleHash) return;
+            displayedIncompatibleHash = incompatibleHash;
+            string local = ArenaBuildHash.Header == null ? "未知" : ArenaBuildHash.Value.Substring(0, 8);
+            VersionNotice = incompatibleHash == null ? ""
+                : $"已找到服务器，版本不匹配\n本机 {local} · 服务端 {incompatibleHash.Substring(0, 8)}";
+            roomListDirty = true;
+        }
+
         private void DrainDiscoveryQueue(float now)
         {
             int budget = 64;
@@ -1753,7 +1793,7 @@ namespace PicoArena
                 try
                 {
                     string[] parts = beacon.Text.Substring(ServerBeaconPrefix.Length).Split('|');
-                    if (parts.Length != 4 || !ArenaBuildHash.Matches(parts[3]))
+                    if (parts.Length != 4)
                         continue;
                     if (!int.TryParse(parts[0], out int udpPort) || udpPort <= 0)
                         udpPort = ServerUdpPort;
@@ -1763,6 +1803,13 @@ namespace PicoArena
                     bool sameEndpoint = cur != null &&
                         cur.Address.Equals(beacon.Address) &&
                         cur.Port == udpPort;
+
+                    if (!ArenaBuildHash.Matches(parts[3]))
+                    {
+                        if (!serverPinned || sameEndpoint)
+                            RecordIncompatibleBuild(parts[3], now);
+                        continue;
+                    }
 
                     if (serverPinned)
                     {

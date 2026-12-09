@@ -838,6 +838,11 @@ namespace PicoArena
                 EnterDirectorMonitor);
         }
 
+        private string PracticePlaceKey => isDesktop ? "X" : "左手 X";
+        private string PracticeClearKey => isDesktop ? "C" : "左手 Y";
+        private string PracticeStartKey => isDesktop ? "B" : "右手 B";
+        private string PracticeAimHint => isDesktop ? "鼠标瞄准地面" : "右手向下瞄准地面";
+
         private void BuildPracticeSetupPanel()
         {
             if (practiceSetupRoot)
@@ -850,7 +855,7 @@ namespace PicoArena
             CreateWorldLabel(practiceSetupRoot, "单人训练 · 操控与配置", new Vector3(0f, 2.46f, 0.02f), 0.135f, PracticeStage.Cyan);
 
             practiceGuideLabel = CreateWorldLabel(practiceSetupRoot, "", new Vector3(0f, 2.08f, 0.02f), 0.078f, Color.white);
-            practiceNoticeLabel = CreateWorldLabel(practiceSetupRoot, "右手向下瞄准地面 · 按左手 X 放置", new Vector3(0f, 1.72f, 0.02f), 0.080f, PracticeStage.Amber);
+            practiceNoticeLabel = CreateWorldLabel(practiceSetupRoot, $"{PracticeAimHint} · 按{PracticePlaceKey}放置", new Vector3(0f, 1.72f, 0.02f), 0.080f, PracticeStage.Amber);
 
             // AI HP Configuration row
             practiceHpLabel = CreateWorldLabel(practiceSetupRoot, "AI 假人血量：4 格", new Vector3(0f, 1.48f, 0.02f), 0.098f, PracticeStage.Gold);
@@ -878,9 +883,9 @@ namespace PicoArena
             practiceSetupButtons.Add(practiceDistBtn);
 
             // Bottom Action Row
-            practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "清空假人\n(左手Y)", new Vector3(-0.58f, 0.34f, 0f), 0.145f,
+            practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, $"清空假人\n({PracticeClearKey})", new Vector3(-0.58f, 0.34f, 0f), 0.145f,
                 stage.PetalMat, PracticeStage.Amber, ClearPlacedPracticeDummies));
-            practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "开始训练\n(右手B)", new Vector3(0f, 0.34f, 0f), 0.175f,
+            practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, $"开始训练\n({PracticeStartKey})", new Vector3(0f, 0.34f, 0f), 0.175f,
                 stage.ChargedPulse, PracticeStage.Gold, RequestStartPracticeCombat));
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "返回菜单", new Vector3(0.58f, 0.34f, 0f), 0.145f,
                 stage.VrWall, PracticeStage.Cyan, EnterModeSelect));
@@ -896,11 +901,11 @@ namespace PicoArena
             if (practiceGuideLabel)
             {
                 practiceGuideLabel.text =
-                    $"【手柄按键提醒】\n" +
-                    $"左手 X ：瞄准地面放置假人（已放 {PlacedDummyCount}/{MaxPracticeDummies}）\n" +
-                    $"左手 Y ：清空全部已放置假人\n" +
-                    $"右手 B ：明确开始倒计时训练\n" +
-                    $"左手扳机：能量护盾 · 右手扳机：点选按钮/射击";
+                    (isDesktop ? "【键鼠操作】\n" : "【手柄操作】\n") +
+                    $"{PracticePlaceKey}：瞄准地面放置假人（已放 {PlacedDummyCount}/{MaxPracticeDummies}）\n" +
+                    $"{PracticeClearKey}：清空全部已放置假人\n" +
+                    $"{PracticeStartKey}：开始倒计时训练\n" +
+                    (isDesktop ? "左键点选 · 按住右键转动视角" : "左手扳机：能量护盾 · 右手扳机：点选按钮/射击");
             }
 
             if (practiceHpLabel)
@@ -970,6 +975,7 @@ namespace PicoArena
             string address = directorMonitor.ServerAddress;
             bool connected = directorMonitor.HasRecentRoomList;
             directorConnectionLabel.text = connected ? $"服务器 {address}  ·  {directorMonitor.Rooms.Count} 个房间"
+                : !string.IsNullOrEmpty(lanSync?.VersionNotice) ? lanSync.VersionNotice
                 : string.IsNullOrEmpty(address) ? "正在搜索局域网服务器…" : $"正在连接 {address}…";
             directorConnectionLabel.color = connected ? PracticeStage.Cyan : PracticeStage.Amber;
             directorWebButton.Body.gameObject.SetActive(!string.IsNullOrEmpty(address));
@@ -1081,7 +1087,12 @@ namespace PicoArena
 
             if (roomBrowseStatus)
             {
-                if (lanSync != null && !string.IsNullOrEmpty(lanSync.RoomError))
+                if (!string.IsNullOrEmpty(lanSync?.VersionNotice))
+                {
+                    roomBrowseStatus.text = lanSync.VersionNotice;
+                    roomBrowseStatus.color = PracticeStage.Amber;
+                }
+                else if (lanSync != null && !string.IsNullOrEmpty(lanSync.RoomError))
                 {
                     roomBrowseStatus.text = $"加入失败：{lanSync.RoomError}";
                     roomBrowseStatus.color = PracticeStage.Crimson;
@@ -1101,6 +1112,8 @@ namespace PicoArena
                 if (dynamicRoomButtons[i].Body) Destroy(dynamicRoomButtons[i].Body.gameObject);
             dynamicRoomButtons.Clear();
 
+            if (!string.IsNullOrEmpty(lanSync?.VersionNotice))
+                return;
             if (lanSync == null || lanSync.DiscoveredRooms.Count == 0)
             {
                 AddDynamicRoomButton(roomCardsRoot, "暂无开放房间\n请在PC云控台创建", new Vector3(-0.98f, 1.50f, 2.45f), 0.36f,

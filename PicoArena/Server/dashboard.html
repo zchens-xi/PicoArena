@@ -905,9 +905,10 @@
           <span class="tag" id="sidebarStateTag">等待连接</span>
         </div>
         <div class="match-actions">
-          <button class="btn btn-start" id="btnStartMatch">开始比赛</button>
+          <button class="btn btn-start" id="btnStartMatch" disabled aria-describedby="startReadiness">开始比赛</button>
           <button class="btn btn-reset" id="btnResetMatch">重置比赛</button>
         </div>
+        <p id="startReadiness" role="status" hidden></p>
         <div id="botRosterTools" class="demo-bar" aria-label="候场 AI 补位" hidden>
           <button class="btn btn-gold btn-xs" type="button" data-bot-action="fill">AI 补满 3v3</button>
           <button class="btn btn-xs" type="button" data-bot-action="clear">清空 AI</button>
@@ -1009,7 +1010,8 @@
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
               <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
               <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
-              <button class="btn btn-xs" id="btnSetManualAlignment" type="button">手柄双点校准</button>
+              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄双点校准</button>
+              <button class="btn btn-xs" id="btnRestartManual" type="button" hidden>全员重新校准…</button>
             </div>
           </section>
 
@@ -3406,22 +3408,46 @@
   async function withBusy(btn, fn) {
     if (!btn || btn.disabled) return;
     btn.disabled = true;
+    btn.dataset.busy = "true";
     try {
       await fn();
     } finally {
+      delete btn.dataset.busy;
       syncControlsEnabled(Boolean(activeCode));
     }
   }
 
   function syncControlsEnabled(hasRoom) {
     const ids = [
-      "btnStartMatch", "btnResetMatch", "btnDemoOne",
+      "btnResetMatch", "btnDemoOne",
       "btnDemoFull", "btnClearDemo", "btnApplyRules", "btnDeleteRoom", "roomCodePill",
     ];
     for (const id of ids) {
       const b = $(id);
       if (b) b.disabled = !hasRoom;
     }
+    const snap = hasRoom && roomState?.code === activeCode ? roomState : null;
+    const canBegin = snap?.state === "WAITING" || snap?.state === "SUMMARY";
+    const start = $("btnStartMatch");
+    start.disabled = !canBegin || !snap.canStart || start.dataset.busy === "true";
+    const hint = $("startReadiness");
+    const pending = canBegin && !snap.canStart;
+    hint.hidden = !pending;
+    if (pending) {
+      const missing = snap.players.filter(p => p.device === "PICO" && !p.isBot && !p.located);
+      hint.textContent = missing.length
+        ? `还差 ${missing.length} 台头显完成校准：${missing.map(p => p.name || p.id).join("、")}`
+        : snap.players.some(p => !p.online && !p.isBot)
+          ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
+          : "请先设置场地校准方式，等待设备就绪";
+    }
+    const manual = snap?.anchorId?.startsWith("manual:");
+    const enable = $("btnSetManualAlignment");
+    enable.disabled = snap?.state !== "WAITING" || manual || enable.dataset.busy === "true";
+    enable.textContent = manual ? "手柄双点校准已启用" : "启用手柄双点校准";
+    const restart = $("btnRestartManual");
+    restart.hidden = !manual || snap.state !== "WAITING";
+    restart.disabled = restart.hidden || restart.dataset.busy === "true";
   }
 
   function getDeviceInfo(id) {
@@ -4698,7 +4724,6 @@
     const setBtn = $("btnSetMarkerAnchor");
     const clrBtn = $("btnClearAnchor");
     if (lbeBtn) lbeBtn.disabled = !isWaiting;
-    $("btnSetManualAlignment").disabled = !isWaiting;
     if (setBtn) setBtn.disabled = !isWaiting;
     if (clrBtn) clrBtn.disabled = !isWaiting || !anchorId;
 
@@ -5213,53 +5238,39 @@
       if (link) link.href = `/marker-print?id=${encodeURIComponent(String(mid))}`;
     });
   }
-  $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), async () => {
-    if (!activeCode) return;
-    try {
-      const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { mode: "manual" });
-      onStateUpdate(updated);
-      showToast("已启用手柄双点校准，请所有选手重新对齐");
-    } catch (err) {
-      showToast(`启用手柄双点校准失败: ${err.message}`);
+  async function changeRoomCalibration(body, changesAnchor, success) {
+    const snap = roomState;
+    if (!snap || snap.code !== activeCode || snap.state !== "WAITING") return;
+    const restarting = body.mode === "restartManual";
+    if (restarting && !snap.anchorId.startsWith("manual:")) return;
+    if (restarting || (snap.anchorId && changesAnchor)) {
+      const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
+      const effect = restarting ? "每位选手都要重新确认 A、B 两点" : "当前校准将被替换，选手需要重新对齐";
+      if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。${effect}。确定继续？`)) return;
     }
+    try {
+      const updated = await api("POST", `/api/rooms/${encodeURIComponent(snap.code)}/anchor`, {
+        ...body, expectedAnchorId: snap.anchorId
+      });
+      onStateUpdate(updated);
+      showToast(success);
+    } catch (err) {
+      showToast(`更新场地校准失败：${err.message}`);
+    }
+  }
+
+  $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), () =>
+    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄双点校准已启用")));
+  $("btnRestartManual").addEventListener("click", () => withBusy($("btnRestartManual"), () =>
+    changeRoomCalibration({ mode: "restartManual" }, true, "已开始全员重新校准")));
+  $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), () =>
+    changeRoomCalibration({ anchorId: "lbe:origin" }, roomState?.anchorId !== "lbe:origin", "已启用企业版大空间直连")));
+  $("btnSetMarkerAnchor").addEventListener("click", () => withBusy($("btnSetMarkerAnchor"), () => {
+    const mid = Number($("calibMarkerIdSelect").value);
+    return changeRoomCalibration({ markerId: mid }, roomState?.anchorId !== `marker:${mid}`, `已锁定离线标定码 #${mid}`);
   }));
-  if ($("btnSetLbeOrigin")) {
-    $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), async () => {
-      if (!activeCode) return;
-      try {
-        const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { anchorId: "lbe:origin" });
-        onStateUpdate(updated);
-        showToast("已启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码");
-      } catch (err) {
-        showToast(`启用大空间直连失败: ${err.message}`);
-      }
-    }));
-  }
-  if ($("btnSetMarkerAnchor")) {
-    $("btnSetMarkerAnchor").addEventListener("click", () => withBusy($("btnSetMarkerAnchor"), async () => {
-      if (!activeCode) return;
-      const mid = Number($("calibMarkerIdSelect")?.value || 0);
-      try {
-        const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { markerId: mid });
-        onStateUpdate(updated);
-        showToast(`已锁定离线标定码 #${mid}（免外网/免 App ID）`);
-      } catch (err) {
-        showToast(`设置标定码失败: ${err.message}`);
-      }
-    }));
-  }
-  if ($("btnClearAnchor")) {
-    $("btnClearAnchor").addEventListener("click", () => withBusy($("btnClearAnchor"), async () => {
-      if (!activeCode) return;
-      try {
-        const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { anchorId: "" });
-        onStateUpdate(updated);
-        showToast("已清除绑定，请让每台 PICO 扫同一张 ArUco 纸");
-      } catch (err) {
-        showToast(`清除失败: ${err.message}`);
-      }
-    }));
-  }
+  $("btnClearAnchor").addEventListener("click", () => withBusy($("btnClearAnchor"), () =>
+    changeRoomCalibration({ anchorId: "" }, true, "已清除绑定，请让每台 PICO 扫同一张 ArUco 纸")));
 
   $("btnDeleteRoom").addEventListener("click", () => withBusy($("btnDeleteRoom"), async () => {
     if (!activeCode) return;

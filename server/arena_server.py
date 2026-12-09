@@ -5668,10 +5668,17 @@ class ArenaServer:
                         elif action == "anchor":
                             if room.state != STATE_WAITING:
                                 err_resp = ({"error": "仅可在等待开赛阶段修改场地锚点/标定码"}, HTTPStatus.CONFLICT)
+                            elif "expectedAnchorId" in body and body["expectedAnchorId"] != room.anchor_id:
+                                err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
                             else:
                                 raw_anchor: Any = body.get("anchorId")
-                                if raw_anchor is None and body.get("mode") == "manual":
-                                    raw_anchor = f"manual:{uuid.uuid4().hex}"
+                                if body.get("mode") == "restartManual":
+                                    if not room.anchor_id.startswith("manual:") or body.get("expectedAnchorId") != room.anchor_id:
+                                        err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
+                                    else:
+                                        raw_anchor = f"manual:{uuid.uuid4().hex}"
+                                elif raw_anchor is None and body.get("mode") == "manual":
+                                    raw_anchor = room.anchor_id if room.anchor_id.startswith("manual:") else f"manual:{uuid.uuid4().hex}"
                                 if raw_anchor is None and str(body.get("mode") or "").strip().lower() in ("lbe", "lbe:origin"):
                                     raw_anchor = LBE_ORIGIN_ANCHOR_ID
                                 if raw_anchor is None and "markerId" in body and body["markerId"] is not None:
@@ -5684,6 +5691,8 @@ class ArenaServer:
                                     norm_anchor = normalize_anchor_id(raw_anchor)
                                     if norm_anchor is None:
                                         err_resp = ({"error": "Invalid anchorId (expected 'lbe:origin', 'marker:<id>', UUID, or empty)"}, HTTPStatus.BAD_REQUEST)
+                                    elif norm_anchor == room.anchor_id and norm_anchor.startswith("manual:"):
+                                        snap = room.to_spectator_state(now, fpv_meta_fn=None)
                                     else:
                                         if room.anchor_id != norm_anchor:
                                             for participant in room.players.values():
