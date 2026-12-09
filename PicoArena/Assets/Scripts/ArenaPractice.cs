@@ -111,6 +111,8 @@ namespace PicoArena
                 return;
             }
             probe.CombatActiveProvider = () => flowState == FlowState.Countdown || flowState == FlowState.Playing;
+            probe.PracticeTrackingAllowed = () => selectedMode != ArenaMode.LanDuel;
+            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup || flowState == FlowState.OnlineRoomWait;
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
@@ -394,6 +396,12 @@ namespace PicoArena
             if (!focused || !headTracked)
                 return false;
 
+            // Menus follow the viewer and can open before the arena has a shared origin.
+            if (flowState == FlowState.Title || flowState == FlowState.ModeSelect
+                || flowState == FlowState.OnlineRoomBrowse || flowState == FlowState.OnlineRoomWait
+                || flowState == FlowState.DirectorMonitor)
+                return true;
+
             bool hasRoomAnchor = selectedMode == ArenaMode.LanDuel
                 && lanSync != null
                 && lanSync.CurrentRoom != null
@@ -406,7 +414,7 @@ namespace PicoArena
                 return true;
             }
 
-            return probe.AnchorLocated;
+            return probe.AnchorLocated || (selectedMode != ArenaMode.LanDuel && probe.PracticeTrackingLocated);
         }
 
         private bool UpdateTrackingReadiness()
@@ -641,20 +649,13 @@ namespace PicoArena
             bool leftPress = leftTracked && (
                 (left.TryGetFeatureValue(CommonUsages.triggerButton, out bool lt) && lt) ||
                 (left.TryGetFeatureValue(CommonUsages.gripButton, out bool lg) && lg));
-            shieldRequested = leftPress && flowState == FlowState.Playing;
-            if (shieldRequested && shieldHp > 0)
-            {
-                Vector3 wPos = trackingSpace.TransformPoint(leftPos) + trackingSpace.TransformDirection(leftRot * Vector3.forward) * 0.22f;
-                Quaternion wRot = trackingSpace.rotation * leftRot;
-                UpdateShieldPose(true, wPos, wRot);
-            }
-            else
-            {
-                UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
-            }
-
             Vector3 leftWorldPos = leftTracked ? trackingSpace.TransformPoint(leftPos) : Vector3.zero;
             Quaternion leftWorldRot = leftTracked ? trackingSpace.rotation * leftRot : Quaternion.identity;
+            shieldRequested = leftPress && flowState == FlowState.Playing;
+            if (leftTracked)
+                UpdateShieldPose(shieldRequested && shieldHp > 0, leftWorldPos, leftWorldRot, keepTrackedPose: true);
+            else
+                UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
 
             // Right hand: Shoot / Charge / Setup / Reset
             Vector3 position = Vector3.zero;
@@ -823,13 +824,16 @@ namespace PicoArena
                 }
                 else
                 {
-                    Fire(new Ray(worldOrigin, worldDir), charged);
+                    Vector3 muzzle = flowState == FlowState.Playing
+                        ? worldOrigin + rightHandWorldRotation * PracticeStage.EmitterCoreOffset(0f)
+                        : worldOrigin;
+                    Fire(new Ray(muzzle, worldDir), charged);
                 }
             }
             triggerHeld = pressed;
         }
 
-        private void UpdateShieldPose(bool active, Vector3 worldPos, Quaternion worldRot)
+        private void UpdateShieldPose(bool active, Vector3 worldPos, Quaternion worldRot, bool keepTrackedPose = false)
         {
             if (IsOnlineDead)
                 active = false;
@@ -840,9 +844,10 @@ namespace PicoArena
                 return;
             if (shieldVisual.activeSelf != active)
                 shieldVisual.SetActive(active);
+            if (active || keepTrackedPose)
+                shieldVisual.transform.SetPositionAndRotation(worldPos, worldRot);
             if (active)
             {
-                shieldVisual.transform.SetPositionAndRotation(worldPos, worldRot);
                 if (shieldVisual.TryGetComponent(out HadoShieldFx shieldFx))
                     shieldFx.Red = LocalPrismRed;
                 stage.UpdateShieldColor(shieldVisual, shieldHp, EffectiveMaxShield, stageTime);

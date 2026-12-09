@@ -562,8 +562,8 @@ namespace PicoArena
             float now = Time.unscaledTime;
             Vector3 localHead = stage.Root.InverseTransformPoint(view.transform.position);
             Quaternion localHeadRot = Quaternion.Inverse(stage.Root.rotation) * view.transform.rotation;
-            Vector3 localShieldPos = shieldActive && shieldVisual ? shieldVisual.transform.localPosition : Vector3.zero;
-            Quaternion localShieldRot = shieldActive && shieldVisual ? shieldVisual.transform.localRotation : Quaternion.identity;
+            Vector3 localShieldPos = shieldVisual ? shieldVisual.transform.localPosition : Vector3.zero;
+            Quaternion localShieldRot = shieldVisual ? shieldVisual.transform.localRotation : Quaternion.identity;
 
             bool isDirector = flowState == FlowState.DirectorMonitor;
             bool paused = MatchPaused;
@@ -913,11 +913,10 @@ namespace PicoArena
                     avatar.ShieldActive = showAvatar && pose.ShieldActive && (!AuthoritativeCombat || avatar.ShieldHp > 0);
                     if (avatar.ShieldVisual)
                     {
-                        if (avatar.ShieldVisual.activeSelf != avatar.ShieldActive)
-                            avatar.ShieldVisual.SetActive(avatar.ShieldActive);
+                        bool wasVisible = avatar.ShieldVisual.activeSelf;
                         if (avatar.ShieldActive)
                         {
-                            float shBlend = 1f - Mathf.Exp(-40f * deltaTime);
+                            float shBlend = wasVisible ? 1f - Mathf.Exp(-40f * deltaTime) : 1f;
                             avatar.ShieldVisual.transform.localPosition = Vector3.Lerp(
                                 avatar.ShieldVisual.transform.localPosition, predictedShield, shBlend);
                             avatar.ShieldVisual.transform.localRotation = Quaternion.Slerp(
@@ -925,6 +924,8 @@ namespace PicoArena
                             stage.UpdateShieldColor(avatar.ShieldVisual, AuthoritativeCombat ? avatar.ShieldHp : onlineShieldHp,
                                 AuthoritativeCombat ? avatar.MaxShieldHp : onlineShieldHp, stageTime);
                         }
+                        if (wasVisible != avatar.ShieldActive)
+                            avatar.ShieldVisual.SetActive(avatar.ShieldActive);
                     }
                 }
                 else
@@ -1200,6 +1201,7 @@ namespace PicoArena
             internal float HeadY = 1.58f;
             internal Vector3 Head;
             internal Renderer[] BodyRenderers;
+            internal bool IsPhysicalPlayer;
             internal GameObject DepthCapsule;
             internal Transform FootRing;
             internal Transform OverdriveRing;

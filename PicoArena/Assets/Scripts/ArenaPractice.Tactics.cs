@@ -20,7 +20,7 @@ namespace PicoArena
         private bool OnlineOverdrive => AuthoritativeCombat && stageTime < onlineOverdriveUntil;
         private bool OnlineOverload => AuthoritativeCombat && stageTime < onlineOverloadUntil;
         private float OnlineChargeMultiplier => OnlineOverdrive ? 1.5f : 1f;
-        private bool UseMinimalVst => !isDesktop && probe && probe.PassthroughActive;
+        private bool UseMinimalVst => !isDesktop && probe && probe.PassthroughRequested;
 
         private void ResetOnlineTactics()
         {
@@ -144,14 +144,16 @@ namespace PicoArena
             if (!UseMinimalVst)
                 return;
             foreach (RemoteAvatarSlot avatar in remoteAvatars.Values)
-                SetAvatarMinimal(avatar, !full);
+                SetAvatarMinimal(avatar, !full && avatar.IsPhysicalPlayer);
         }
 
         private void UpdateAvatarTacticalVisuals(RemoteAvatarSlot avatar, RoomPlayerDto p, bool show)
         {
-            SetAvatarMinimal(avatar, UseMinimalVst);
+            avatar.IsPhysicalPlayer = !p.isBot && string.Equals(p.device, "PICO", System.StringComparison.OrdinalIgnoreCase);
+            bool minimal = UseMinimalVst && avatar.IsPhysicalPlayer;
+            SetAvatarMinimal(avatar, minimal);
             float height = Mathf.Max(.74f, avatar.Head.y + .08f);
-            if (avatar.DepthCapsule && UseMinimalVst)
+            if (avatar.DepthCapsule && minimal)
             {
                 avatar.DepthCapsule.transform.SetPositionAndRotation(
                     stage.Root.TransformPoint(new Vector3(avatar.Head.x, height * .5f, avatar.Head.z)), stage.Root.rotation);

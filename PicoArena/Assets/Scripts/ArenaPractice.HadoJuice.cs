@@ -34,6 +34,7 @@ namespace PicoArena
         private MeshRenderer aimBeamRenderer;
         private Color aimBeamColor = PracticeStage.Cyan;
         private Transform rightGauntlet;
+        private GameObject rightGauntletShell;
         private Transform[] rightGauntletFins;
         private bool wasFullyCharged;
         private float fullChargeFlashUntil;
@@ -201,8 +202,10 @@ namespace PicoArena
             {
                 rightGauntlet = new GameObject("Aero-Prism right gauntlet").transform;
                 rightGauntlet.SetParent(stage.Root, false);
-                stage.CreateGauntletEmitter(rightGauntlet, stage.VrWall);
-                rightGauntletFins = stage.CreateEmitterFins(rightGauntlet);
+                rightGauntletShell = new GameObject("Virtual controller shell");
+                rightGauntletShell.transform.SetParent(rightGauntlet, false);
+                stage.CreateGauntletEmitter(rightGauntletShell.transform, stage.VrWall);
+                rightGauntletFins = stage.CreateEmitterFins(rightGauntletShell.transform);
                 rightGauntletCore = stage.CreateEmitterCore(rightGauntlet);
             }
             if (!rightGauntlet)
@@ -215,18 +218,22 @@ namespace PicoArena
             }
 
             float ratio = ChargeRatio;
+            bool exposePhysicalButtons = !isDesktop && probe && probe.PassthroughRequested;
+            rightGauntletShell.SetActive(!exposePhysicalButtons);
+            rightGauntletCore.gameObject.SetActive(!exposePhysicalButtons || charging);
             bool fullCharge = charging && ratio >= 1f;
             if (fullCharge && !wasFullyCharged)
                 fullChargeFlashUntil = stageTime + 0.15f;
             wasFullyCharged = fullCharge;
             bool flash = charging && stageTime < fullChargeFlashUntil;
             rightGauntlet.SetPositionAndRotation(worldOrigin, ArenaSpace.SafeLookRotation(worldDir, Vector3.up, rightGauntlet.rotation));
-            stage.PoseEmitterFins(rightGauntletFins, ratio, stageTime, LocalPrismRed);
+            if (!exposePhysicalButtons)
+                stage.PoseEmitterFins(rightGauntletFins, ratio, stageTime, LocalPrismRed);
             float pulse = fullCharge ? 1f + Mathf.Sin(stageTime * 34f) * 0.095f : 1f;
             Transform core = rightGauntletCore.transform;
-            core.localPosition = PracticeStage.EmitterCoreOffset(ratio);
+            core.localPosition = PracticeStage.EmitterCoreOffset(exposePhysicalButtons ? 0f : ratio);
             core.localRotation = Quaternion.Euler(41f, -16f, 25f);
-            core.localScale = Vector3.one * (Mathf.Lerp(0.035f, 0.132f, ratio) * pulse);
+            core.localScale = Vector3.one * (Mathf.Lerp(0.035f, exposePhysicalButtons ? 0.060f : 0.132f, ratio) * pulse);
             juiceProps ??= new MaterialPropertyBlock();
             juiceProps.Clear();
             juiceProps.SetColor(JuiceColorId, flash ? PracticeStage.Burst : PracticeStage.Titanium);
@@ -251,7 +258,9 @@ namespace PicoArena
             if (!show)
                 return;
 
-            leftWristHud.position = worldOrigin;
+            bool exposePhysicalButtons = !isDesktop && probe && probe.PassthroughRequested && view;
+            leftWristHud.position = exposePhysicalButtons ? worldOrigin - view.transform.right * 0.22f : worldOrigin;
+            leftWristHud.localScale = Vector3.one * (exposePhysicalButtons ? 0.68f : 1f);
             if (view)
                 leftWristHud.rotation = ArenaSpace.SafeLookRotation(leftWristHud.position - view.transform.position, Vector3.up, worldRot);
 

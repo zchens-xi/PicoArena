@@ -117,6 +117,15 @@ namespace PicoArena
         internal bool IsCombatActive => CombatActiveProvider != null && CombatActiveProvider();
         internal Transform ArenaRoot => arenaRoot;
         internal bool AnchorLocated { get; private set; }
+        internal bool PracticeTrackingLocated { get; private set; }
+        internal bool IsManualRoomAlignment => IsManualAnchor(currentRoomAnchor);
+        private Vector3? manualOrigin;
+        private bool manualButtonHeld = true;
+
+        internal static bool IsManualAnchor(string anchorId) =>
+            anchorId != null && anchorId.StartsWith("manual:", System.StringComparison.Ordinal);
+        internal System.Func<bool> PracticeTrackingAllowed { private get; set; }
+        internal System.Func<bool> ManualDeploymentAllowed { private get; set; }
         internal bool SharedAnchorLocated { get; private set; }
         internal bool RoomAlignmentSettled => SharedAnchorLocated && (!markerFilter.IsLocked || !isAligning);
         internal string PublishedAnchorId { get; private set; } = "";
@@ -138,6 +147,7 @@ namespace PicoArena
         private string currentRoomAnchor = "";
         internal bool IsLbeOriginRequested => ArenaMarkerAligner.IsLbeOriginAnchorId(currentRoomAnchor);
         private bool passthroughDesired = true;
+        internal bool PassthroughRequested => passthroughDesired;
         internal bool PassthroughActive { get; private set; }
         private UnityEngine.Pose trackedArenaPose = new UnityEngine.Pose(Vector3.zero, Quaternion.identity);
         private Vector3 directorTranslation;
@@ -167,9 +177,38 @@ namespace PicoArena
 
         internal void SetRoomAnchor(string anchorId)
         {
+            bool wasManual = IsManualRoomAlignment;
+            string previousAnchor = currentRoomAnchor;
             bool wasLbeRequested = IsLbeOriginRequested;
             bool wasMarkerRequested = ArenaMarkerAligner.TryParseMarkerAnchorId(currentRoomAnchor, out _);
             currentRoomAnchor = anchorId ?? "";
+            if ((wasManual || IsManualRoomAlignment) && previousAnchor != currentRoomAnchor)
+            {
+                manualOrigin = null;
+                manualButtonHeld = true;
+                SharedAnchorLocated = false;
+                AnchorLocated = false;
+                PublishedAnchorId = "";
+                SharedAnchorStatus = "";
+                markerFilter.ResetLock();
+                offlineMarkerMode = false;
+                isAligning = false;
+                holdTracker.Reset();
+#if UNITY_ANDROID && !UNITY_EDITOR
+                CancelCloudSharedRequests();
+                CancelAnchorPublication();
+                roomAnchorId = Guid.Empty;
+#endif
+            }
+            if (IsManualRoomAlignment)
+            {
+                if (lbeOriginMode)
+                    ClearLbeAlignment();
+                if (string.IsNullOrEmpty(SharedAnchorStatus))
+                    SharedAnchorStatus = "用右手柄指向红蓝分界线中央的 A 点，点按右 A";
+                return;
+            }
+
             if (IsLbeOriginRequested)
             {
                 if (lbeEnabled)
@@ -424,6 +463,14 @@ namespace PicoArena
                 marker.enabled = false;
         }
 
+        internal void InitializePracticeTrackingOrigin()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            ComputeForwardFloorPose(out Vector3 position, out Quaternion rotation);
+            LockPracticeTrackingOrigin(position, rotation, playFeedback: false);
+#endif
+        }
+
         internal void SetPassthrough(bool enabled)
         {
             passthroughDesired = enabled;
@@ -605,7 +652,7 @@ namespace PicoArena
 
         private void OnEnterpriseMarkersReceived(List<MarkerInfo> markers)
         {
-            if (lbeOriginMode || IsLbeOriginRequested || markers == null || markers.Count == 0)
+            if (IsManualRoomAlignment || lbeOriginMode || IsLbeOriginRequested || markers == null || markers.Count == 0)
                 return;
             for (int i = 0; i < markers.Count; i++)
             {
@@ -671,7 +718,7 @@ namespace PicoArena
             EnsureChargeIndicator();
             EnsureDeployVfx();
             UpdateIdlePreviewPose();
-            Debug.Log("[PicoArena] 请面向空旷地面，长按右手 A 键 0.8 秒展开 HADO 对战领域。");
+            HideMarker();
         }
 
         private void OnApplicationPause(bool paused)
@@ -719,6 +766,15 @@ namespace PicoArena
             {
                 lbeStatusRead = true;
                 ApplyEnterpriseLargeSpaceStatus(lbeStatusRequest.Task.Result);
+            }
+
+            if (IsManualRoomAlignment)
+            {
+                if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
+                    chargeIndicatorRoot.gameObject.SetActive(false);
+                PollManualRoomAlignment();
+                UpdateDomainDeployVfx(Time.unscaledDeltaTime);
+                return;
             }
 
             // Enterprise LBE shared-map direct origin mode (zero marker, zero Hold-A, zero cloud)
@@ -830,8 +886,17 @@ namespace PicoArena
             else
             {
                 AnchorLocated = false;
-                if (!anchorRequested)
+                if (!anchorRequested && !PracticeTrackingLocated)
                     UpdateIdlePreviewPose();
+            }
+
+            if (ManualDeploymentAllowed?.Invoke() != true)
+            {
+                holdTracker.Reset();
+                if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
+                    chargeIndicatorRoot.gameObject.SetActive(false);
+                UpdateDomainDeployVfx(Time.unscaledDeltaTime);
+                return;
             }
 
             InputDevice controller = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
@@ -839,7 +904,7 @@ namespace PicoArena
             if (pressed)
                 permissionErrorText = null;
 
-            bool anchored = anchorHandle != 0 && AnchorLocated;
+            bool anchored = AnchorLocated || PracticeTrackingLocated;
             HoldDeployAction action = holdTracker.Advance(
                 pressed, anchored, IsCombatActive, anchorRequested, Time.unscaledDeltaTime);
 
@@ -880,6 +945,54 @@ namespace PicoArena
             }
             floorPos = new Vector3(0f, 0f, PreviewDistance);
             floorRot = Quaternion.identity;
+        }
+
+        private void PollManualRoomAlignment()
+        {
+            InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+            bool pressed = right.TryGetFeatureValue(CommonUsages.primaryButton, out bool value) && value;
+            bool pressedNow = pressed && !manualButtonHeld;
+            manualButtonHeld = pressed;
+            if (!pressedNow || IsCombatActive || !Application.isFocused || !mainCam || !mainCam.transform.parent)
+                return;
+            if (!right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked
+                || !right.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position)
+                || !right.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
+                return;
+
+            Transform trackingSpace = mainCam.transform.parent;
+            var ray = new Ray(trackingSpace.TransformPoint(position),
+                trackingSpace.TransformDirection(rotation * Vector3.forward));
+            var floor = new Plane(Vector3.up, Vector3.zero);
+            if (ray.direction.y >= -0.1f || !floor.Raycast(ray, out float distance) || distance > 12f)
+            {
+                SharedAnchorStatus = "请将右手柄向下指向地面标记，再点按右 A";
+                return;
+            }
+            Vector3 point = ray.GetPoint(distance);
+            if (!manualOrigin.HasValue || SharedAnchorLocated)
+            {
+                manualOrigin = point;
+                SharedAnchorLocated = false;
+                SharedAnchorStatus = "A 点已记录，请指向朝红方的地面 B 点，再点按右 A";
+                return;
+            }
+
+            Vector3 forward = Vector3.ProjectOnPlane(point - manualOrigin.Value, Vector3.up);
+            if (forward.sqrMagnitude < 0.25f)
+            {
+                SharedAnchorStatus = "B 点离 A 点太近，请选至少相距 0.5 米的正向点";
+                return;
+            }
+
+            Quaternion arenaRotation = Quaternion.LookRotation(forward, Vector3.up);
+            // The physical A point marks the court midline, expressed at +Z in arena coordinates.
+            Vector3 arenaOrigin = manualOrigin.Value - arenaRotation * (Vector3.forward * ArenaSpace.CourtMidline);
+            SetTrackedArenaPose(arenaOrigin, arenaRotation);
+            SharedAnchorLocated = true;
+            SharedAnchorStatus = "双点已对齐，请核对地面中线；点按右 A 可重测";
+            NotifyDomainAligned();
+            Debug.Log("[PicoArena] Manual room alignment locked.");
         }
 
         private void UpdateIdlePreviewPose()
@@ -1040,6 +1153,13 @@ namespace PicoArena
         {
             if (lifetime == null || lifetime.IsCancellationRequested)
                 return;
+            using var androidBuild = new AndroidJavaClass("android.os.Build");
+            if (PracticeTrackingAllowed?.Invoke() == true && androidBuild.GetStatic<string>("MODEL") == "A8110")
+            {
+                LockPracticeTrackingOrigin(targetPos, targetRot);
+                return;
+            }
+
             anchorRequested = true;
             permissionErrorText = null;
             if (anchorGuideLabel)
@@ -1047,23 +1167,51 @@ namespace PicoArena
 
             CancellationToken cancellation = lifetime.Token;
             PXR_PermissionRequest.RequestUserPermissionMR(
-                _ => ReportSpatialPermissionDenied(cancellation),
+                _ => ReportSpatialPermissionDenied(cancellation, targetPos, targetRot),
                 _ =>
                 {
                     if (!cancellation.IsCancellationRequested && this && isActiveAndEnabled &&
-                        !lbeOriginMode && !IsLbeOriginRequested)
+                        !IsManualRoomAlignment && !lbeOriginMode && !IsLbeOriginRequested)
                     {
                         Debug.Log("[PicoArena] Spatial data permission granted.");
                         CreateAnchor(cancellation, targetPos, targetRot, isRecalibrate);
                     }
                 },
-                _ => ReportSpatialPermissionDenied(cancellation));
+                _ => ReportSpatialPermissionDenied(cancellation, targetPos, targetRot));
         }
 
-        private void ReportSpatialPermissionDenied(CancellationToken cancellation)
+        private void LockPracticeTrackingOrigin(Vector3 position, Quaternion rotation, bool playFeedback = true)
         {
-            if (cancellation.IsCancellationRequested || !this)
+            anchorRequested = false;
+            isAligning = false;
+            if (anchorHandle != 0)
+            {
+                PXR_MixedReality.DestroyAnchor(anchorHandle);
+                anchorHandle = 0;
+            }
+            AnchorLocated = false;
+            PracticeTrackingLocated = true;
+            SetTrackedArenaPose(position, rotation);
+            permissionErrorText = null;
+            HideMarker();
+            if (playFeedback)
+            {
+                PlayDomainDeployVfx();
+                NotifyDomainDeployed(position);
+                NotifyDomainAligned();
+            }
+            Debug.Log("[PicoArena] Local practice tracking origin locked.");
+        }
+
+        private void ReportSpatialPermissionDenied(CancellationToken cancellation, Vector3 position, Quaternion rotation)
+        {
+            if (cancellation.IsCancellationRequested || !this || !isActiveAndEnabled || !anchorRequested)
                 return;
+            if (PracticeTrackingAllowed?.Invoke() == true && !lbeOriginMode && !IsLbeOriginRequested)
+            {
+                LockPracticeTrackingOrigin(position, rotation);
+                return;
+            }
             anchorRequested = false;
             permissionErrorText = "未获取空间定位权限\n请在 PICO 设置中开启权限后长按右手 A 键重试";
             Debug.LogWarning("[PicoArena] Spatial data permission unavailable. Check the app's permissions in PICO Settings.");
@@ -1094,7 +1242,7 @@ namespace PicoArena
 
                 var anchor = await PXR_MixedReality.CreateSpatialAnchorAsync(lockPos, lockRot, cancellation);
                 if (cancellation.IsCancellationRequested || !this || !isActiveAndEnabled ||
-                    lbeOriginMode || IsLbeOriginRequested)
+                    IsManualRoomAlignment || lbeOriginMode || IsLbeOriginRequested)
                 {
                     if (anchor.result == PxrResult.SUCCESS && anchor.anchorHandle != 0)
                         PXR_MixedReality.DestroyAnchor(anchor.anchorHandle);
@@ -1386,7 +1534,7 @@ namespace PicoArena
             if (!chargeIndicatorRoot)
                 return;
 
-            bool show = !AnchorLocated || anchorRequested || isCharging || progress > 0.001f;
+            bool show = (!AnchorLocated && !PracticeTrackingLocated) || anchorRequested || isCharging || progress > 0.001f;
             if (chargeIndicatorRoot.gameObject.activeSelf != show)
                 chargeIndicatorRoot.gameObject.SetActive(show);
             if (!show)
@@ -1678,6 +1826,7 @@ namespace PicoArena
             lbeEnabled = false;
             while (pendingMarkerSamples.TryDequeue(out _)) { }
             AnchorLocated = false;
+            PracticeTrackingLocated = false;
             isAligning = false;
             anchorRequested = false;
             deployVfxPlaying = false;

@@ -73,6 +73,7 @@ namespace PicoArena
         private TextMesh roomWaitRedRoster;
         private Transform roomAnchorButton;
         private GameObject alignmentTarget;
+        private GameObject manualCenterline;
 
         private Transform summaryRoot;
         private Transform summaryButtonsRoot;
@@ -115,6 +116,7 @@ namespace PicoArena
             if (roomBrowseRoot) roomBrowseRoot.gameObject.SetActive(false);
             if (roomWaitRoot) roomWaitRoot.gameObject.SetActive(false);
             if (alignmentTarget) alignmentTarget.SetActive(false);
+            if (manualCenterline) manualCenterline.SetActive(false);
             if (directorPanelRoot) directorPanelRoot.gameObject.SetActive(false);
             if (summaryRoot) summaryRoot.gameObject.SetActive(false);
             if (crewReceipt) crewReceipt.gameObject.SetActive(false);
@@ -319,6 +321,7 @@ namespace PicoArena
         private void EnterTitle()
         {
             flowState = FlowState.Title;
+            selectedMode = ArenaMode.PveCampaign;
             ClearEffects();
             ClearPveOpponents();
             LeaveOnlineRoomOnly();
@@ -339,6 +342,7 @@ namespace PicoArena
         private void EnterModeSelect()
         {
             flowState = FlowState.ModeSelect;
+            selectedMode = ArenaMode.PveCampaign;
             ClearEffects();
             ClearPveOpponents();
             LeaveOnlineRoomOnly();
@@ -408,6 +412,7 @@ namespace PicoArena
 
             if (!isDesktop)
             {
+                probe.InitializePracticeTrackingOrigin();
                 probe.SetPassthrough(true);
                 view.backgroundColor = Color.clear;
             }
@@ -578,6 +583,8 @@ namespace PicoArena
             HideAllMenuRoots();
             ClearEffects();
             ClearPveOpponents();
+            if (!isDesktop)
+                probe.InitializePracticeTrackingOrigin();
             if (isDesktop && !isCapturing)
             {
                 ResetDesktopFpsPose();
@@ -1195,22 +1202,29 @@ namespace PicoArena
             RoomRulesDto rules = r.rules ?? new RoomRulesDto();
 
             bool hasRoomAnchor = !string.IsNullOrEmpty(r.anchorId);
+            bool isManual = ArenaProbe.IsManualAnchor(r.anchorId);
             bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(r.anchorId, out int roomMarkerId);
             bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(r.anchorId)
                 || (!isDesktop && probe.IsLbeOriginMode);
 
             if (alignmentTarget)
             {
-                bool showAlign = !isDesktop && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
+                bool showAlign = !isDesktop && !isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
                 if (alignmentTarget.activeSelf != showAlign)
                     alignmentTarget.SetActive(showAlign);
             }
             if (roomAnchorButton)
             {
-                bool showAnchorBtn = !isDesktop && !isLbeOrigin;
+                bool showAnchorBtn = !isDesktop && !isLbeOrigin && !isManual;
                 if (roomAnchorButton.gameObject.activeSelf != showAnchorBtn)
                     roomAnchorButton.gameObject.SetActive(showAnchorBtn);
             }
+            bool showCenterline = !isDesktop && isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
+            if (showCenterline && !manualCenterline)
+                manualCenterline = stage.Shape(stage.Root, PrimitiveType.Cube, new Vector3(0f, 0.018f, ArenaSpace.CourtMidline),
+                    new Vector3(ArenaSpace.SafetyHalfWidth * 2f, 0.02f, 0.045f), stage.VrAccent);
+            if (manualCenterline)
+                manualCenterline.SetActive(showCenterline);
 
             string anchorStatus;
             Color rulesColor = PracticeStage.Amber;
@@ -1236,6 +1250,11 @@ namespace PicoArena
                     : (hasRoomAnchor
                         ? "共享场地锚点：已发布 · 等待 PC 云控台点击开始比赛..."
                         : "离线标定码：待头显扫码或裁判指定 · 等待 PC 云控台点击开始比赛...");
+            }
+            else if (isManual)
+            {
+                anchorStatus = probe.SharedAnchorStatus;
+                rulesColor = probe.SharedAnchorLocated ? PracticeStage.Cyan : PracticeStage.Gold;
             }
             else if (probe.SharedAnchorLocated)
             {

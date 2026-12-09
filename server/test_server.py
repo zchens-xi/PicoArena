@@ -3142,6 +3142,34 @@ class TestArenaServerV2(unittest.TestCase):
             mtx_srv.stop()
 
     # 57. Offline Enterprise ArUco Marker Anchor (marker:<id>) + Printable Board Route
+    def test_manual_alignment_requires_both_headsets_to_confirm_current_revision(self) -> None:
+        code = "7625"
+        base = f"/api/rooms/{code}"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        blue = self.make_client("manual_blue", "Blue", "PICO")
+        red = self.make_client("manual_red", "Red", "PICO")
+        blue.join(code, team=0, requires_arena_alignment=True)
+        red.join(code, team=1, requires_arena_alignment=True)
+        blue.recv_json(srv.MSG_ROOM_STATE)
+        red.recv_json(srv.MSG_ROOM_STATE)
+        status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "manual"})
+        self.assertEqual(status, 200)
+        first = json.loads(raw)["anchorId"]
+        self.assertTrue(first.startswith("manual:"))
+        status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "manual"})
+        self.assertEqual(status, 200)
+        current = json.loads(raw)["anchorId"]
+        self.assertNotEqual(current, first)
+
+        blue.tracking(current, True, publish=False)
+        red.tracking(first, True, publish=False)
+        waiting = self.wait_state(code, lambda s: any(p["located"] for p in s["players"]))
+        self.assertFalse(waiting["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
+        red.tracking(current, True, publish=False)
+        self.wait_state(code, lambda s: s["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 200)
+
     def test_offline_marker_anchor_and_printable_board(self) -> None:
         st_b, hdrs_b, body_b = self.http_req_raw("GET", "/marker-print")
         self.assertEqual(st_b, 200)

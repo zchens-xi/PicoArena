@@ -1009,6 +1009,7 @@
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
               <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
               <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
+              <button class="btn btn-xs" id="btnSetManualAlignment" type="button">手柄双点校准</button>
             </div>
           </section>
 
@@ -4690,12 +4691,14 @@
     const isPaused = roomState.state === "PAUSED";
     const isWaiting = roomState.state === "WAITING";
     const isLbeOrigin = anchorId.toLowerCase() === "lbe:origin";
+    const isManual = anchorId.startsWith("manual:");
     const markerMatch = /^marker:(\d{1,4})$/i.exec(anchorId);
 
     const lbeBtn = $("btnSetLbeOrigin");
     const setBtn = $("btnSetMarkerAnchor");
     const clrBtn = $("btnClearAnchor");
     if (lbeBtn) lbeBtn.disabled = !isWaiting;
+    $("btnSetManualAlignment").disabled = !isWaiting;
     if (setBtn) setBtn.disabled = !isWaiting;
     if (clrBtn) clrBtn.disabled = !isWaiting || !anchorId;
 
@@ -4705,6 +4708,9 @@
     } else if (isLbeOrigin) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
       tag.textContent = "大空间直连 (LBE)";
+    } else if (isManual) {
+      tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
+      tag.textContent = "手柄双点校准";
     } else if (markerMatch) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
       tag.textContent = `离线标定码 #${markerMatch[1]}`;
@@ -4719,6 +4725,9 @@
     if (isLbeOrigin) {
       anchorEl.textContent = "企业版大空间原点 (0,0,0) · 免码/跳过长按A";
       anchorEl.title = "PICO 4 Ultra Enterprise 大空间共享地图直连模式 (lbe:origin)";
+    } else if (isManual) {
+      anchorEl.textContent = "右手柄依次指向 A 点（红蓝分界线中央）和 B 点（朝红方，距 A 至少 0.5 米），每次点按右 A";
+      anchorEl.title = "手柄双点校准";
     } else if (markerMatch) {
       anchorEl.textContent = `离线标定码 #${markerMatch[1]} (免外网)`;
       anchorEl.title = `PICO Enterprise 离线 ArUco 标定码 (${anchorId})`;
@@ -5204,6 +5213,16 @@
       if (link) link.href = `/marker-print?id=${encodeURIComponent(String(mid))}`;
     });
   }
+  $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), async () => {
+    if (!activeCode) return;
+    try {
+      const updated = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/anchor`, { mode: "manual" });
+      onStateUpdate(updated);
+      showToast("已启用手柄双点校准，请所有选手重新对齐");
+    } catch (err) {
+      showToast(`启用手柄双点校准失败: ${err.message}`);
+    }
+  }));
   if ($("btnSetLbeOrigin")) {
     $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), async () => {
       if (!activeCode) return;

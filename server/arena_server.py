@@ -529,6 +529,8 @@ def normalize_anchor_id(raw: Any) -> Optional[str]:
         return ""
     if text.lower() == LBE_ORIGIN_ANCHOR_ID:
         return LBE_ORIGIN_ANCHOR_ID
+    if re.fullmatch(r"manual:[0-9a-f]{32}", text):
+        return text
     m = MARKER_ANCHOR_RE.match(text)
     if m:
         return f"marker:{int(m.group(1))}"
@@ -3790,6 +3792,7 @@ class ArenaServer:
                 and not room.anchor_id
                 and anchor_id
                 and anchor_id != LBE_ORIGIN_ANCHOR_ID
+                and not anchor_id.startswith("manual:")
                 and body.get("publish") is True
                 and (not player.requires_arena_alignment or player.tracking)
                 and can_publish
@@ -5619,7 +5622,9 @@ class ArenaServer:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
                             if err_resp is None and room.has_pico_players() and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
+                                    {"error": "有头显尚未完成手柄双点校准，请在等待室依次确认 A 点和 B 点"
+                                              if room.anchor_id.startswith("manual:")
+                                              else "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
                                               if not room.anchor_id or room.anchor_id.startswith("marker:")
                                               else "有头显尚未完成同场锚点定位，请等待定位后再开赛"},
                                     HTTPStatus.CONFLICT,
@@ -5665,6 +5670,8 @@ class ArenaServer:
                                 err_resp = ({"error": "仅可在等待开赛阶段修改场地锚点/标定码"}, HTTPStatus.CONFLICT)
                             else:
                                 raw_anchor: Any = body.get("anchorId")
+                                if raw_anchor is None and body.get("mode") == "manual":
+                                    raw_anchor = f"manual:{uuid.uuid4().hex}"
                                 if raw_anchor is None and str(body.get("mode") or "").strip().lower() in ("lbe", "lbe:origin"):
                                     raw_anchor = LBE_ORIGIN_ANCHOR_ID
                                 if raw_anchor is None and "markerId" in body and body["markerId"] is not None:
@@ -5684,6 +5691,8 @@ class ArenaServer:
                                         room.anchor_id = norm_anchor
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
+                                        elif norm_anchor.startswith("manual:"):
+                                            room.push_event("裁判启用手柄双点校准 · 请依次确认 A 点和 B 点", "info")
                                         elif norm_anchor.startswith("marker:"):
                                             room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
                                         elif norm_anchor:
@@ -6020,7 +6029,7 @@ class ArenaServer:
             try:
                 # Disable WSAECONNRESET (10054) on ICMP Port Unreachable
                 udp_sock.ioctl(0x9800000C, False)
-            except (AttributeError, OSError):
+            except (AttributeError, OSError, ValueError):
                 pass
             try:
                 import ctypes
