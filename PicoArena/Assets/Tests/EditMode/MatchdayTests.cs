@@ -28,6 +28,17 @@ namespace PicoArena.Tests.EditMode
         }
 
         [Test]
+        public void CrewKeyFollowsTheActiveCall()
+        {
+            Assert.AreEqual(ArenaLanSync.CrewAction.Request, ArenaLanSync.NextCrewAction(null, "me"));
+            var call = new CrewCallDto { kind = "ask", actor = "mate" };
+            Assert.AreEqual(ArenaLanSync.CrewAction.Respond, ArenaLanSync.NextCrewAction(call, "me"));
+            Assert.AreEqual(ArenaLanSync.CrewAction.Waiting, ArenaLanSync.NextCrewAction(call, "mate"));
+            call.kind = "ack";
+            Assert.AreEqual(ArenaLanSync.CrewAction.Acknowledged, ArenaLanSync.NextCrewAction(call, "me"));
+        }
+
+        [Test]
         public void NamesStayWithinOneLineAndDoNotSplitTextElements()
         {
             Assert.AreEqual("队员", ArenaPractice.CrewName("\t"));

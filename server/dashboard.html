@@ -477,7 +477,7 @@
   }
   .hud-scoreboard { z-index: 7; }
   .sb-side, .broadcast-team {
-    --team: var(--red); --team-from: #FF4A26; --team-to: #381F1D;
+    --team: var(--blue); --team-from: #00E8C6; --team-to: #132E2B;
     display: flex; align-items: center; justify-content: space-between; gap: 5px;
     min-width: 0; padding: 4px clamp(8px, 2.4cqw, 25px);
     border-top: 3px solid var(--team); color: #F4F6FA;
@@ -485,14 +485,15 @@
       linear-gradient(118deg, transparent 40%, #F4F6FA26 40% 43%, transparent 43% 49%, #F4F6FA12 49% 55%, transparent 55%),
       linear-gradient(105deg, var(--team-from), var(--team-to) 80%);
   }
-  .sb-side.blue, .broadcast-team.blue {
-    --team: var(--blue); --team-from: #00E8C6; --team-to: #132E2B;
+  .sb-side.red, .broadcast-team.red {
+    --team: var(--red); --team-from: #FF4A26; --team-to: #381F1D;
     flex-direction: row-reverse; color: #F4F6FA;
     background:
       linear-gradient(242deg, transparent 40%, #F4F6FA26 40% 43%, transparent 43% 49%, #F4F6FA12 49% 55%, transparent 55%),
       linear-gradient(255deg, var(--team-from), var(--team-to) 80%);
   }
   .sb-team, .broadcast-team span { font-weight: 850; font-size: clamp(12px, 2.3cqw, 21px); white-space: nowrap; }
+  .score-crest { width: 1em; height: 1em; vertical-align: -.12em; fill: var(--team); margin-right: .2em; }
   .sb-score, .broadcast-team strong {
     display: inline-block;
     font: italic 900 clamp(24px, 5.3cqw, 49px)/1 var(--display);
@@ -543,12 +544,12 @@
   .broadcast-only .broadcast-time span { font-size: clamp(10px, 1.15cqw, 14px); }
   .broadcast-only .broadcast-time { min-height: clamp(55px, 7cqw, 94px); }
   .broadcast-only .broadcast-roster {
-    --team: var(--red); display: grid; gap: 5px; position: absolute;
+    --team: var(--blue); display: grid; gap: 5px; position: absolute;
     top: clamp(78px, 11cqw, 146px); left: 2%; width: clamp(94px, 15cqw, 181px); list-style: none;
   }
-  .broadcast-only .broadcast-roster.blue { --team: var(--blue); left: auto; right: 2%; }
+  .broadcast-only .broadcast-roster.red { --team: var(--red); left: auto; right: 2%; }
   .broadcast-roster li { min-width: 0; color: var(--text); background: #10131Aee; border-left: 3px solid var(--team); border-radius: 2px; padding: 4px 8px; font-size: clamp(10px, 1.25cqw, 14px); }
-  .broadcast-roster.blue li { border-left: 0; border-right: 3px solid var(--team); text-align: right; }
+  .broadcast-roster.red li { border-left: 0; border-right: 3px solid var(--team); text-align: right; }
   .broadcast-player-name { font-weight: 700; color: var(--team); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .broadcast-player-stats { color: var(--text-soft); font-size: .86em; }
   @container (max-width: 560px) {
@@ -637,7 +638,7 @@
   .btn-primary, .output-actions #sidelineOutput { background: var(--surface-2); color: var(--blue); border-color: var(--blue); }
   .broadcast-roster li, .broadcast-time, .broadcast-team, .sb-side, .banner-big, .banner-sub { background: #10131AF2; }
   .broadcast-team, .sb-side { border-top: 0; border-left: 5px solid var(--team); }
-  .broadcast-team.blue, .sb-side.blue { border-left-width: 0; border-right: 5px solid var(--team); }
+  .broadcast-team.red, .sb-side.red { border-left-width: 0; border-right: 5px solid var(--team); }
   .banner-big { padding: .12em .45em; border-left: 5px solid var(--blue); }
   .petal-pip, .matchup-health .petal-pip { border-radius: 0; clip-path: polygon(22% 0, 100% 0, 78% 100%, 0 100%); }
   .matchup-health .petal-pip.lost { background: var(--hairline); }
@@ -716,7 +717,7 @@
               <option value="transparent">OBS 透明 AR 层 (Alpha)</option>
               <option value="chroma">OBS 绿幕 AR 层 (#00FF00)</option>
             </select>
-            <label>特效延迟 <input id="sidelineDelay" type="number" min="0" max="500" step="10" value="0"> ms</label>
+            <label>转播延迟 <input id="sidelineDelay" type="number" min="0" max="500" step="10" value="0"> ms</label>
           </div>
           <div class="sideline-eight-actions" id="sidelineEightActions" hidden>
             <span class="sideline-eight-help"><strong>青色 1–4：分别贴地面四角</strong>。<em>黄色 1↑–4↑：拖任一点只改变共同高度</em>。最后按顺序点击四个真实顶部标记，粉色十字记录实测位置，不会移动黄色引导点。整个过程固定摄像头，不要变焦。</span>
@@ -809,31 +810,35 @@
         </div>
         <div class="fpv-wall" id="fpvWall"></div>
 
+        <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
+          <path id="wingBadge" d="M1 5H19L12 12H7Z M9 14L23 2L16 14L10 21Z"/>
+          <path id="riftBadge" d="M3 9A9.5 9.5 0 0 1 20.7 8L17 9.8A5.5 5.5 0 0 0 7 10.3Z M21 15A9.5 9.5 0 0 1 3.3 16L7 14.2A5.5 5.5 0 0 0 17 13.7Z M9.3 18.8L11.1 10.7L15.2 5.2L13.2 12.8Z"/>
+        </defs></svg>
         <section class="broadcast-hud" aria-label="第三视角转播比分及选手状态">
           <div class="broadcast-scoreboard">
-            <div class="broadcast-team red"><span>红队</span><strong id="broadcastRedScore">—</strong></div>
+            <div class="broadcast-team blue"><span><svg class="score-crest" viewBox="0 0 24 24" aria-hidden="true"><use href="#wingBadge"/></svg>蓝队</span><strong id="broadcastBlueScore">—</strong></div>
             <div class="broadcast-time">
               <strong id="broadcastTimer">--:--</strong>
               <span id="broadcastStatus">等待房间</span>
             </div>
-            <div class="broadcast-team blue"><span>蓝队</span><strong id="broadcastBlueScore">—</strong></div>
+            <div class="broadcast-team red"><span><svg class="score-crest" viewBox="0 0 24 24" aria-hidden="true"><use href="#riftBadge"/></svg>红队</span><strong id="broadcastRedScore">—</strong></div>
           </div>
           <ul class="broadcast-roster red" id="broadcastRedRoster" aria-label="红方选手"></ul>
           <ul class="broadcast-roster blue" id="broadcastBlueRoster" aria-label="蓝方选手"></ul>
         </section>
 
         <div class="hud-scoreboard" aria-label="比分">
-          <div class="sb-side red">
-            <span class="sb-team">红队</span>
-            <span class="sb-score" id="hudRedScore">—</span>
+          <div class="sb-side blue">
+            <span class="sb-team"><svg class="score-crest" viewBox="0 0 24 24" aria-hidden="true"><use href="#wingBadge"/></svg>蓝队</span>
+            <span class="sb-score" id="hudBlueScore">—</span>
           </div>
           <div class="sb-center">
             <div class="sb-timer" id="hudTimer">--:--</div>
             <div class="sb-state" id="hudStateLabel">等待房间</div>
           </div>
-          <div class="sb-side blue">
-            <span class="sb-team">蓝队</span>
-            <span class="sb-score" id="hudBlueScore">—</span>
+          <div class="sb-side red">
+            <span class="sb-team"><svg class="score-crest" viewBox="0 0 24 24" aria-hidden="true"><use href="#riftBadge"/></svg>红队</span>
+            <span class="sb-score" id="hudRedScore">—</span>
           </div>
         </div>
 
@@ -960,17 +965,17 @@
               <div class="roster-queue" id="waitingSlots"></div>
             </div>
             <div class="roster-teams">
-              <div class="team-block roster-zone" data-roster-destination="red">
-                <div class="team-hdr red">
-                  <span>红队</span><span id="redMeta">0/3 · 击倒 0</span>
-                </div>
-                <div class="slot-list" id="redSlots"></div>
-              </div>
               <div class="team-block roster-zone" data-roster-destination="blue">
                 <div class="team-hdr blue">
                   <span>蓝队</span><span id="blueMeta">0/3 · 击倒 0</span>
                 </div>
                 <div class="slot-list" id="blueSlots"></div>
+              </div>
+              <div class="team-block roster-zone" data-roster-destination="red">
+                <div class="team-hdr red">
+                  <span>红队</span><span id="redMeta">0/3 · 击倒 0</span>
+                </div>
+                <div class="slot-list" id="redSlots"></div>
               </div>
             </div>
             <span class="sr-only" id="rosterFeedback" role="status"></span>
@@ -1332,6 +1337,10 @@
   let finalReplay = null;
   let offsetClientId = "";
   const feedKinds = new Set(["ko", "shieldBreak", "parry", "crossfire", "guardian"]);
+
+  function playerSeatLabel(player) {
+    return `${player.team === 0 ? "蓝" : "红"} ${player.slot % 3 + 1}`;
+  }
 
   function liveFeed(snap) {
     return (snap?.events || []).filter((event) => feedKinds.has(event.kind) &&
@@ -2800,7 +2809,7 @@
     if (!sidelineModels.render(renderWidth, renderHeight, 1, cam, bots, orbs, impacts, now)) return false;
     for (const bot of bots) {
       if (!bot.alive) continue;
-      const [px, , pz] = (smoothPoses.get(bot.id) || bot).headPos;
+      const [px, , pz] = bot.headPos;
       for (const [radius, opacity] of [[.37, .09], [.25, .13], [.16, .16]]) {
         const shadow = Array.from({ length: 12 }, (_, i) => {
           const theta = 2 * Math.PI * i / 12;
@@ -3686,7 +3695,7 @@
 
   function setConnStatus(ok, label) {
     broadcastLinkStatus = ok ? "" : "等待连接";
-    updateBroadcastHUD();
+    refreshPresentation = true;
     const badge = $("connBadge");
     badge.classList.toggle("offline", !ok);
     badge.title = label;
@@ -3924,7 +3933,6 @@
           player.prismLoss = last.prismLoss;
       }
     }
-    playPrismCombatSound(snap);
     recordFinalReplay(snap, arrived);
     const previouslyLbe = roomState?.anchorId === "lbe:origin";
     const previousPhase = roomState?.state;
@@ -3947,7 +3955,7 @@
     if (cameraOutput || !broadcastOnly) {
       const time = performance.now();
       sidelineSnapshots.push({ time, snap });
-      while (sidelineSnapshots[0].time < time - 650) sidelineSnapshots.shift();
+      while (sidelineSnapshots.length > 1 && sidelineSnapshots[1].time < time - 500) sidelineSnapshots.shift();
       recordYoloCalibPose(snap, time);
       syncSidelineYoloPlayers();
     }
@@ -4611,7 +4619,7 @@
         tile.root.className = `fpv-tile${it.player ? (it.team === 0 ? " blue" : " red") : ""}`;
       }
 
-      const slotTag = it.slot >= 0 ? `#${it.slot + 1} ` : "PRE-ROOM ";
+      const slotTag = it.slot >= 0 ? `${playerSeatLabel(it)} ` : "PRE-ROOM ";
       tile.titleEl.textContent = `${slotTag}${it.name}`;
       if (desiredMode === "webrtc") {
         tile.metaEl.className = "chip ok";
@@ -4767,8 +4775,16 @@
     pausedBanner.classList.toggle("show", isPaused);
   }
 
-  function updateBroadcastHUD() {
-    const snap = finalReplay && camMode === "broadcast" ? finalReplay.frames[finalReplay.cursor].snap : roomState;
+  function sidelineFrame(nowSec) {
+    const delay = clamp(Number($("sidelineDelay").value) || 0, 0, 500);
+    const time = nowSec - delay / 1000;
+    const snap = !roomState || broadcastLinkStatus ? null : delay
+      ? sidelineSnapshots.findLast(entry => entry.time <= time * 1000)?.snap ?? null
+      : roomState;
+    return { snap, time };
+  }
+
+  function updateBroadcastHUD(snap) {
     const phase = broadcastLinkStatus || (finalReplay && camMode === "broadcast" ? "绝杀回放" : snap?.overtime && snap.state === "PLAYING" ? "GOLDEN POINT" : matchPhases[snap?.state]) || "等待房间";
     const text = activeCode ? `#${activeCode} · ${phase}` : phase;
     const previewStatus = $("hudStateLabel");
@@ -4784,7 +4800,7 @@
       const roster = $(`broadcast${side}Roster`);
       const players = (snap?.players || []).filter((p) => p.team === team);
       const rows = players.map((p) => [
-        p.slot % 3 + 1,
+        playerSeatLabel(p),
         p.name,
         p.alive ? `护翼 ${p.petals}/${p.maxPetals} · 击倒 ${p.ko}` : `倒地 · 击倒 ${p.ko}`,
       ]);
@@ -4891,12 +4907,76 @@
     }
   });
 
+  let refreshPresentation = true;
+  let presentedSnapshot;
+  function presentMatch(snap) {
+    if (snap === presentedSnapshot && !refreshPresentation) return;
+    presentedSnapshot = snap;
+    refreshPresentation = false;
+    const matchState = (snap?.state || "").toLowerCase();
+    if (sidelineViewport.dataset.matchState !== matchState) sidelineViewport.dataset.matchState = matchState;
+    updateBroadcastHUD(snap);
+    updateMatchScores(snap);
+    if (snap) playPrismCombatSound(snap);
+    const feed = $("hudFeed");
+    const banner = $("hudBanner");
+    const replaying = Boolean(finalReplay && camMode === "broadcast");
+    $("goldenReplay").hidden = !replaying;
+
+    if (!snap) {
+      $("hudTimer").textContent = "--:--";
+
+      banner.style.display = "none";
+      if (feed.dataset.last !== "") {
+        feed.dataset.last = "";
+        feed.innerHTML = "";
+      }
+    } else {
+      $("hudTimer").textContent = formatMatchClock(snap.timeLeft);
+
+      // Center Countdown / Paused / Summary Banner
+      if (snap.state === "COUNTDOWN") {
+        banner.style.display = "flex";
+        const cd = Math.max(1, Math.ceil(snap.countdown || 0));
+        $("bannerBig").textContent = String(cd);
+        $("bannerBig").style.color = "var(--gold)";
+        $("bannerSub").textContent = "准备开赛";
+      } else if (snap.state === "PAUSED") {
+        banner.style.display = "flex";
+        $("bannerBig").textContent = "比赛暂停";
+        $("bannerBig").style.color = "var(--gold)";
+        $("bannerSub").textContent = "比赛已暂停 · 等待头显恢复定位";
+      } else if (snap.state === "SUMMARY" && !replaying) {
+        banner.style.display = "flex";
+        if (snap.winner === 0) {
+          $("bannerBig").textContent = "蓝队获胜";
+          $("bannerBig").style.color = "var(--blue)";
+        } else if (snap.winner === 1) {
+          $("bannerBig").textContent = "红队获胜";
+          $("bannerBig").style.color = "var(--red)";
+        } else {
+          $("bannerBig").textContent = "平局";
+          $("bannerBig").style.color = "var(--gold)";
+        }
+        const mvp = snap.players?.find((p) => p.id === snap.mvpId);
+        $("bannerSub").textContent = `最终比分 · 蓝 ${snap.blueScore} : ${snap.redScore} 红` +
+          (mvp ? ` · MVP ${mvp.name} · 击倒 ${mvp.ko} / 命中 ${mvp.hits} / 破盾 ${mvp.breaks} / 防守 ${mvp.parries + mvp.saves}` : "");
+      } else {
+        banner.style.display = "none";
+      }
+
+      const evs = replaying ? [] : liveFeed(snap);
+      const feedKey = JSON.stringify(evs);
+      if (feed.dataset.last !== feedKey) {
+        feed.dataset.last = feedKey;
+        feed.replaceChildren(...evs.map(feedRow));
+      }
+    }
+  }
+
   function updateHUD() {
     updateBotRosterTools();
-    updateMatchScores(finalReplay && camMode === "broadcast" ? finalReplay.frames[finalReplay.cursor].snap : roomState);
-    const matchState = (roomState?.state || "").toLowerCase();
-    if (sidelineViewport.dataset.matchState !== matchState) sidelineViewport.dataset.matchState = matchState;
-    updateBroadcastHUD();
+    refreshPresentation = true;
     for (const [id, view] of [["broadcastOutput", "broadcast"], ["sidelineOutput", "camera"]]) {
       const output = $(id);
       output.hidden = !activeCode;
@@ -4907,70 +4987,16 @@
       if (href) output.setAttribute("href", href);
       else output.removeAttribute("href");
     }
-    const feed = $("hudFeed");
-    const banner = $("hudBanner");
     if (!broadcastOnly) updateCalibrationCard();
-    const replaying = Boolean(finalReplay && camMode === "broadcast");
-    $("goldenReplay").hidden = !replaying;
-
-    if (!roomState) {
-      $("activeRoomCode").textContent = "----";
-      $("sidebarStateTag").textContent = "未选择房间";
-      $("sidebarStateTag").className = "tag";
-      $("hudTimer").textContent = "--:--";
-
-      banner.style.display = "none";
-      if (feed.dataset.last !== "") {
-        feed.dataset.last = "";
-        feed.innerHTML = "";
-      }
-    } else {
+    if (roomState) {
       $("activeRoomCode").textContent = roomState.code;
       $("sidebarStateTag").textContent = matchPhases[roomState.state] || roomState.state;
       $("sidebarStateTag").className = roomState.state === "PAUSED" ? "tag paused" : (roomState.state === "PLAYING" ? "tag ok" : "tag");
-
-      $("hudTimer").textContent = formatMatchClock(replaying ? finalReplay.frames[finalReplay.cursor].snap.timeLeft : roomState.timeLeft);
-
-
-      // Center Countdown / Paused / Summary Banner
-      if (roomState.state === "COUNTDOWN") {
-        banner.style.display = "flex";
-        const cd = Math.max(1, Math.ceil(roomState.countdown || 0));
-        $("bannerBig").textContent = String(cd);
-        $("bannerBig").style.color = "var(--gold)";
-        $("bannerSub").textContent = "准备开赛";
-      } else if (roomState.state === "PAUSED") {
-        banner.style.display = "flex";
-        $("bannerBig").textContent = "比赛暂停";
-        $("bannerBig").style.color = "var(--gold)";
-        $("bannerSub").textContent = "比赛已暂停 · 等待头显恢复定位";
-      } else if (roomState.state === "SUMMARY" && !replaying) {
-        banner.style.display = "flex";
-        if (roomState.winner === 0) {
-          $("bannerBig").textContent = "蓝队获胜";
-          $("bannerBig").style.color = "var(--blue)";
-        } else if (roomState.winner === 1) {
-          $("bannerBig").textContent = "红队获胜";
-          $("bannerBig").style.color = "var(--red)";
-        } else {
-          $("bannerBig").textContent = "平局";
-          $("bannerBig").style.color = "var(--gold)";
-        }
-        const mvp = roomState.players?.find((p) => p.id === roomState.mvpId);
-        $("bannerSub").textContent = `最终比分 · ${roomState.redScore} : ${roomState.blueScore}` +
-          (mvp ? ` · MVP ${mvp.name} · 击倒 ${mvp.ko} / 命中 ${mvp.hits} / 破盾 ${mvp.breaks} / 防守 ${mvp.parries + mvp.saves}` : "");
-      } else {
-        banner.style.display = "none";
-      }
-
-      const evs = replaying ? [] : liveFeed(roomState);
-      const feedKey = JSON.stringify(evs);
-      if (feed.dataset.last !== feedKey) {
-        feed.dataset.last = feedKey;
-        feed.replaceChildren(...evs.map(feedRow));
-      }
+    } else {
+      $("activeRoomCode").textContent = "----";
+      $("sidebarStateTag").textContent = "未选择房间";
+      $("sidebarStateTag").className = "tag";
     }
-
     if (broadcastOnly) return;
     // POV Telemetry Badge
     const watched = (roomState && roomState.players) ? roomState.players.find((p) => p.id === watchPlayerId) : null;
@@ -4985,13 +5011,12 @@
       $("povTitleText").textContent = "头显投屏";
       $("povSubText").textContent = "正在采集 PICO Cast 窗口。";
     } else if (camMode === "first" && watched) {
-      const side = watched.team === 0 ? "BLUE" : "RED";
       const isWebrtcMr = mainFpvState.mode === "webrtc";
       const isRealMr = isWebrtcMr || mainFpvState.mode === "cast" || (watchedDev && watchedDev.fpvSource === "cast");
       const fpvTag = mainFpvState.live
         ? (isWebrtcMr ? "[WebRTC MR 零转码]" : (isRealMr ? "[VR 相机 MR 实景]" : "[软件渲染 FPV]"))
         : (firstPersonSlate() ? "[等待头显投屏]" : "[游戏重建画面]");
-      $("povTitleText").textContent = `${watched.name} · ${side === "BLUE" ? "蓝队" : "红队"} #${watched.slot + 1} ${fpvTag}`;
+      $("povTitleText").textContent = `${watched.name} · ${playerSeatLabel(watched)} ${fpvTag}`;
       const [hx, hy, hz] = watched.headPos;
       const fwd = quatRotate(watched.headRot, [0, 0, 1]);
       const yawDeg = Math.round((Math.atan2(fwd[0], fwd[2]) * 180) / Math.PI);
@@ -5094,7 +5119,7 @@
     for (const p of players) {
       const btn = document.createElement("button");
       btn.className = `pov-chip ${p.team === 0 ? "blue" : "red"} ${p.id === watchPlayerId ? "selected" : ""}`;
-      btn.textContent = `[${p.slot + 1}] ${p.name}${hasDeviceFpv(p.id) ? " 📹" : ""}`;
+      btn.textContent = `${playerSeatLabel(p)} · ${p.name}（快捷键 ${p.slot + 1}）${hasDeviceFpv(p.id) ? " 📹" : ""}`;
       btn.onclick = () => selectPov(p.id);
       strip.appendChild(btn);
     }
@@ -6321,7 +6346,7 @@
     // Floating Nameplate & Petal Counter above head
     const tagProj = projectWorld(cam, [hx, hy + 0.44, hz]);
     if (tagProj && tagProj[2] < 22) {
-      const label = cam.isBroadcast ? `#${p.slot % 3 + 1}` : `${p.name} · ${p.petals}/${maxP}`;
+      const label = cam.isBroadcast || cam.isReal ? playerSeatLabel(p) : `${p.name} · ${p.petals}/${maxP}`;
       c.font = "700 11px ui-monospace, monospace";
       const tw = c.measureText(label).width;
       const bx = tagProj[0] - tw * 0.5 - 7;
@@ -6494,7 +6519,7 @@
       const projections = [];
       for (const p of players) {
         if (p.online === false || p.isBot) continue;
-        const sp = smoothPoses.get(p.id) || p;
+        const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
         if (!sp.headPos) continue;
         const head = sp.headPos;
         const chest = p.chestPos && p.headPos
@@ -6528,7 +6553,7 @@
       }
     }
     for (const p of players) {
-      const sp = smoothPoses.get(p.id) || p;
+      const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
       const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
       if (!isSelf && sp.headPos && (!cam.isReal || p.isBot)) {
         const depth = toCamSpace(cam, sp.headPos)[2];
@@ -7650,7 +7675,7 @@ void main() {
       }
       for (const p of players) {
         if (!p.alive) continue;
-        const sp = smoothPoses.get(p.id) || p;
+        const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
         pushLight(sp.headPos[0], .9, sp.headPos[2], 2.1, ...prismRgb(prismTeam(p.team)), .37);
       }
 
@@ -7710,7 +7735,7 @@ void main() {
       const playerExtras = [];
       const deadPlayers = [];
       for (const p of players) {
-        const sp = smoothPoses.get(p.id) || p;
+        const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
         const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
         if (isSelf) continue;
         if (p.alive) {
@@ -7774,7 +7799,7 @@ void main() {
       const vfxQueue = [];
       for (const p of players) {
         if (!p.shieldActive || !p.alive) continue;
-        const sp = smoothPoses.get(p.id) || p;
+        const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
         const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
         vfxQueue.push({
           depth: toCamSpace(cam, sp.shieldPos)[2],
@@ -7936,7 +7961,7 @@ void main() {
   function renderWebGLOverlay2D(c, W, H, cam, players, clear = true) {
     if (clear) c.clearRect(0, 0, W, H);
     for (const p of players) {
-      const sp = smoothPoses.get(p.id) || p;
+      const sp = cam.isReal ? p : smoothPoses.get(p.id) || p;
       const isSelf = cam.isFirstPerson && cam.watchedPlayer && cam.watchedPlayer.id === p.id;
       if (isSelf) continue;
       const [hx, hy, hz] = sp.headPos;
@@ -7947,8 +7972,8 @@ void main() {
       const maxP = p.maxPetals || 4;
       const alive = p.alive;
       const accent = isBlue ? "#00E8C6" : "#FF4A26";
-      const label = cam.isBroadcast
-        ? `#${p.slot % 3 + 1}`
+      const label = cam.isBroadcast || cam.isReal
+        ? playerSeatLabel(p)
         : (alive ? `${p.name}` : `${p.name} [K.O.]`);
 
       c.font = "800 11px 'JetBrains Mono', ui-monospace, monospace";
@@ -8119,13 +8144,13 @@ void main() {
         c.fillStyle = "#F4F6FA";
         c.textAlign = "left";
         c.textBaseline = "middle";
-        c.fillText(tile.item.name, 9, h - 20, w - 20);
+        c.fillText(tile.item.player ? `${playerSeatLabel(tile.item.player)} · ${tile.item.name}` : tile.item.name, 9, h - 20, w - 20);
       }
       c.restore();
     }
   }
 
-  function drawStudioShot(c, mode, nowSec, useWebGL = false, program = false) {
+  function drawStudioShot(c, mode, nowSec, useWebGL = false, program = false, frame = null) {
     const { width: W, height: H } = c.canvas;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.fillStyle = "#10131A";
@@ -8135,11 +8160,8 @@ void main() {
         drawSlate(c, W, H, yoloCalib.active ? "场边机位标定中" : "场边摄像头未连接");
         return;
       }
-      const delay = clamp(Number($("sidelineDelay").value) || 0, 0, 500);
-      const snap = broadcastLinkStatus ? null : delay
-        ? sidelineSnapshots.findLast((entry) => entry.time <= nowSec * 1000 - delay)?.snap
-        : roomState;
-      renderSideline(c, W, H, snap?.players || [], snap?.orbs || [], snap?.impacts || [], nowSec);
+      const {snap, time} = frame || sidelineFrame(nowSec);
+      renderSideline(c, W, H, snap?.players || [], snap?.orbs || [], snap?.impacts || [], time);
       return;
     }
     if (mode === "wall") {
@@ -8158,24 +8180,34 @@ void main() {
       drawContained(c, canvas, 0, 0, W, H);
       return;
     }
-    const players = roomState?.players || [];
-    const camera = buildCamera(W, H, nowSec, mode);
-    renderCameraView(c, W, H, camera, players, roomState?.orbs || [], roomState?.impacts || [], nowSec);
+    const snap = frame ? frame.snap : roomState;
+    const time = frame?.time ?? nowSec;
+    const camera = buildCamera(W, H, time, mode);
+    renderCameraView(c, W, H, camera, snap?.players || [], snap?.orbs || [], snap?.impacts || [], time);
   }
 
-  function drawProgramHud(c, ts) {
+  const scoreCrests = {
+    blue: new Path2D($("wingBadge").getAttribute("d")),
+    red: new Path2D($("riftBadge").getAttribute("d")),
+  };
+
+  function drawProgramHud(c, ts, snap) {
     c.textAlign = "center";
     c.textBaseline = "middle";
-    const snap = finalReplay && camMode === "broadcast" ? finalReplay.frames[finalReplay.cursor].snap : roomState;
-    for (const [team, name, x, color] of [["red", "红队", 384, PRISM.red], ["blue", "蓝队", 738, PRISM.blue]]) {
+
+    for (const [team, name, x, color] of [["blue", "蓝队", 384, PRISM.blue], ["red", "红队", 738, PRISM.red]]) {
       const progress = clamp((ts - (scorePulseAt[team] ?? -1000)) / 380, 0, 1);
       prismPanel(c, x, 18, 158, 56, color);
+      c.save();
       c.fillStyle = prismCss(color);
+      c.translate(x + (team === "blue" ? 9 : 125), 34);
+      c.fill(scoreCrests[team]);
+      c.restore();
       c.fillStyle = "#F4F6FA";
       c.font = "700 17px system-ui";
-      c.fillText(name, x + (team === "red" ? 42 : 116), 46);
+      c.fillText(name, x + (team === "blue" ? 54 : 103), 46);
       c.font = `900 ${Math.round(36 + 7 * Math.sin(progress * Math.PI))}px system-ui`;
-      c.fillText(String(snap?.[`${team}Score`] ?? "—"), x + (team === "red" ? 112 : 46), 46);
+      c.fillText(String(snap?.[`${team}Score`] ?? "—"), x + (team === "blue" ? 112 : 46), 46);
     }
     prismPanel(c, 542, 18, 196, 56, PRISM.ceramic);
     c.fillStyle = prismCss(PRISM.ceramic);
@@ -8218,7 +8250,7 @@ void main() {
     }
   }
 
-  function renderStudio(ts, useWebGL) {
+  function renderStudio(ts, useWebGL, frame) {
     const nowSec = ts / 1000;
     if ($("sidelineDialog").open) {
       drawStudioShot(sidelineSetupContext, "sideline", nowSec);
@@ -8234,8 +8266,8 @@ void main() {
     }
     if ((programStream || activeRecording) && ts - lastProgramAt >= 31) {
       lastProgramAt = ts;
-      drawStudioShot(programContext, camMode, nowSec, useWebGL, true);
-      drawProgramHud(programContext, ts);
+      drawStudioShot(programContext, camMode, nowSec, useWebGL, true, frame);
+      drawProgramHud(programContext, ts, frame.snap);
     }
   }
 
@@ -8367,8 +8399,7 @@ void main() {
     let stream;
     try {
       const now = performance.now();
-      drawStudioShot(programContext, camMode, now / 1000, false, true);
-      drawProgramHud(programContext, now);
+      lastProgramAt = -Infinity;
       stream = programCanvas.captureStream(30);
       const mimeType = ["video/mp4;codecs=avc1.42001f", "video/mp4", "video/webm;codecs=vp8", "video/webm"]
         .find((type) => MediaRecorder.isTypeSupported(type));
@@ -8542,31 +8573,12 @@ void main() {
     const nowSec = ts / 1000;
 
     // Smoothly interpolate all player poses + track planar speed for WebGL stride animation
-    let frameState = roomState;
-    let visualTime = nowSec;
     const replay = replayFrame(nowSec);
-    if (replay) {
-      frameState = replay.snap;
-      visualTime = replay.time;
-      const clock = formatMatchClock(frameState.timeLeft);
-      for (const id of ["hudTimer", "broadcastTimer"]) {
-        if ($(id).textContent !== clock) $(id).textContent = clock;
-      }
-      for (const [team, labels] of Object.entries(scoreLabels)) {
-        const score = String(frameState[`${team}Score`] ?? "—");
-        for (const label of labels) if (label.textContent !== score) label.textContent = score;
-      }
-    }
-    if (cameraOutput || camMode === "sideline" || (!broadcastOnly && sidelineVideo.srcObject)) refreshSidelineCalibration();
-    if (cameraOutput || camMode === "sideline") {
-      const delayMs = clamp(Number($("sidelineDelay").value) || 0, 0, 500);
-      if (!roomState || broadcastLinkStatus) frameState = null;
-      else if (delayMs) {
-        const cutoff = performance.now() - delayMs;
-        visualTime -= delayMs / 1000;
-        frameState = sidelineSnapshots.findLast((entry) => entry.time <= cutoff)?.snap || null;
-      }
-    }
+    const sideline = cameraOutput || camMode === "sideline";
+    if (sideline || (!broadcastOnly && sidelineVideo.srcObject)) refreshSidelineCalibration();
+    const frame = sideline ? sidelineFrame(nowSec) : replay || {snap: roomState, time: nowSec};
+    const {snap: frameState, time: visualTime} = frame;
+    presentMatch(frameState);
     const players = frameState?.players || [];
     const orbs = frameState?.orbs || [];
     const impacts = frameState?.impacts || [];
@@ -8653,7 +8665,7 @@ void main() {
       }
     }
 
-    if (!broadcastOnly) renderStudio(ts, useWebGLNow);
+    if (!broadcastOnly) renderStudio(ts, useWebGLNow, frame);
     } catch (renderErr) {
       console.error("renderFrame error:", renderErr);
     }
@@ -8680,7 +8692,7 @@ void main() {
     } catch (_) {}
     if (!activeCode) {
       broadcastLinkStatus = "等待创建房间";
-      updateBroadcastHUD();
+      refreshPresentation = true;
       setTimeout(autoAttachBroadcastRoom, 2500);
     }
   }

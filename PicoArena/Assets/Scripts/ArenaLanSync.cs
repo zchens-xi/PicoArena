@@ -279,10 +279,23 @@ namespace PicoArena
         private string crewRoom = "";
         internal bool HasCrewCall => CrewCall != null && Time.unscaledTime < CrewCallUntil && CurrentRoom != null
             && CrewCall.room == CurrentRoom.code && CurrentRoom.state == "PLAYING" && CrewCall.team == LocalTeam;
+        internal enum CrewAction { Request, Respond, Waiting, Acknowledged }
+
+        internal static CrewAction NextCrewAction(CrewCallDto call, string localId)
+        {
+            if (call == null) return CrewAction.Request;
+            if (call.kind == "ack") return CrewAction.Acknowledged;
+            return call.actor == localId ? CrewAction.Waiting : CrewAction.Respond;
+        }
+
+        internal CrewAction CurrentCrewAction => NextCrewAction(HasCrewCall ? CrewCall : null, LocalId);
+
         internal void SendCrewCall()
         {
             if (!InRoom || !HasRoomTraffic || CurrentRoom.state != "PLAYING") return;
-            bool answer = HasCrewCall && CrewCall.kind == "ask" && CrewCall.actor != LocalId;
+            var action = CurrentCrewAction;
+            if (action != CrewAction.Request && action != CrewAction.Respond) return;
+            bool answer = action == CrewAction.Respond;
             string op = answer ? "ack" : "ask"; int id = answer ? CrewCall.reference : 0;
             SendJsonControl(MsgCrewCall, "{\"id\":\"" + EscapeJson(LocalId) + "\",\"kind\":\"" + op + "\",\"ref\":" + id + "}");
         }

@@ -82,7 +82,7 @@ namespace PicoArena
                     int i=k+s*3;float y=1.745f-k*.192f;
                     g.Strip(x,y,1.50f,.162f,.04f,2.66f,N2,Night);
                     g.Strip(x-.671f,y,.112f,.162f,.038f,2.64f,deep,lo);
-                    PhaseType(p,(i+1).ToString("00"),x-.666f,y,2.60f,.073f,Chalk);
+                    PhaseType(p,(k+1).ToString(),x-.666f,y,2.60f,.073f,Chalk);
                     crewNames[i]=PhaseType(p,"",x-.535f,y,2.60f,.117f,Chalk,true);
                     crewPresence[i]=PhaseType(p,"",x+.46f,y,2.60f,.077f,hi);
                 }
@@ -242,17 +242,25 @@ namespace PicoArena
             phaseBlueScore.text=r.blueScore.ToString(); phaseRedScore.text=r.redScore.ToString();
             liveClock.text=paused?"暂停":r.state=="COUNTDOWN"?"T–"+Mathf.CeilToInt(r.countdown):r.overtime?"加时":TimeSpan.FromSeconds(Math.Max(0,Math.Ceiling(r.timeLeft))).ToString(@"mm\:ss");
             var me=CrewSeat(r,lanSync.LocalSlot);string input=isDesktop?"F":"左摇杆按下";
-            liveSelf.text=(me==null?"等待席位":(lanSync.LocalTeam==0?"蓝 ":"红 ")+(me.slot+1).ToString("00")+"  /  "+(!me.alive?"复活中":"护盾 "+me.shieldHp));
+            liveSelf.text=(me==null?"等待席位":(me.team==0?"蓝 ":"红 ")+(me.slot%3+1)+"  /  "+(!me.alive?"复活中":"护盾 "+me.shieldHp));
             bool teammate=false;if(r.players!=null)foreach(var p in r.players)
                 if(p!=null&&p.id!=lanSync.LocalId&&p.team==lanSync.LocalTeam&&p.online&&!p.isBot){teammate=true;break;}
-            phaseSeat.text=paused?"等待恢复":IsOnlineDead?"队内频道只读":teammate?input+"  /  请求接应":"队内频道  /  等待队友";
+            var activeCall = lanSync.HasCrewCall ? lanSync.CrewCall : null;
+            var caller = activeCall == null ? null : Array.Find(r.players ?? Array.Empty<RoomPlayerDto>(), p => p != null && p.id == activeCall.actor);
+            string who = activeCall?.actor == lanSync.LocalId ? "你" : caller == null ? "队友" : CrewName(caller.name);
+            string hint = lanSync.CurrentCrewAction switch {
+                ArenaLanSync.CrewAction.Respond => input + "  /  回应" + who,
+                ArenaLanSync.CrewAction.Waiting => "已呼叫 · 等待接应",
+                ArenaLanSync.CrewAction.Acknowledged => "已接应",
+                _ => input + "  /  请求接应"
+            };
+            phaseSeat.text=r.state=="COUNTDOWN"?"等待开赛":paused?"等待恢复":IsOnlineDead?"队内频道只读":teammate?hint:"队内频道  /  等待队友";
             bool show=false;
             if(paused){show=true;liveCall.text=lanSync.HasRoomTraffic?"暂停 · 等待定位":"连接中断 · 正在重连";}
             else if(r.state=="COUNTDOWN"){show=true;liveCall.text="双方入场  /  "+Mathf.CeilToInt(r.countdown);}
-            else if(r.state=="PLAYING"&&lanSync.HasCrewCall){
-                var call=lanSync.CrewCall; var sender=Array.Find(r.players??Array.Empty<RoomPlayerDto>(),q=>q!=null&&q.id==call.actor);
-                string who=call.actor==lanSync.LocalId?"你":sender==null?"队友":CrewName(sender.name);
-                show=true;liveCall.text=call.kind=="ack"?who+"  已接应":call.actor==lanSync.LocalId?"已呼叫 · 等待接应":who+" 呼叫 · "+input+" 回应";
+            else if(r.state=="PLAYING"&&activeCall!=null){
+                var call=activeCall;
+                show=true;liveCall.text=call.kind=="ack"?who+"  已接应":call.actor==lanSync.LocalId?"已呼叫 · 等待接应":who+" 呼叫接应";
                 if(call.serial!=phaseEventSerial){phaseEventSerial=call.serial;phaseEventAt=Time.unscaledTime;if(!isDesktop)SendHaptic(XRNode.LeftHand,.22f,.045f);}
             }
             if(phaseEvent.gameObject.activeSelf!=show)phaseEvent.gameObject.SetActive(show);
