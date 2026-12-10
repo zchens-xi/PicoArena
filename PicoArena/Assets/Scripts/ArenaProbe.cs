@@ -127,7 +127,7 @@ namespace PicoArena
         private int manualCornerCount;
         // A manual room ID identifies one physical layout for this XR session.
         private string savedManualAnchor;
-        private Pose savedManualPose;
+        private UnityEngine.Pose savedManualPose;
         private Vector2 savedManualSize;
         private float[] manualCornerOffsets;
         internal Vector2 MeasuredCourtSize { get; private set; }
@@ -208,7 +208,7 @@ namespace PicoArena
 
         private void RestoreManualCourt()
         {
-            Pose pose = ArenaSpace.ApplyCourtCornerOffsets(savedManualPose, savedManualSize, manualCornerOffsets);
+            UnityEngine.Pose pose = ArenaSpace.ApplyCourtCornerOffsets(savedManualPose, savedManualSize, manualCornerOffsets);
             SetTrackedArenaPose(pose.position, pose.rotation);
             MeasuredCourtSize = savedManualSize;
             SharedAnchorLocated = true;
@@ -224,7 +224,7 @@ namespace PicoArena
                 RestoreManualCourt();
         }
 
-        internal void SaveManualCourt(Pose court, Vector2 size)
+        internal void SaveManualCourt(UnityEngine.Pose court, Vector2 size)
         {
             savedManualAnchor = currentRoomAnchor;
             savedManualPose = court;
