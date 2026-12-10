@@ -653,7 +653,23 @@
   .tactic-overload { color: #FF4A26; font-weight: 750; }
   .tactic-stats { color: #F4F6FA; font-size: 11px; }
   .matchup-offset { align-self: start; justify-self: start; margin-top: 2px; white-space: nowrap; }
-  .offset-grid { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; margin-block: 13px; }
+  #offsetDialog { width: min(1080px, calc(100% - 24px)); }
+  #offsetDialog h3 { font-size: 13px; }
+  #offsetDevice { font-size: 12px; color: var(--text-soft); margin-top: 3px; }
+  .offset-layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(250px, 1fr); gap: 16px; margin-top: 14px; }
+  .offset-layout:has(#offsetPreview[hidden]) { grid-template-columns: 1fr; }
+  .offset-video { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 9;
+    margin-block: 8px; background: #10131A; border: 1px solid var(--hairline); color: var(--text-soft); }
+  .offset-video p, .offset-help, .offset-approval p { font-size: 12px; }
+  .offset-help { color: var(--text-soft); margin-block: 8px; }
+  .offset-capture { display: flex; flex-wrap: wrap; gap: 6px; }
+  .offset-grid { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; margin-block: 10px; }
+  #offsetValues, #offsetCornerValues { font: 12px var(--mono); margin-block: 8px; }
+  .offset-approval, #offsetCorners { border-top: 1px solid var(--hairline); padding-top: 10px; margin-top: 10px; }
+  .offset-confirmed { color: var(--accent); font-size: 11px; }
+  .offset-approval p, #offsetCorners summary { margin-bottom: 7px; }
+  @media (max-width: 680px) { .offset-layout { grid-template-columns: 1fr; } }
+
   .replay-bug { position: absolute; z-index: 9; bottom: 17px; left: 15px; padding: 9px 16px;
     color: #DFFF00; background: #10131AF2; border-left: 4px solid #DFFF00;
     clip-path: polygon(9px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 15px) 100%, 0 100%, 0 5px); }
@@ -885,32 +901,55 @@
         <canvas id="sidelineSetupCanvas" width="960" height="540" aria-label="场地标定画面"></canvas>
       </dialog>
       <dialog class="studio-dialog" id="offsetDialog" aria-labelledby="offsetHeading">
-        <header><h2 id="offsetHeading">校准微调</h2><form method="dialog"><button class="btn" type="submit">关闭</button></form></header>
-        <p id="offsetDevice"></p>
-        <fieldset id="offsetCorners" hidden>
-          <legend>四角微调</legend>
-          <label>角点
-            <select id="offsetCorner">
-              <option value="0">蓝左</option><option value="1">蓝右</option>
-              <option value="2">红右</option><option value="3">红左</option>
-            </select>
-          </label>
-          <p>面对红方，+X 向右，+Z 向红方。调整后在该头显内核对场地边线与地贴。</p>
-          <div class="offset-grid">
-            <span>X</span><button class="btn" data-offset-corner data-offset-axis="x" data-step="-1">−1 cm</button><button class="btn" data-offset-corner data-offset-axis="x" data-step="1">+1 cm</button>
-            <span>Z</span><button class="btn" data-offset-corner data-offset-axis="z" data-step="-1">−1 cm</button><button class="btn" data-offset-corner data-offset-axis="z" data-step="1">+1 cm</button>
-          </div>
-          <button class="btn" data-offset-corner data-offset-axis="reset">清零当前角点</button>
-          <p id="offsetCornerValues" role="status"></p>
-        </fieldset>
-        <p>整场平移和旋转</p>
-        <div class="offset-grid">
-          <span>ΔX</span><button class="btn" data-offset-axis="x" data-step="-1">−5 cm</button><button class="btn" data-offset-axis="x" data-step="1">+5 cm</button>
-          <span>ΔZ</span><button class="btn" data-offset-axis="z" data-step="-1">−5 cm</button><button class="btn" data-offset-axis="z" data-step="1">+5 cm</button>
-          <span>ΔYaw</span><button class="btn" data-offset-axis="yaw" data-step="-1">−2°</button><button class="btn" data-offset-axis="yaw" data-step="1">+2°</button>
+        <header>
+          <div><h2 id="offsetHeading">校准微调</h2><p id="offsetDevice"></p></div>
+          <form method="dialog"><button class="btn" type="submit">关闭</button></form>
+        </header>
+        <div class="offset-layout">
+          <section id="offsetPreview" aria-label="所选头显的实景第一视角" hidden>
+            <h3>实景第一视角</h3>
+            <div class="offset-video" id="offsetVideo" data-camera-mode="first">
+              <p>等待这台 PICO 的实景投屏</p>
+            </div>
+            <div class="offset-capture">
+              <button class="btn btn-xs" id="offsetCapture" type="button">采集此头显投屏窗口</button>
+              <button class="btn btn-xs" id="offsetStopCapture" type="button" hidden>停止采集</button>
+            </div>
+            <p id="offsetCaptureFeedback" class="offset-help" role="status"></p>
+            <p class="offset-help">让佩戴者看向地贴。画面应同时看到实体地贴和虚拟十字。投屏不可用时，由佩戴者直接在头显内核对。</p>
+          </section>
+          <section class="offset-controls" aria-label="场地位置与朝向">
+            <h3>整场平移和旋转</h3>
+            <p class="offset-help" id="offsetGuide" hidden>面向红方。先看近端，把十字中心移到地贴中心。再看远端微转，最后复核其余角点。</p>
+            <div class="offset-grid">
+              <span>左右 X</span><button class="btn" type="button" data-offset-axis="x" data-step="-1">左移 5 cm</button><button class="btn" type="button" data-offset-axis="x" data-step="1">右移 5 cm</button>
+              <span>前后 Z</span><button class="btn" type="button" data-offset-axis="z" data-step="-1">后移 5 cm</button><button class="btn" type="button" data-offset-axis="z" data-step="1">前移 5 cm</button>
+              <span>旋转</span><button class="btn" type="button" data-offset-axis="yaw" data-step="-1">左转 2°</button><button class="btn" type="button" data-offset-axis="yaw" data-step="1">右转 2°</button>
+            </div>
+            <p id="offsetValues" role="status"></p>
+            <p id="offsetError" class="offset-help" role="alert"></p>
+            <button class="btn btn-xs" type="button" data-offset-axis="reset">清零整场偏移</button>
+            <div class="offset-approval" id="offsetApproval" hidden>
+              <p id="offsetApprovalStatus" role="status"></p>
+              <button class="btn btn-primary" type="button" id="offsetConfirm" disabled>确认对齐</button>
+            </div>
+            <details id="offsetCorners" hidden>
+              <summary>逐角微调</summary>
+              <label>角点
+                <select id="offsetCorner">
+                  <option value="0">蓝左</option><option value="1">蓝右</option>
+                  <option value="2">红右</option><option value="3">红左</option>
+                </select>
+              </label>
+              <div class="offset-grid">
+                <span>X</span><button class="btn" type="button" data-offset-corner data-offset-axis="x" data-step="-1">−1 cm</button><button class="btn" type="button" data-offset-corner data-offset-axis="x" data-step="1">+1 cm</button>
+                <span>Z</span><button class="btn" type="button" data-offset-corner data-offset-axis="z" data-step="-1">−1 cm</button><button class="btn" type="button" data-offset-corner data-offset-axis="z" data-step="1">+1 cm</button>
+              </div>
+              <p id="offsetCornerValues" role="status"></p>
+              <button class="btn btn-xs" type="button" data-offset-corner data-offset-axis="reset">清零当前角点</button>
+            </details>
+          </section>
         </div>
-        <button class="btn" data-offset-axis="reset">清零整场偏移</button>
-        <p id="offsetValues" role="status"></p>
       </dialog>
       <dialog class="studio-dialog" id="replayDialog" aria-labelledby="replayHeading">
         <header><h2 id="replayHeading">对局录像</h2><form method="dialog"><button class="btn" type="submit">关闭</button></form></header>
@@ -1163,6 +1202,7 @@
   let lastFpvWatchKey = "";
   let lastFpvWatchSentAt = 0;
   let displayCaptureStream = null;
+  let displayCaptureDeviceId = "";
   let displayCapturePending = false;
   let pinnedFpvPlayer = null;
 
@@ -1406,41 +1446,109 @@
   }
 
   let offsetRoomCode = "", offsetAnchorId = "";
+  let offsetBusy = false;
+  let offsetFpvPlaceholder = null;
+
+  function offsetPlayer(snap) {
+    if (snap?.code !== offsetRoomCode || snap.anchorId !== offsetAnchorId) return null;
+    if (offsetAnchorId.startsWith("manual:") && snap.state !== "WAITING") return null;
+    return snap.players?.find((player) => player.id === offsetClientId) || null;
+  }
+
+  function offsetPreviewActive() {
+    return $("offsetDialog").open && offsetAnchorId.startsWith("manual:");
+  }
 
   function updateOffsetValues(snap) {
-    const manual = offsetAnchorId.startsWith("manual:");
-    const p = snap?.code === offsetRoomCode && snap.anchorId === offsetAnchorId &&
-      (!manual || snap.state === "WAITING") && snap.players?.find((player) => player.id === offsetClientId);
+    const p = offsetPlayer(snap);
     if (!p) {
       if ($("offsetDialog").open) $("offsetDialog").close();
       return;
     }
+    const manual = offsetAnchorId.startsWith("manual:");
     $("offsetDevice").textContent = p.name;
-    $("offsetCorners").hidden = !manual;
+    for (const id of ["offsetPreview", "offsetGuide", "offsetCorners", "offsetApproval"]) $(id).hidden = !manual;
+    for (const button of $("offsetDialog").querySelectorAll("[data-offset-axis], #offsetCorner"))
+      button.disabled = offsetBusy;
     const i = 2 * Number($("offsetCorner").value);
     const cornerX = Math.round((p.courtCornerOffsets?.[i] || 0) * 100);
     const cornerZ = Math.round((p.courtCornerOffsets?.[i + 1] || 0) * 100);
     $("offsetCornerValues").textContent = `ΔX ${cornerX} cm  ·  ΔZ ${cornerZ} cm`;
     $("offsetValues").textContent = `ΔX ${Math.round((p.offsetX || 0)*100)} cm  ·  ΔZ ${Math.round((p.offsetZ || 0)*100)} cm  ·  ΔYaw ${p.offsetYaw || 0}°`;
+    const ready = p.online && p.located && Boolean(p.courtSampleId);
+    $("offsetApprovalStatus").textContent = !p.online ? "头显离线"
+      : !ready ? "等待头显完成定位并应用当前偏移"
+      : p.alignmentConfirmed ? "已确认对齐" : "头显已应用 · 请核对四角后确认";
+    $("offsetConfirm").disabled = offsetBusy || !ready || p.alignmentConfirmed;
   }
 
+  function openOffsetDialog(player) {
+    offsetClientId = player.id;
+    offsetRoomCode = roomState.code;
+    offsetAnchorId = roomState.anchorId || "";
+    $("offsetCorner").value = "0";
+    $("offsetCorners").open = false;
+    $("offsetCaptureFeedback").textContent = "";
+    $("offsetError").textContent = "";
+    const manual = offsetAnchorId.startsWith("manual:");
+    const steps = manual ? ["1 cm", "0.5°"] : ["5 cm", "2°"];
+    const labels = {x: ["左移", "右移"], z: ["后移", "前移"], yaw: ["左转", "右转"]};
+    for (const [axis, directions] of Object.entries(labels)) {
+      const buttons = $("offsetDialog").querySelectorAll(`[data-offset-axis="${axis}"]:not([data-offset-corner])`);
+      buttons.forEach((button, index) => { button.textContent = `${directions[index]} ${steps[axis === "yaw" ? 1 : 0]}`; });
+    }
+    updateOffsetValues(roomState);
+    $("offsetDialog").showModal();
+    if (manual) {
+      const layer = $("fpvLayer");
+      offsetFpvPlaceholder = document.createComment("FPV viewport");
+      layer.before(offsetFpvPlaceholder);
+      $("offsetVideo").append(layer);
+      mainFpvState.retryAfter = 0;
+      syncMainFpvStream();
+      updateCaptureButtons();
+    }
+  }
+
+  $("offsetDialog").addEventListener("close", () => {
+    if (!offsetFpvPlaceholder || $("offsetDialog").open) return;
+    offsetFpvPlaceholder.replaceWith($("fpvLayer"));
+    offsetFpvPlaceholder = null;
+    if (displayCaptureDeviceId) stopDisplayCapture(true);
+    mainFpvState.retryAfter = 0;
+    syncMainFpvStream();
+    updateCaptureButtons();
+  });
+  $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
+  $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(true));
   $("offsetCorner").addEventListener("change", () => updateOffsetValues(roomState));
   $("offsetDialog").addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-offset-axis]");
-    if (!button || activeCode !== offsetRoomCode || !offsetClientId) return;
+    const button = event.target.closest("[data-offset-axis], #offsetConfirm");
+    const p = offsetPlayer(roomState);
+    if (!button || !p || activeCode !== offsetRoomCode || offsetBusy || button.disabled) return;
     const code = offsetRoomCode;
-    const controls = $("offsetDialog").querySelectorAll("[data-offset-axis], #offsetCorner");
-    for (const control of controls) control.disabled = true;
-    const body = {id: offsetClientId, axis: button.dataset.offsetAxis,
-      step: Number(button.dataset.step || 0), expectedAnchorId: offsetAnchorId};
-    if (button.hasAttribute("data-offset-corner")) body.corner = Number($("offsetCorner").value);
+    const confirm = button.id === "offsetConfirm";
+    const body = {id: offsetClientId, expectedAnchorId: offsetAnchorId};
+    if (confirm) {
+      body.expectedOffsetRevision = p.offsetRevision;
+      body.expectedSampleId = p.courtSampleId;
+    } else {
+      body.axis = button.dataset.offsetAxis;
+      body.step = Number(button.dataset.step || 0);
+      if (button.hasAttribute("data-offset-corner")) body.corner = Number($("offsetCorner").value);
+    }
+    offsetBusy = true;
+    $("offsetError").textContent = "";
+    updateOffsetValues(roomState);
     try {
-      const snap = await api("POST", `/api/rooms/${encodeURIComponent(code)}/offset`, body);
+      const action = confirm ? "confirm-alignment" : "offset";
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(code)}/${action}`, body);
       if (snap.code === activeCode) onStateUpdate(snap);
     } catch (error) {
-      showToast(error.message);
+      $("offsetError").textContent = error.message;
     } finally {
-      for (const control of controls) control.disabled = false;
+      offsetBusy = false;
+      updateOffsetValues(roomState);
     }
   });
 
@@ -3799,6 +3907,7 @@
 
   function switchActiveRoom(code) {
     if (activeCode !== code) {
+      if ($("offsetDialog").open) $("offsetDialog").close();
       cancelRosterMove();
       resetRecordingRoom("已切换房间");
       sidelineSnapshots.length = 0;
@@ -4218,6 +4327,8 @@
     startBtn.classList.toggle("capture-on", active);
     startBtn.textContent = active ? "更换投屏来源" : "采集头显投屏";
     stopBtn.hidden = !active;
+    $("offsetCapture").disabled = displayCapturePending;
+    $("offsetStopCapture").hidden = !active || displayCaptureDeviceId !== offsetClientId;
   }
 
   function stopDisplayCapture(silent = false) {
@@ -4228,6 +4339,7 @@
       }
       displayCaptureStream = null;
     }
+    displayCaptureDeviceId = "";
     if (video) {
       video.srcObject = null;
       video.classList.remove("live");
@@ -4238,10 +4350,16 @@
     if (!silent) showToast("已停止浏览器投屏采集");
   }
 
-  async function startDisplayCapture() {
+  async function startDisplayCapture(forOffset = false) {
     if (displayCapturePending) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-      showToast("当前浏览器不支持 getDisplayMedia，请在电脑端 Chrome / Edge 打开");
+    const target = forOffset === true && offsetPreviewActive() ? offsetClientId : "";
+    const room = offsetRoomCode;
+    const notify = (message) => {
+      if (target) $("offsetCaptureFeedback").textContent = message;
+      else showToast(message);
+    };
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      notify("当前浏览器无法采集投屏，请使用电脑端 Chrome 或 Edge");
       return;
     }
     displayCapturePending = true;
@@ -4251,10 +4369,14 @@
         video: true,
         audio: false,
       });
+      if (target && (!offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode)) {
+        for (const item of stream.getTracks()) item.stop();
+        return;
+      }
       const track = stream.getVideoTracks()[0];
       if (!track) {
         for (const item of stream.getTracks()) item.stop();
-        showToast("未获取到视频轨道，请重新选择 PICO 投屏窗口");
+        notify("未获取到视频轨道，请重新选择 PICO 投屏窗口");
         return;
       }
       if (displayCaptureStream) {
@@ -4263,6 +4385,7 @@
         }
       }
       displayCaptureStream = stream;
+      displayCaptureDeviceId = target;
       const video = $("fpvCaptureVideo");
       if (video) {
         video.srcObject = stream;
@@ -4271,13 +4394,14 @@
       track.addEventListener("ended", () => {
         if (displayCaptureStream !== stream) return;
         stopDisplayCapture(true);
-        showToast("投屏采集已结束，可重新选择窗口");
+        notify("投屏采集已结束，可重新选择窗口");
       }, { once: true });
-      selectShot("first");
-      showToast("已接入头显投屏");
+      if (target) syncMainFpvStream();
+      else selectShot("first");
+      notify("已接入头显投屏");
     } catch (err) {
       const msg = (err && err.name === "NotAllowedError") ? "已取消选择投屏窗口" : "投屏采集失败，请确认投屏窗口已打开";
-      showToast(msg);
+      notify(msg);
     } finally {
       displayCapturePending = false;
       updateCaptureButtons();
@@ -4288,20 +4412,28 @@
     return camMode === "first" || (!broadcastOnly && pendingShot === "first");
   }
 
+  function fpvSelection() {
+    const calibration = offsetPreviewActive();
+    const id = calibration ? offsetClientId : watchPlayerId;
+    const capture = !calibration || displayCaptureDeviceId === id ? displayCaptureStream : null;
+    return { calibration, id, capture, first: calibration || wantsFirstPerson() };
+  }
+
   function syncFpvWatchDemand(force = false) {
     if (broadcastOnly && !fpvOutput) return;
     const ids = [];
     let level = 0;
-    if (wantsFirstPerson() && !displayCaptureStream && watchPlayerId) {
-      const p = (roomState && roomState.players) ? roomState.players.find((pl) => pl.id === watchPlayerId) : null;
-      const dev = getDeviceInfo(watchPlayerId);
-      const isReal = fpvOutput || (p && !p.isBot) || Boolean(dev && dev.role !== "director");
+    const selection = fpvSelection();
+    if (selection.first && !selection.capture && selection.id) {
+      const p = roomState?.players?.find((player) => player.id === selection.id);
+      const dev = getDeviceInfo(selection.id);
+      const isReal = selection.calibration || fpvOutput || (p && !p.isBot) || Boolean(dev && dev.role !== "director");
       if (isReal) {
-        ids.push(watchPlayerId);
+        ids.push(selection.id);
         level = 2;
       }
     }
-    if (camMode === "wall") {
+    if (!selection.calibration && camMode === "wall") {
       for (const it of getWallFeedItems()) {
         if (!it.isBot && it.id && ids.length < 6 && !ids.includes(it.id)) ids.push(it.id);
       }
@@ -4330,13 +4462,15 @@
     const layer = $("fpvLayer");
     const now = performance.now();
 
-    if (wantsFirstPerson() && displayCaptureStream) {
+    const { calibration, id: targetId, capture, first } = fpvSelection();
+
+    if (first && capture) {
       closeMainWhep();
       closeMjpegImg(img);
       closeCastIframe(castFrame);
       layer.classList.remove("cast-mode");
-      if (capVideo.srcObject !== displayCaptureStream) {
-        capVideo.srcObject = displayCaptureStream;
+      if (capVideo.srcObject !== capture) {
+        capVideo.srcObject = capture;
         capVideo.play().catch(() => {});
       }
       capVideo.classList.add("live");
@@ -4352,22 +4486,21 @@
       capVideo.classList.remove("live");
     }
 
-    const dev = getDeviceInfo(watchPlayerId);
-    const whepUrl = getDeviceWhepUrl(watchPlayerId);
-    const castUrl = getDeviceCastUrl(watchPlayerId);
+    const dev = getDeviceInfo(targetId);
+    const whepUrl = getDeviceWhepUrl(targetId);
+    const castUrl = getDeviceCastUrl(targetId);
 
     // 1) Preferred for PICO 4 Ultra Enterprise: Zero-transcoding MediaMTX WebRTC WHEP
-    const useWhep = Boolean(wantsFirstPerson() && watchPlayerId && whepUrl && whepVideo && now >= mainFpvState.retryAfter);
+    const useWhep = Boolean(first && targetId && whepUrl && whepVideo && now >= mainFpvState.retryAfter);
     if (useWhep) {
       closeMjpegImg(img);
       closeCastIframe(castFrame);
       layer.classList.remove("cast-mode");
-      if (mainFpvState.mode === "webrtc" && mainFpvState.id === watchPlayerId && mainFpvState.whepUrl === whepUrl && mainFpvState.whep) {
+      if (mainFpvState.mode === "webrtc" && mainFpvState.id === targetId && mainFpvState.whepUrl === whepUrl && mainFpvState.whep) {
         return;
       }
       closeMainWhep();
       layer.classList.remove("active");
-      const targetId = watchPlayerId;
       mainFpvState.id = targetId;
       mainFpvState.mode = "webrtc";
       mainFpvState.castUrl = "";
@@ -4375,7 +4508,8 @@
       mainFpvState.live = false;
       mainFpvState.whep = createWhepPlayer(whepUrl, whepVideo, {
         onLive: () => {
-          if (mainFpvState.id !== targetId || mainFpvState.mode !== "webrtc" || !wantsFirstPerson()) return;
+          const selection = fpvSelection();
+          if (mainFpvState.id !== targetId || mainFpvState.mode !== "webrtc" || !selection.first || selection.id !== targetId) return;
           mainFpvState.live = true;
           whepVideo.classList.add("live");
           layer.classList.add("active");
@@ -4399,14 +4533,14 @@
     closeMainWhep();
 
     const isCastBridgedMjpeg = Boolean(dev && dev.fpvSource === "cast" && dev.hasFpv);
-    const useDirectCastIframe = Boolean(camMode === "first" && watchPlayerId && !isCastBridgedMjpeg && castUrl);
+    const useDirectCastIframe = Boolean((calibration || camMode === "first") && targetId && !isCastBridgedMjpeg && castUrl);
 
     if (useDirectCastIframe) {
       closeMjpegImg(img);
-      if (mainFpvState.mode === "cast" && mainFpvState.id === watchPlayerId && mainFpvState.castUrl === castUrl) {
+      if (mainFpvState.mode === "cast" && mainFpvState.id === targetId && mainFpvState.castUrl === castUrl) {
         return;
       }
-      mainFpvState.id = watchPlayerId;
+      mainFpvState.id = targetId;
       mainFpvState.mode = "cast";
       mainFpvState.castUrl = castUrl;
       mainFpvState.whepUrl = "";
@@ -4423,8 +4557,8 @@
     layer.classList.remove("cast-mode");
 
     const shouldStream = Boolean(
-      wantsFirstPerson() && watchPlayerId &&
-      (dev?.hasFpv || roomState?.players?.some((p) => p.id === watchPlayerId && p.hasFpv)) &&
+      first && targetId &&
+      (calibration ? isCastBridgedMjpeg : dev?.hasFpv || roomState?.players?.some((p) => p.id === targetId && p.hasFpv)) &&
       (now >= mainFpvState.retryAfter || isCastBridgedMjpeg)
     );
 
@@ -4439,23 +4573,23 @@
       return;
     }
 
-    if (mainFpvState.mode === "mjpeg" && mainFpvState.id === watchPlayerId && img.dataset.streamUrl) {
+    if (mainFpvState.mode === "mjpeg" && mainFpvState.id === targetId && img.dataset.streamUrl) {
       return;
     }
 
     closeMjpegImg(img);
     layer.classList.remove("active");
-    mainFpvState.id = watchPlayerId;
+    mainFpvState.id = targetId;
     mainFpvState.mode = "mjpeg";
     mainFpvState.castUrl = "";
     mainFpvState.whepUrl = "";
     mainFpvState.live = false;
 
-    const targetId = watchPlayerId;
     const url = `/api/fpv/${encodeURIComponent(targetId)}.mjpg?t=${Date.now()}`;
     img.dataset.streamUrl = url;
     img.onload = () => {
-      if (mainFpvState.id !== targetId || mainFpvState.mode !== "mjpeg" || !wantsFirstPerson()) return;
+      const selection = fpvSelection();
+      if (mainFpvState.id !== targetId || mainFpvState.mode !== "mjpeg" || !selection.first || selection.id !== targetId) return;
       mainFpvState.live = true;
       layer.classList.add("active");
       img.classList.add("live");
@@ -5130,7 +5264,7 @@
       players.map((p) => [
         p.id, p.name, p.device, p.team, p.slot, p.petals, p.ko, p.alive,
         !!p.invuln, p.isBot, Math.ceil(p.respawnIn || 0), hasDeviceFpv(p.id),
-        p.online !== false, Boolean(p.located), p.overdriveIn > 0, p.overloadIn > 0, p.hits, p.breaks, p.parries, p.saves,
+        p.online !== false, Boolean(p.located), Boolean(p.alignmentConfirmed), p.overdriveIn > 0, p.overloadIn > 0, p.hits, p.breaks, p.parries, p.saves,
       ])
     ]);
     if (rosterKey === lastRosterKey) {
@@ -5208,6 +5342,8 @@
       `;
       bindRosterCard(div, div.querySelector(".player-ident"), p.id, from, p.name);
       div.querySelector(".btn-pov").onclick = () => selectPov(p.id);
+      if (p.alignmentConfirmed && roomState.state === "WAITING")
+        div.append(el("span", "offset-confirmed", "已确认对齐"));
       if (p.overdriveIn > 0) div.append(el("span", "tactic-overdrive", "OVERDRIVE"));
       if (p.overloadIn > 0) div.append(el("span", "tactic-overload", "破盾过载"));
       if (roomState.state === "SUMMARY")
@@ -5217,14 +5353,7 @@
           && (!manual || roomState.state === "WAITING")) {
         const offset = el("button", "btn btn-xs matchup-offset", "校准微调");
         offset.type = "button";
-        offset.onclick = () => {
-          offsetClientId = p.id;
-          offsetRoomCode = roomState.code;
-          offsetAnchorId = roomState.anchorId || "";
-          $("offsetCorner").value = "0";
-          updateOffsetValues(roomState);
-          $("offsetDialog").showModal();
-        };
+        offset.onclick = () => openOffsetDialog(p);
         div.append(offset);
       }
       container.appendChild(div);

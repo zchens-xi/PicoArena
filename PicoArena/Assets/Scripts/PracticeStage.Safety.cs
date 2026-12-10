@@ -10,8 +10,9 @@ namespace PicoArena
         private MaterialPropertyBlock safetyProperties;
         private Transform safetyPrompt;
         private Vector2 safetyCourtSize;
+        private bool safetyCourtMarked;
 
-        private void CreateCourtSafety(Vector2 size)
+        private void CreateCourtSafety(Vector2 size, bool markCorners)
         {
             safetyCourt = new GameObject("MR standing court safety guides");
             safetyCourt.transform.SetParent(root, false);
@@ -31,6 +32,7 @@ namespace PicoArena
             float far = size.y > 0f ? ArenaSpace.CourtMidline + size.y * 0.5f : ArenaSpace.SafetyFarZ;
             float cut = size.x > 0f ? 0f : 0.22f;
             safetyCourtSize = size;
+            safetyCourtMarked = markCorners;
             var corners = new[]
             {
                 new Vector3(-w + cut, 0f, near), new Vector3(w - cut, 0f, near),
@@ -39,8 +41,21 @@ namespace PicoArena
                 new Vector3(-w, 0f, far - cut), new Vector3(-w, 0f, near + cut)
             };
             for (int i = 0; i < corners.Length; i++)
-                if (corners[i] != corners[(i + 1) % corners.Length])
-                    AddSafetyLine(corners[i], corners[(i + 1) % corners.Length], neutral);
+            {
+                Vector3 a = corners[i], b = corners[(i + 1) % corners.Length];
+                if (a == b)
+                    continue;
+                Vector3 inset = markCorners ? (b - a).normalized * .16f : Vector3.zero;
+                AddSafetyLine(a + inset, b - inset, neutral);
+            }
+            if (markCorners)
+            {
+                Material target = CreateGlow(glow, WithAlpha(Titanium, .94f));
+                AddCourtCross(new Vector3(-w, 0f, near), "蓝左", target);
+                AddCourtCross(new Vector3(w, 0f, near), "蓝右", target);
+                AddCourtCross(new Vector3(w, 0f, far), "红右", target);
+                AddCourtCross(new Vector3(-w, 0f, far), "红左", target);
+            }
             AddSafetyLine(new Vector3(-w, 0f, ArenaSpace.CourtMidline), new Vector3(0f, 0f, ArenaSpace.CourtMidline), blue);
             AddSafetyLine(new Vector3(0f, 0f, ArenaSpace.CourtMidline), new Vector3(w, 0f, ArenaSpace.CourtMidline), red);
 
@@ -61,26 +76,38 @@ namespace PicoArena
             Label("退回己方半场 · 开火已锁定", new Vector3(0f, 0f, -0.012f), 0.083f, Titanium, safetyPrompt);
         }
 
-        private void AddSafetyLine(Vector3 a, Vector3 b, Material material)
+        private void AddCourtCross(Vector3 point, string cornerName, Material material)
+        {
+            const float gap = .035f;
+            const float arm = .14f;
+            foreach (Vector3 axis in new[] { Vector3.right, Vector3.left, Vector3.forward, Vector3.back })
+                AddSafetyLine(point + axis * gap, point + axis * arm, material, .021f);
+
+            float inward = point.z > ArenaSpace.CourtMidline ? -.26f : .26f;
+            TextMesh name = Label(cornerName, point + new Vector3(0f, .004f, inward), .18f, Titanium, safetyCourt.transform);
+            name.transform.localRotation = Quaternion.Euler(90f, point.z > ArenaSpace.CourtMidline ? 180f : 0f, 0f);
+        }
+
+        private void AddSafetyLine(Vector3 a, Vector3 b, Material material, float width = .028f)
         {
             Vector3 delta = b - a;
             Transform line = CreateMeshObject(safetyCourt.transform, "Low-contrast court line", prismGlintPlane,
-                (a + b) * 0.5f + Vector3.up * 0.002f, new Vector3(0.028f, delta.magnitude, 1f), material).transform;
+                (a + b) * 0.5f + Vector3.up * 0.002f, new Vector3(width, delta.magnitude, 1f), material).transform;
             line.localRotation = ArenaSpace.SafeLookRotation(delta, Vector3.up) * Quaternion.Euler(90f, 0f, 0f);
         }
 
-        internal void SetCourtSafety(bool active, Vector3 edge, Vector3 along, float intensity, bool locked, Transform camera, bool preview = false, Vector2 court = default)
+        internal void SetCourtSafety(bool active, Vector3 edge, Vector3 along, float intensity, bool locked, Transform camera, bool preview = false, Vector2 court = default, bool markCorners = false)
         {
             if ((desktop && !preview) || (!active && !safetyCourt))
                 return;
-            if (active && (!safetyCourt || safetyCourtSize != court))
+            if (active && (!safetyCourt || safetyCourtSize != court || safetyCourtMarked != markCorners))
             {
                 if (safetyCourt)
                 {
                     safetyCourt.SetActive(false);
                     Object.Destroy(safetyCourt);
                 }
-                CreateCourtSafety(court);
+                CreateCourtSafety(court, markCorners);
             }
             safetyCourt.SetActive(active);
             if (!active)

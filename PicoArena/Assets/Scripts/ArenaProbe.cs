@@ -129,6 +129,8 @@ namespace PicoArena
         private string savedManualAnchor;
         private UnityEngine.Pose savedManualPose;
         private Vector2 savedManualSize;
+        private string savedManualSampleId = "";
+        internal string ManualCourtSampleId => MeasuredCourtSize.x > 0f ? savedManualSampleId : "";
         private float[] manualCornerOffsets;
         internal Vector2 MeasuredCourtSize { get; private set; }
         private bool manualButtonHeld = true;
@@ -229,6 +231,7 @@ namespace PicoArena
             savedManualAnchor = currentRoomAnchor;
             savedManualPose = court;
             savedManualSize = size;
+            savedManualSampleId = Guid.NewGuid().ToString("N");
             RestoreManualCourt();
         }
 

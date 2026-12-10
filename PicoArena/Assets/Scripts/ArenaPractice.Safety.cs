@@ -20,7 +20,8 @@ namespace PicoArena
                     && probe.SharedAnchorLocated && preview.x > 0f;
                 if (awaitingMatch)
                 {
-                    stage.SetCourtSafety(true, default, default, 0f, false, view.transform, court: preview);
+                    stage.SetCourtSafety(true, default, default, 0f, false, view.transform,
+                        court: preview, markCorners: probe.IsManualRoomAlignment);
                     return;
                 }
                 safetyFireLocked = false;

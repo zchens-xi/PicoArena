@@ -67,15 +67,21 @@ namespace PicoArena.Tests.EditMode
 
                 probe.SetRoomAnchor(anchor);
                 probe.SaveManualCourt(pose, size);
+                string sampleId = probe.ManualCourtSampleId;
+                Assert.That(sampleId.Length, Is.EqualTo(32));
                 probe.ClearRoomAnchor();
                 Assert.IsFalse(probe.RoomAlignmentSettled);
+                Assert.IsEmpty(probe.ManualCourtSampleId);
                 root.transform.position = Vector3.zero;
 
                 probe.SetRoomAnchor(anchor);
                 Assert.IsTrue(probe.RoomAlignmentSettled);
                 Assert.That(probe.MeasuredCourtSize, Is.EqualTo(size));
                 Assert.That(root.transform.position, Is.EqualTo(pose.position));
+                Assert.That(probe.ManualCourtSampleId, Is.EqualTo(sampleId));
 
+                probe.SaveManualCourt(pose, size);
+                Assert.That(probe.ManualCourtSampleId, Is.Not.EqualTo(sampleId));
                 probe.SetRoomAnchor("manual:fd9609c02ddb465981dfea05ac38749d");
                 Assert.IsFalse(probe.RoomAlignmentSettled);
                 Assert.That(probe.MeasuredCourtSize, Is.EqualTo(Vector2.zero));

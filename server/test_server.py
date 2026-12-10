@@ -3251,6 +3251,58 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(json.loads(raw)["players"][0]["offsetRevision"], 0)
         self.assertNotIn("courtCornerOffsets", json.loads(raw)["players"][0])
 
+    def test_manual_alignment_confirmation_follows_sample_and_revision(self) -> None:
+        code = "7623"
+        base = f"/api/rooms/{code}"
+        status, _, raw = self.http_req("POST", "/api/rooms", {"code": code, "calibration": "fourCorners"})
+        self.assertEqual(status, 201)
+        anchor = json.loads(raw)["anchorId"]
+        device = self.make_client("confirm_blue", "Blue PICO")
+        device.join(code, team=0, requires_arena_alignment=True)
+        device.recv_json(srv.MSG_ROOM_STATE)
+        sample = "a" * 32
+        measured = {"courtWidth": 4.2, "courtLength": 6.1}
+        device.tracking(anchor, True, courtSampleId=sample, **measured)
+        ready = self.wait_state(code, lambda snap: snap["canStart"])
+        self.assertFalse(ready["players"][0]["alignmentConfirmed"])
+        confirm = {"id": "confirm_blue", "expectedAnchorId": anchor,
+                   "expectedOffsetRevision": 0, "expectedSampleId": sample}
+
+        def confirm_at(**changes):
+            return self.http_req("POST", base + "/confirm-alignment", {**confirm, **changes})
+
+        self.assertEqual(confirm_at(expectedSampleId="b" * 32)[0], 409)
+        status, _, raw = confirm_at()
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["players"][0]["alignmentConfirmed"])
+
+        device.tracking(anchor, False, courtSampleId=sample, **measured)
+        self.wait_state(code, lambda snap: not snap["canStart"])
+        device.tracking(anchor, True, courtSampleId=sample, **measured)
+        self.wait_state(code, lambda snap: snap["players"][0]["alignmentConfirmed"])
+
+        status, _, raw = self.http_req("POST", base + "/offset", {
+            "id": "confirm_blue", "expectedAnchorId": anchor, "axis": "yaw", "step": 1,
+        })
+        self.assertEqual(status, 200)
+        adjusted = json.loads(raw)["players"][0]
+        self.assertFalse(adjusted["alignmentConfirmed"])
+        self.assertEqual(adjusted["offsetYaw"], .5)
+        revision = adjusted["offsetRevision"]
+        self.assertEqual(confirm_at(expectedOffsetRevision=revision)[0], 409)
+
+        device.tracking(anchor, True, offsetRevision=revision, courtSampleId=sample, **measured)
+        self.wait_state(code, lambda snap: snap["canStart"])
+        self.assertEqual(confirm_at()[0], 409)
+        self.assertEqual(confirm_at(expectedOffsetRevision=revision)[0], 200)
+
+        new_sample = "b" * 32
+        device.tracking(anchor, True, offsetRevision=revision, courtSampleId=new_sample, **measured)
+        remeasured = self.wait_state(code, lambda snap: snap["players"][0]["courtSampleId"] == new_sample)
+        self.assertFalse(remeasured["players"][0]["alignmentConfirmed"])
+        self.assertEqual(confirm_at(expectedOffsetRevision=revision)[0], 409)
+        self.assertEqual(confirm_at(expectedOffsetRevision=revision, expectedSampleId=new_sample)[0], 200)
+
     def test_offline_marker_anchor_and_printable_board(self) -> None:
         st_b, hdrs_b, body_b = self.http_req_raw("GET", "/marker-print")
         self.assertEqual(st_b, 200)

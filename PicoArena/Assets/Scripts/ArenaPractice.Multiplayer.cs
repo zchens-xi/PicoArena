@@ -604,7 +604,8 @@ namespace PicoArena
                     anchorId = publish ? publishedAnchor : roomAnchor;
                 }
                 lanSync.SendTracking(now, located, anchorId, publish,
-                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision);
+                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision,
+                    !isDesktop && probe ? probe.ManualCourtSampleId : "");
             }
 
             string appState = isDirector ? "Monitor" : flowState.ToString();
