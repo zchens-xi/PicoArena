@@ -63,6 +63,7 @@ namespace PicoArena
         public float offsetZ;
         public float offsetYaw;
         public uint offsetRevision;
+        public float[] courtCornerOffsets;
     }
 
     [Serializable, Preserve]
@@ -769,6 +770,7 @@ namespace PicoArena
         {
             float now = Time.unscaledTime;
             lastAnnounceSentTime = float.NegativeInfinity;
+            lastTrackingJson = null;
             lastPingSentTime = float.NegativeInfinity;
             string roomToRejoin = InRoom ? currentRoom.code : lastJoinedRoomCode;
             if (!string.IsNullOrEmpty(roomToRejoin) && serverEndPoint != null)
@@ -908,21 +910,23 @@ namespace PicoArena
 
         internal void ClearRoomError() => RoomError = "";
 
-        internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish, Vector2 courtSize = default)
+        internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish,
+            Vector2 courtSize = default, uint offsetRevision = 0)
         {
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
                 $"\"located\":{(located ? "true" : "false")}," +
                 $"\"anchorId\":\"{EscapeJson(anchorId ?? "")}\"," +
                 $"\"publish\":{(publish ? "true" : "false")}" +
-                (courtSize.x > 0f ? FormattableString.Invariant($",\"courtWidth\":{courtSize.x:F3},\"courtLength\":{courtSize.y:F3}") : "") + "}";
+                (courtSize.x > 0f ? FormattableString.Invariant($",\"courtWidth\":{courtSize.x:F3},\"courtLength\":{courtSize.y:F3},\"offsetRevision\":{offsetRevision}") : "") + "}";
         }
 
-        internal void SendTracking(float now, bool located, string anchorId, bool publish, Vector2 courtSize = default)
+        internal void SendTracking(float now, bool located, string anchorId, bool publish,
+            Vector2 courtSize = default, uint offsetRevision = 0)
         {
             if (disposed || !InRoom || serverEndPoint == null)
                 return;
-            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize);
+            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize, offsetRevision);
             if (json != lastTrackingJson || now - lastTrackingSent >= 0.8f)
             {
                 lastTrackingSent = now;

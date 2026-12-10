@@ -555,6 +555,8 @@ namespace PicoArena
             }
         }
 
+        private uint onlineCourtOffsetRevision;
+
         private void FlushLanOutbound(bool allowPose = true)
         {
             if (lanSync == null)
@@ -570,7 +572,8 @@ namespace PicoArena
             bool paused = MatchPaused;
             bool highRatePose = flowState == FlowState.Countdown || flowState == FlowState.Playing;
             bool sendPose = allowPose && isReady && !isDirector && lanSync.InRoom &&
-                (flowState == FlowState.OnlineRoomWait || highRatePose);
+                (flowState == FlowState.OnlineRoomWait || highRatePose ||
+                 (flowState == FlowState.Summary && ArenaProbe.IsManualAnchor(lanSync.CurrentRoom?.anchorId)));
             if (sendPose && isDesktop && flowState == FlowState.OnlineRoomWait)
             {
                 localHead = RoomSpawnPosition(lanSync.LocalTeam, lanSync.LocalSlot) + Vector3.up * FpsStandHeight;
@@ -601,7 +604,7 @@ namespace PicoArena
                     anchorId = publish ? publishedAnchor : roomAnchor;
                 }
                 lanSync.SendTracking(now, located, anchorId, publish,
-                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero);
+                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision);
             }
 
             string appState = isDirector ? "Monitor" : flowState.ToString();
@@ -686,7 +689,15 @@ namespace PicoArena
             }
 
             if (!isDesktop && probe)
+            {
                 probe.SetRoomAnchor(room.anchorId);
+                RoomPlayerDto local = System.Array.Find(room.players ?? System.Array.Empty<RoomPlayerDto>(),
+                    player => player != null && player.id == lanSync.LocalId);
+                onlineCourtOffsetRevision = local?.offsetRevision ?? 0;
+                probe.SetDirectorAdjustment(local?.offsetX ?? 0f, local?.offsetZ ?? 0f, local?.offsetYaw ?? 0f);
+                if (probe.IsManualRoomAlignment)
+                    probe.SetManualCourtOffsets(local?.courtCornerOffsets);
+            }
             if (onlineShieldRoom != room.code)
             {
                 ResetOnlineTactics();
@@ -799,8 +810,6 @@ namespace PicoArena
                             ultMeter = p.energy;
                             onlineOverdriveUntil = stageTime + p.overdriveIn;
                             onlineOverloadUntil = stageTime + p.overloadIn;
-                            if (!isDesktop && probe)
-                                probe.SetDirectorAdjustment(p.offsetX, p.offsetZ, p.offsetYaw);
                         }
                         localPetals = p.petals;
                         pveKoCount = p.ko;

@@ -759,6 +759,7 @@ class PlayerState:
     saves: int = 0
     calibration: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     calibration_revision: int = 0
+    court_corner_offsets: Tuple[float, ...] = ()
 
     head_pos: List[float] = field(default_factory=lambda: [0.0, 1.60, 0.0])
     head_rot: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 1.0])
@@ -830,6 +831,7 @@ class PlayerState:
             "hits": self.hits, "breaks": self.breaks, "parries": self.parries, "saves": self.saves,
             "offsetX": self.calibration[0], "offsetZ": self.calibration[1], "offsetYaw": self.calibration[2],
             "offsetRevision": self.calibration_revision,
+            **({"courtCornerOffsets": self.court_corner_offsets} if self.court_corner_offsets else {}),
         }
 
     def gain_energy(self, amount: float) -> None:
@@ -1594,6 +1596,7 @@ class ArenaRoom:
         self.state = STATE_WAITING
         self.anchor_id = ""
         self.court_size: Optional[Tuple[float, float]] = None
+        self.manual_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
         self.sideline_scan: Optional[SidelineRoomScan] = None
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
@@ -1828,6 +1831,9 @@ class ArenaRoom:
             bot_home_z=head_pos[2],
             bot_next_fire=now + random.uniform(0.6, 1.8),
         )
+        saved_offset = self.manual_offsets.get(cid)
+        if saved_offset is not None and dev == "PICO" and not is_bot:
+            player.calibration, player.calibration_revision, player.court_corner_offsets = saved_offset
         self.configure_build(player, reset=True)
         self.players[cid] = player
         team_label = "BLUE" if team == TEAM_BLUE else "RED"
@@ -2027,12 +2033,8 @@ class ArenaRoom:
 
     def reset_match(self) -> None:
         self.crew_calls.clear()
+        refresh_last_seen = not self.anchor_id.startswith("manual:")
         now = time.monotonic()
-        if self.anchor_id.startswith("manual:"):
-            self.anchor_id = f"manual:{uuid.uuid4().hex}"
-            self.court_size = None
-            for participant in self.players.values():
-                participant.tracking = False
         self.state = STATE_WAITING
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
@@ -2056,7 +2058,8 @@ class ArenaRoom:
             p.respawn_at = 0.0
             p.invuln_until = 0.0
             p.hit_flash_until = 0.0
-            p.last_seen = now
+            if refresh_last_seen:
+                p.last_seen = now
         self.push_event("Room reset to WAITING", "match")
 
     def apply_rules(self, new_rules: RoomRules) -> None:
@@ -3749,6 +3752,8 @@ class ArenaServer:
 
             if room is not None:
                 old_addr = existing_player.addr if existing_player is not None else None
+                manual_reconnect = (is_rejoin_same_room and room.anchor_id.startswith("manual:")
+                                    and not existing_player.is_located(room.anchor_id, now))
 
                 # Remove from previous room only after target room is validated/available
                 if prev_room is not None and prev_room is not room:
@@ -3764,7 +3769,7 @@ class ArenaServer:
                     outbox.append((self._build_room_error_payload("房间已满"), addr))
                 else:
                     room.clear_client_seq_history(cid)
-                    if old_addr is not None and old_addr != addr:
+                    if manual_reconnect or (old_addr is not None and old_addr != addr):
                         player.tracking = False
                     player.session_key = key
                     player.proto_version = proto_ver
@@ -3826,7 +3831,9 @@ class ArenaServer:
             player.anchor_id = anchor_id
             court_was_set = room.court_size is not None
             if room.anchor_id.startswith("manual:") and player.device == "PICO":
+                revision = body.get("offsetRevision", 0)
                 player.tracking = (player.tracking and anchor_id == room.anchor_id
+                                   and type(revision) is int and revision == player.calibration_revision
                                    and room.accept_court_measurement(body))
 
             published = False
@@ -5664,8 +5671,9 @@ class ArenaServer:
                         room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             err_resp = ({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
-                        elif action == "start" and room.anchor_id.startswith("manual:") and room.state != STATE_WAITING:
-                            err_resp = ({"error": "请先重置比赛，再重新采集场地四角"}, HTTPStatus.CONFLICT)
+                        elif (action == "start" and room.anchor_id.startswith("manual:")
+                              and room.state not in (STATE_WAITING, STATE_SUMMARY)):
+                            err_resp = ({"error": "比赛正在进行，请先结束或重置比赛"}, HTTPStatus.CONFLICT)
                         elif action == "start":
                             if "countdown" in body and body["countdown"] is not None:
                                 cd_raw = body["countdown"]
@@ -5708,7 +5716,9 @@ class ArenaServer:
                             snap = room.to_spectator_state(now, fpv_meta_fn=None)
                         elif action == "offset":
                             player = room.players.get(normalize_client_id(body.get("id")))
-                            axis, step = body.get("axis"), body.get("step")
+                            axis, step, corner = body.get("axis"), body.get("step"), body.get("corner")
+                            manual = room.anchor_id.startswith("manual:")
+                            editing_corner = "corner" in body
                             axes = {"x": (0, .05, .5), "z": (1, .05, .5), "yaw": (2, 2.0, 20.0)}
                             if not self._is_local_console():
                                 err_resp = ({"error": "仅本机导播可调整设备校准"}, HTTPStatus.FORBIDDEN)
@@ -5716,17 +5726,42 @@ class ArenaServer:
                                 err_resp = ({"error": "设备不在房间"}, HTTPStatus.NOT_FOUND)
                             elif room.anchor_id == LBE_ORIGIN_ANCHOR_ID:
                                 err_resp = ({"error": "大空间直连使用 PICO 系统原点，请在头显中核对场馆地图"}, HTTPStatus.CONFLICT)
-                            elif axis != "reset" and (not isinstance(axis, str) or axis not in axes or type(step) is not int or step not in (-1, 1)):
+                            elif (manual or editing_corner) and (not manual or room.state != STATE_WAITING
+                                  or body.get("expectedAnchorId") != room.anchor_id):
+                                err_resp = ({"error": "请在当前四点场地的候场阶段微调"}, HTTPStatus.CONFLICT)
+                            elif not isinstance(axis, str) or axis not in (*axes, "reset") or (
+                                    axis != "reset" and (type(step) is not int or step not in (-1, 1))):
                                 err_resp = ({"error": "无效微调步进"}, HTTPStatus.BAD_REQUEST)
+                            elif editing_corner and (type(corner) is not int or not 0 <= corner < 4 or axis == "yaw"):
+                                err_resp = ({"error": "请选择有效角点和 X/Z 方向"}, HTTPStatus.BAD_REQUEST)
                             else:
-                                values = list(player.calibration) if axis != "reset" else [0.0, 0.0, 0.0]
-                                if axis != "reset":
+                                values = list(player.calibration)
+                                corners = list(player.court_corner_offsets or (0.0,) * 8)
+                                if editing_corner:
+                                    i = 2 * corner
+                                    if axis == "reset":
+                                        corners[i:i+2] = [0.0, 0.0]
+                                    else:
+                                        i += int(axis == "z")
+                                        corners[i] = round(clamp(corners[i] + step * .01, -.20, .20), 2)
+                                elif axis == "reset":
+                                    values = [0.0, 0.0, 0.0]
+                                else:
                                     i, size, limit = axes[axis]
                                     values[i] = round(clamp(values[i] + step * size, -limit, limit), 2)
-                                player.calibration = tuple(values)
-                                player.calibration_revision += 1
-                                player.pose_history.clear()
-                                outbox.extend(server_ref._collect_room_state_packets(room))
+
+                                adjustment = tuple(values)
+                                corner_offsets = tuple(corners) if any(corners) else ()
+                                if (adjustment, corner_offsets) != (player.calibration, player.court_corner_offsets):
+                                    player.calibration = adjustment
+                                    player.court_corner_offsets = corner_offsets
+                                    player.calibration_revision += 1
+                                    player.pose_history.clear()
+                                    if manual:
+                                        player.tracking = False
+                                        room.manual_offsets[player.client_id] = (
+                                            adjustment, player.calibration_revision, corner_offsets)
+                                    outbox.extend(server_ref._collect_room_state_packets(room))
                                 snap = room.to_spectator_state(now, fpv_meta_fn=None)
                         elif action == "anchor":
                             if room.state != STATE_WAITING:
@@ -5759,8 +5794,15 @@ class ArenaServer:
                                     else:
                                         if room.anchor_id != norm_anchor:
                                             room.court_size = None
+                                            room.manual_offsets.clear()
+                                            manual_changed = (room.anchor_id.startswith("manual:")
+                                                              or norm_anchor.startswith("manual:"))
                                             for participant in room.players.values():
                                                 participant.tracking = False
+                                                if manual_changed:
+                                                    participant.calibration = (0.0, 0.0, 0.0)
+                                                    participant.calibration_revision = 0
+                                                    participant.court_corner_offsets = ()
                                         room.anchor_id = norm_anchor
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")

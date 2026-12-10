@@ -49,6 +49,30 @@ namespace PicoArena
             return true;
         }
 
+        // Fit one rigid pose to the four nudged corners of the measured rectangle.
+        internal static Pose ApplyCourtCornerOffsets(Pose original, Vector2 size, float[] offsets)
+        {
+            if (offsets == null || offsets.Length != 8)
+                return original;
+
+            Vector3 centerOffset = Vector3.zero;
+            float cosine = 0f, sine = 0f;
+            for (int i = 0; i < 4; i++)
+            {
+                float x = (i == 1 || i == 2 ? .5f : -.5f) * size.x;
+                float z = (i >= 2 ? .5f : -.5f) * size.y;
+                float dx = offsets[2 * i], dz = offsets[2 * i + 1];
+                centerOffset += new Vector3(dx, 0f, dz) * .25f;
+                cosine += x * (x + dx) + z * (z + dz);
+                sine += z * dx - x * dz;
+            }
+
+            Quaternion rotation = original.rotation * Quaternion.Euler(0f, Mathf.Atan2(sine, cosine) * Mathf.Rad2Deg, 0f);
+            Vector3 midline = Vector3.forward * CourtMidline;
+            Vector3 center = original.position + original.rotation * (midline + centerOffset);
+            return new Pose(center - rotation * midline, rotation);
+        }
+
         internal static bool InOnlineOrbBounds(Vector3 point, Vector2 size = default) =>
             point.y >= 0.05f && point.y <= 4.2f && (size.x > 0f
                 ? Mathf.Abs(point.x) <= size.x * 0.5f && Mathf.Abs(point.z - CourtMidline) <= size.y * 0.5f

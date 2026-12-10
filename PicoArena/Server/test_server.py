@@ -3196,9 +3196,60 @@ class TestArenaServerV2(unittest.TestCase):
         status, _, raw = self.http_req("POST", base + "/reset", {})
         self.assertEqual(status, 200)
         following = json.loads(raw)
-        self.assertNotEqual(following["anchorId"], current)
-        self.assertEqual(following["courtWidth"], 0)
-        self.assertFalse(following["canStart"])
+        self.assertEqual(following["anchorId"], current)
+        self.assertEqual(following["courtWidth"], 4.2)
+        self.assertTrue(following["canStart"])
+
+        with self.server.lock:
+            self.server.rooms[code].state = srv.STATE_SUMMARY
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 200)
+
+    def test_manual_corner_nudges_survive_rejoin_and_require_headset_ack(self) -> None:
+        code = "7624"
+        base = f"/api/rooms/{code}"
+        status, _, raw = self.http_req("POST", "/api/rooms", {"code": code, "calibration": "fourCorners"})
+        self.assertEqual(status, 201)
+        anchor = json.loads(raw)["anchorId"]
+        device = self.make_client("corner_blue", "Blue")
+        device.join(code, team=0, requires_arena_alignment=True)
+        device.recv_json(srv.MSG_ROOM_STATE)
+        measured = {"courtWidth": 4.2, "courtLength": 6.1}
+        device.tracking(anchor, True, **measured)
+        self.wait_state(code, lambda s: s["canStart"])
+
+        offset = {"id": "corner_blue", "axis": "z", "step": -1, "corner": 2, "expectedAnchorId": anchor}
+        self.assertEqual(self.http_req("POST", base + "/offset", {**offset, "corner": True})[0], 400)
+        self.assertEqual(self.http_req("POST", base + "/offset", {**offset, "expectedAnchorId": ""})[0], 409)
+        status, _, raw = self.http_req("POST", base + "/offset", offset)
+        self.assertEqual(status, 200)
+        pending = json.loads(raw)
+        self.assertFalse(pending["canStart"])
+        player = pending["players"][0]
+        revision = player["offsetRevision"]
+        self.assertEqual(player["courtCornerOffsets"], [0, 0, 0, 0, 0, -.01, 0, 0])
+
+        device.tracking(anchor, True, **measured)
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
+        device.tracking(anchor, True, offsetRevision=revision, **measured)
+        self.wait_state(code, lambda s: s["canStart"])
+        device.leave()
+        self.wait_state(code, lambda s: not s["players"])
+        device.join(code, team=0, requires_arena_alignment=True)
+        rejoined = self.wait_state(code, lambda s: s["players"])
+        self.assertFalse(rejoined["canStart"])
+        self.assertEqual(rejoined["players"][0]["offsetRevision"], revision)
+        self.assertEqual(rejoined["players"][0]["courtCornerOffsets"], player["courtCornerOffsets"])
+        device.tracking(anchor, True, offsetRevision=revision, **measured)
+        self.wait_state(code, lambda s: s["canStart"])
+
+        reset_status, _, raw = self.http_req("POST", base + "/offset", {**offset, "axis": "reset"})
+        self.assertEqual(reset_status, 200)
+        self.assertNotIn("courtCornerOffsets", json.loads(raw)["players"][0])
+        self.assertEqual(self.http_req("POST", base + "/offset", offset)[0], 200)
+        status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "restartManual", "expectedAnchorId": anchor})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["players"][0]["offsetRevision"], 0)
+        self.assertNotIn("courtCornerOffsets", json.loads(raw)["players"][0])
 
     def test_offline_marker_anchor_and_printable_board(self) -> None:
         st_b, hdrs_b, body_b = self.http_req_raw("GET", "/marker-print")

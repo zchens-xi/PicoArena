@@ -440,6 +440,7 @@ namespace PicoArena
             bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(roomAnchorStr) || probe.IsLbeOriginMode;
             string message = isLbeOrigin
                 ? "正在恢复大空间定位\n请确认 PICO 已启用同一份场馆地图"
+                : ArenaProbe.IsManualAnchor(roomAnchorStr) ? probe.SharedAnchorStatus
                 : isMarkerAnchor
                 ? $"请看向场地离线标定码 #{markerId}\n完成同场对齐"
                 : (hasRoomAnchor

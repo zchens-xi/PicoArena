@@ -125,6 +125,11 @@ namespace PicoArena
         private const float ControllerRestHeight = 0.04f;
         private float? manualFloorHeight;
         private int manualCornerCount;
+        // A manual room ID identifies one physical layout for this XR session.
+        private string savedManualAnchor;
+        private Pose savedManualPose;
+        private Vector2 savedManualSize;
+        private float[] manualCornerOffsets;
         internal Vector2 MeasuredCourtSize { get; private set; }
         private bool manualButtonHeld = true;
         private double? manualButtonPressedAt;
@@ -182,6 +187,51 @@ namespace PicoArena
             arenaRoot.SetPositionAndRotation(adjusted.position, adjusted.rotation);
         }
 
+        private void ResetManualCapture()
+        {
+            manualCornerCount = 0;
+            manualFloorHeight = null;
+            manualButtonHeld = true;
+            manualButtonPressedAt = null;
+            MeasuredCourtSize = Vector2.zero;
+        }
+
+        private void InvalidateManualTrackingOrigin()
+        {
+            savedManualAnchor = null;
+            if (!IsManualRoomAlignment)
+                return;
+            ResetManualCapture();
+            SharedAnchorLocated = false;
+            SharedAnchorStatus = "追踪原点已变更 · " + ManualFloorPrompt;
+        }
+
+        private void RestoreManualCourt()
+        {
+            Pose pose = ArenaSpace.ApplyCourtCornerOffsets(savedManualPose, savedManualSize, manualCornerOffsets);
+            SetTrackedArenaPose(pose.position, pose.rotation);
+            MeasuredCourtSize = savedManualSize;
+            SharedAnchorLocated = true;
+            SharedAnchorStatus = $"四角已采集 · {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 短按右手 A 重测地面和四角";
+        }
+
+        internal void SetManualCourtOffsets(float[] offsets)
+        {
+            if (System.Collections.StructuralComparisons.StructuralEqualityComparer.Equals(manualCornerOffsets, offsets))
+                return;
+            manualCornerOffsets = offsets;
+            if (SharedAnchorLocated && savedManualAnchor == currentRoomAnchor)
+                RestoreManualCourt();
+        }
+
+        internal void SaveManualCourt(Pose court, Vector2 size)
+        {
+            savedManualAnchor = currentRoomAnchor;
+            savedManualPose = court;
+            savedManualSize = size;
+            RestoreManualCourt();
+        }
+
         internal void SetRoomAnchor(string anchorId)
         {
             bool wasManual = IsManualRoomAlignment;
@@ -191,11 +241,8 @@ namespace PicoArena
             currentRoomAnchor = anchorId ?? "";
             if ((wasManual || IsManualRoomAlignment) && previousAnchor != currentRoomAnchor)
             {
-                manualCornerCount = 0;
-                manualFloorHeight = null;
-                MeasuredCourtSize = Vector2.zero;
-                manualButtonHeld = true;
-                manualButtonPressedAt = null;
+                ResetManualCapture();
+                manualCornerOffsets = null;
                 SharedAnchorLocated = false;
                 AnchorLocated = false;
                 PublishedAnchorId = "";
@@ -214,6 +261,13 @@ namespace PicoArena
             {
                 if (lbeOriginMode)
                     ClearLbeAlignment();
+                if (previousAnchor != currentRoomAnchor)
+                {
+                    if (savedManualAnchor == currentRoomAnchor)
+                        RestoreManualCourt();
+                    else
+                        savedManualAnchor = null;
+                }
                 if (string.IsNullOrEmpty(SharedAnchorStatus))
                     SharedAnchorStatus = ManualFloorPrompt;
                 return;
@@ -591,6 +645,7 @@ namespace PicoArena
         {
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
+            PXR_Plugin.System.RecenterSuccess += InvalidateManualTrackingOrigin;
             AcquireEnterpriseMarkerService();
         }
 
@@ -960,7 +1015,8 @@ namespace PicoArena
         private void PollManualRoomAlignment()
         {
             InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            if (IsCombatActive || !Application.isFocused || !mainCam || !mainCam.transform.parent ||
+            if ((SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
+                !Application.isFocused || !mainCam || !mainCam.transform.parent ||
                 !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed))
             {
                 manualButtonHeld = true;
@@ -990,11 +1046,10 @@ namespace PicoArena
 
             Transform trackingSpace = mainCam.transform.parent;
             Vector3 controllerPosition = trackingSpace.TransformPoint(position);
-            if (manualCornerCount == manualCorners.Length)
+            if (SharedAnchorLocated)
             {
-                manualCornerCount = 0;
-                manualFloorHeight = null;
-                MeasuredCourtSize = Vector2.zero;
+                savedManualAnchor = null;
+                ResetManualCapture();
                 SharedAnchorLocated = false;
                 SharedAnchorStatus = ManualFloorPrompt;
                 return;
@@ -1030,10 +1085,7 @@ namespace PicoArena
                 return;
             }
 
-            MeasuredCourtSize = size;
-            SetTrackedArenaPose(court.position, court.rotation);
-            SharedAnchorLocated = true;
-            SharedAnchorStatus = $"四角已采集 · {size.x:F2} × {size.y:F2} 米 · 短按右手 A 重测地面和四角";
+            SaveManualCourt(court, size);
             NotifyDomainAligned();
             Debug.Log($"[PicoArena] Four-corner court aligned: {size.x:F2} x {size.y:F2} m.");
         }
@@ -1857,6 +1909,7 @@ namespace PicoArena
         private void OnDisable()
         {
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
+            PXR_Plugin.System.RecenterSuccess -= InvalidateManualTrackingOrigin;
             PassthroughActive = false;
             if (enterpriseMarkerAcquired)
             {

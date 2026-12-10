@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using UnityEditor;
 using UnityEngine;
 
 namespace PicoArena.Tests.EditMode
@@ -28,6 +29,61 @@ namespace PicoArena.Tests.EditMode
             Assert.IsTrue(ArenaSpace.OutsideCourt(new Vector3(2.05f, 0f, ArenaSpace.CourtMidline), size));
             (corners[2], corners[3]) = (corners[3], corners[2]);
             Assert.IsFalse(ArenaSpace.TryFitCourt(corners, out _, out _));
+        }
+
+        [Test]
+        public void CourtCornerOffsetsFitRigidPoseInCourtAxes()
+        {
+            var origin = new Pose(new Vector3(2f, -.5f, 3f), Quaternion.Euler(0f, 37f, 0f));
+            var size = new Vector2(4f, 6f);
+            var offsets = new[] { .04f, -.08f, .04f, -.08f, .04f, -.08f, .04f, -.08f };
+            Pose translated = ArenaSpace.ApplyCourtCornerOffsets(origin, size, offsets);
+            Assert.That(Vector3.Distance(translated.position,
+                origin.position + origin.rotation * new Vector3(.04f, 0f, -.08f)), Is.LessThan(.0001f));
+            Assert.That(Quaternion.Angle(translated.rotation, origin.rotation), Is.LessThan(.05f));
+
+            Pose adjusted = ArenaSpace.ApplyCourtCornerOffsets(origin, size, new[] { 0f, 0f, 0f, 0f, .12f, 0f, 0f, 0f });
+            Vector3 midline = Vector3.forward * ArenaSpace.CourtMidline;
+            Vector3 center = adjusted.position + adjusted.rotation * midline;
+            Assert.That(Vector3.Distance(center, origin.position + origin.rotation * (midline + Vector3.right * .03f)),
+                Is.LessThan(.0001f));
+            Assert.That((Quaternion.Inverse(origin.rotation) * adjusted.rotation * Vector3.forward).x, Is.GreaterThan(0f));
+            Assert.That(adjusted.position.y, Is.EqualTo(origin.position.y));
+        }
+
+        [Test]
+        public void HeadsetRestoresManualCourtAfterRoomDisconnectUntilRevisionChanges()
+        {
+            var root = new GameObject("Four-point test");
+            try
+            {
+                var probe = root.AddComponent<ArenaProbe>();
+                var serialized = new SerializedObject(probe);
+                serialized.FindProperty("arenaRoot").objectReferenceValue = root.transform;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                const string anchor = "manual:0f524426393843659ec7fb775ced7661";
+                var pose = new Pose(new Vector3(2f, -.5f, 3f), Quaternion.Euler(0f, 37f, 0f));
+                var size = new Vector2(4f, 6f);
+
+                probe.SetRoomAnchor(anchor);
+                probe.SaveManualCourt(pose, size);
+                probe.ClearRoomAnchor();
+                Assert.IsFalse(probe.RoomAlignmentSettled);
+                root.transform.position = Vector3.zero;
+
+                probe.SetRoomAnchor(anchor);
+                Assert.IsTrue(probe.RoomAlignmentSettled);
+                Assert.That(probe.MeasuredCourtSize, Is.EqualTo(size));
+                Assert.That(root.transform.position, Is.EqualTo(pose.position));
+
+                probe.SetRoomAnchor("manual:fd9609c02ddb465981dfea05ac38749d");
+                Assert.IsFalse(probe.RoomAlignmentSettled);
+                Assert.That(probe.MeasuredCourtSize, Is.EqualTo(Vector2.zero));
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+            }
         }
 
         [Test]

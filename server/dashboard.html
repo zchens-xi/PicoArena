@@ -728,6 +728,7 @@
               <label>统一高度 <input id="sidelineEightHeight" type="number" min=".15" max="5" step="any" value="1.5" required> m</label>
               <label><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
             </div>
+            <p class="sideline-eight-help">用卷尺和竖直标杆，从每个地贴垂直量到同一高度。例如统一填 1.00 m，就在四个地贴正上方各做一个 1.00 m 的实体标记。</p>
             <span id="sidelineEightCorners" class="sideline-eight-help"></span>
             <details class="sideline-eight-world" id="sidelineEightWorld">
               <summary>非矩形场地／编辑实测地面点</summary>
@@ -886,12 +887,29 @@
       <dialog class="studio-dialog" id="offsetDialog" aria-labelledby="offsetHeading">
         <header><h2 id="offsetHeading">校准微调</h2><form method="dialog"><button class="btn" type="submit">关闭</button></form></header>
         <p id="offsetDevice"></p>
+        <fieldset id="offsetCorners" hidden>
+          <legend>四角微调</legend>
+          <label>角点
+            <select id="offsetCorner">
+              <option value="0">蓝左</option><option value="1">蓝右</option>
+              <option value="2">红右</option><option value="3">红左</option>
+            </select>
+          </label>
+          <p>面对红方，+X 向右，+Z 向红方。调整后在该头显内核对场地边线与地贴。</p>
+          <div class="offset-grid">
+            <span>X</span><button class="btn" data-offset-corner data-offset-axis="x" data-step="-1">−1 cm</button><button class="btn" data-offset-corner data-offset-axis="x" data-step="1">+1 cm</button>
+            <span>Z</span><button class="btn" data-offset-corner data-offset-axis="z" data-step="-1">−1 cm</button><button class="btn" data-offset-corner data-offset-axis="z" data-step="1">+1 cm</button>
+          </div>
+          <button class="btn" data-offset-corner data-offset-axis="reset">清零当前角点</button>
+          <p id="offsetCornerValues" role="status"></p>
+        </fieldset>
+        <p>整场平移和旋转</p>
         <div class="offset-grid">
           <span>ΔX</span><button class="btn" data-offset-axis="x" data-step="-1">−5 cm</button><button class="btn" data-offset-axis="x" data-step="1">+5 cm</button>
           <span>ΔZ</span><button class="btn" data-offset-axis="z" data-step="-1">−5 cm</button><button class="btn" data-offset-axis="z" data-step="1">+5 cm</button>
           <span>ΔYaw</span><button class="btn" data-offset-axis="yaw" data-step="-1">−2°</button><button class="btn" data-offset-axis="yaw" data-step="1">+2°</button>
         </div>
-        <button class="btn" data-offset-axis="reset">清零复位</button>
+        <button class="btn" data-offset-axis="reset">清零整场偏移</button>
         <p id="offsetValues" role="status"></p>
       </dialog>
       <dialog class="studio-dialog" id="replayDialog" aria-labelledby="replayHeading">
@@ -1387,29 +1405,42 @@
     c.restore();
   }
 
+  let offsetRoomCode = "", offsetAnchorId = "";
+
   function updateOffsetValues(snap) {
-    const p = snap?.players?.find((player) => player.id === offsetClientId);
-    if (p) {
-      $("offsetDevice").textContent = p.name;
-      $("offsetValues").textContent = `ΔX ${Math.round((p.offsetX || 0)*100)} cm  ·  ΔZ ${Math.round((p.offsetZ || 0)*100)} cm  ·  ΔYaw ${p.offsetYaw || 0}°`;
-    } else if ($("offsetDialog").open) {
-      $("offsetDialog").close();
+    const manual = offsetAnchorId.startsWith("manual:");
+    const p = snap?.code === offsetRoomCode && snap.anchorId === offsetAnchorId &&
+      (!manual || snap.state === "WAITING") && snap.players?.find((player) => player.id === offsetClientId);
+    if (!p) {
+      if ($("offsetDialog").open) $("offsetDialog").close();
+      return;
     }
+    $("offsetDevice").textContent = p.name;
+    $("offsetCorners").hidden = !manual;
+    const i = 2 * Number($("offsetCorner").value);
+    const cornerX = Math.round((p.courtCornerOffsets?.[i] || 0) * 100);
+    const cornerZ = Math.round((p.courtCornerOffsets?.[i + 1] || 0) * 100);
+    $("offsetCornerValues").textContent = `ΔX ${cornerX} cm  ·  ΔZ ${cornerZ} cm`;
+    $("offsetValues").textContent = `ΔX ${Math.round((p.offsetX || 0)*100)} cm  ·  ΔZ ${Math.round((p.offsetZ || 0)*100)} cm  ·  ΔYaw ${p.offsetYaw || 0}°`;
   }
 
+  $("offsetCorner").addEventListener("change", () => updateOffsetValues(roomState));
   $("offsetDialog").addEventListener("click", async (event) => {
     const button = event.target.closest("[data-offset-axis]");
-    if (!button || !activeCode || !offsetClientId) return;
-    const buttons = Array.from($("offsetDialog").querySelectorAll("[data-offset-axis]"));
-    for (const control of buttons) control.disabled = true;
+    if (!button || activeCode !== offsetRoomCode || !offsetClientId) return;
+    const code = offsetRoomCode;
+    const controls = $("offsetDialog").querySelectorAll("[data-offset-axis], #offsetCorner");
+    for (const control of controls) control.disabled = true;
+    const body = {id: offsetClientId, axis: button.dataset.offsetAxis,
+      step: Number(button.dataset.step || 0), expectedAnchorId: offsetAnchorId};
+    if (button.hasAttribute("data-offset-corner")) body.corner = Number($("offsetCorner").value);
     try {
-      const snap = await api("POST", `/api/rooms/${encodeURIComponent(activeCode)}/offset`,
-        {id: offsetClientId, axis: button.dataset.offsetAxis, step: Number(button.dataset.step || 0)});
-      if (snap.code === activeCode) updateOffsetValues(snap);
+      const snap = await api("POST", `/api/rooms/${encodeURIComponent(code)}/offset`, body);
+      if (snap.code === activeCode) onStateUpdate(snap);
     } catch (error) {
-      $("offsetValues").textContent = error.message;
+      showToast(error.message);
     } finally {
-      for (const control of buttons) control.disabled = false;
+      for (const control of controls) control.disabled = false;
     }
   });
 
@@ -3436,14 +3467,13 @@
       if (b) b.disabled = !hasRoom;
     }
     const snap = hasRoom && roomState?.code === activeCode ? roomState : null;
-    const needsRescan = snap?.state === "SUMMARY" && snap.anchorId?.startsWith("manual:");
-    const canBegin = snap?.state === "WAITING" || (snap?.state === "SUMMARY" && !needsRescan);
+    const canBegin = snap?.state === "WAITING" || snap?.state === "SUMMARY";
     const start = $("btnStartMatch");
     start.disabled = !canBegin || !snap.canStart || start.dataset.busy === "true";
+    start.textContent = snap?.state === "SUMMARY" ? "开始下一局" : "开始比赛";
     const hint = $("startReadiness");
     const pending = canBegin && !snap.canStart;
-    hint.hidden = !pending && !needsRescan;
-    if (needsRescan) hint.textContent = "下一局请先重置比赛，再由全员重新采集场地四角";
+    hint.hidden = !pending;
     if (pending) {
       const missing = snap.players.filter(p => p.device === "PICO" && !p.isBot && !p.located);
       hint.textContent = missing.length
@@ -5182,11 +5212,16 @@
       if (p.overloadIn > 0) div.append(el("span", "tactic-overload", "破盾过载"));
       if (roomState.state === "SUMMARY")
         div.append(el("span", "tactic-stats", `命中 ${p.hits || 0} · 破盾 ${p.breaks || 0} · 防守 ${(p.parries || 0)+(p.saves || 0)}`));
-      if (directorJoinEnabled && roomState.anchorId !== "lbe:origin" && !p.isBot && p.device === "PICO") {
+      const manual = roomState.anchorId?.startsWith("manual:");
+      if (directorJoinEnabled && roomState.anchorId !== "lbe:origin" && !p.isBot && p.device === "PICO"
+          && (!manual || roomState.state === "WAITING")) {
         const offset = el("button", "btn btn-xs matchup-offset", "校准微调");
         offset.type = "button";
         offset.onclick = () => {
           offsetClientId = p.id;
+          offsetRoomCode = roomState.code;
+          offsetAnchorId = roomState.anchorId || "";
+          $("offsetCorner").value = "0";
           updateOffsetValues(roomState);
           $("offsetDialog").showModal();
         };
