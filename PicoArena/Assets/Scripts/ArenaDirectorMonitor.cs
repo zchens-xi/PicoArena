@@ -276,6 +276,7 @@ namespace PicoArena
         private GUIStyle bodyStyle;
         private GUIStyle smallStyle;
         private GUIStyle buttonStyle;
+        private Texture2D laneIdle, laneHover, lanePress;
         private Vector2 panelScroll;
         private Rect lastPanelRect = new Rect(16, 16, 372, 760);
 
@@ -2597,6 +2598,34 @@ namespace PicoArena
             bodyStyle = new GUIStyle(GUI.skin.label) { font = font, fontSize = 14, fontStyle = FontStyle.Normal };
             smallStyle = new GUIStyle(GUI.skin.label) { font = font, fontSize = 12, fontStyle = FontStyle.Bold, wordWrap = true };
             buttonStyle = new GUIStyle(GUI.skin.button) { font = font, fontSize = 12, fontStyle = FontStyle.Bold };
+            laneIdle = MakeLaneTexture(new Color32(22, 30, 49, 255), new Color32(51, 223, 253, 255));
+            laneHover = MakeLaneTexture(new Color32(24, 41, 111, 255), Color.white);
+            lanePress = MakeLaneTexture(new Color32(32, 53, 100, 255), new Color32(216, 255, 91, 255));
+            buttonStyle.border = new RectOffset(8, 8, 4, 4);
+            buttonStyle.normal.background = laneIdle;
+            buttonStyle.hover.background = buttonStyle.focused.background = laneHover;
+            buttonStyle.active.background = lanePress;
+            buttonStyle.normal.textColor = buttonStyle.hover.textColor = buttonStyle.active.textColor = Color.white;
+        }
+
+        private static Texture2D MakeLaneTexture(Color fill, Color accent)
+        {
+            const int width = 32, height = 20;
+            var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            texture.wrapMode = TextureWrapMode.Clamp;
+            for (int y = 0; y < height; y++)
+            {
+                int inset = y * 4 / (height - 1);
+                for (int x = 0; x < width; x++)
+                {
+                    int laneX = x - inset;
+                    Color pixel = laneX < 0 || laneX >= width - 4 ? Color.clear
+                        : laneX < 2 || y == 0 ? accent : fill;
+                    texture.SetPixel(x, y, pixel);
+                }
+            }
+            texture.Apply(false, true);
+            return texture;
         }
 
         private static void Label(Rect rect, string value, GUIStyle style, Color color)
@@ -2668,6 +2697,9 @@ namespace PicoArena
 
         private void OnDestroy()
         {
+            if (laneIdle) Destroy(laneIdle);
+            if (laneHover) Destroy(laneHover);
+            if (lanePress) Destroy(lanePress);
             destroyed = true;
             active = false;
             RestoreSidelineEnvironment();

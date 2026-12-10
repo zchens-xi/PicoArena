@@ -581,25 +581,10 @@ namespace PicoArena
             if (!isDirector && lanSync.InRoom)
             {
                 string roomAnchor = lanSync.CurrentRoom != null ? (lanSync.CurrentRoom.anchorId ?? "") : "";
-                bool located;
-                string anchorId;
-                bool publish;
-                if (isDesktop)
-                {
-                    located = true;
-                    anchorId = roomAnchor;
-                    publish = false;
-                }
-                else
-                {
-                    bool headOk = !systemPaused && Application.isFocused
-                        && IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
-                    string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";
-                    located = headOk && probe && probe.RoomAlignmentSettled;
-                    publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
-                    anchorId = publish ? publishedAnchor : roomAnchor;
-                }
-                lanSync.SendTracking(now, located, anchorId, publish);
+                bool located = isDesktop || (!systemPaused && Application.isFocused &&
+                    IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head)) && probe &&
+                    probe.IsAlignedWithManualRoom(roomAnchor));
+                lanSync.SendTracking(now, located, roomAnchor, false);
             }
 
             string appState = isDirector ? "Monitor" : flowState.ToString();

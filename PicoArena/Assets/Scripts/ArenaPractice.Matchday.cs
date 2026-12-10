@@ -54,13 +54,37 @@ namespace PicoArena
         private static string SideCode(int i)=>i==0?"VECTOR":"RIFT";
         private static string SideName(int i)=>i==0?"蓝队 · 折翼":"红队 · 裂环";
         private SpatialButton PhaseButton(Transform p,string label,float x,float y,float w,int side,Action click){
-            var t=CrewRoot("Touch lane",p);var home=new Vector3(x,y,2.42f);t.localPosition=home;var sh=Sheet(t,"Lane vectors");
-            Color32 hi=side<0?Grey:SideHi(side),lo=side<0?N2:SideDeep(side);
-            sh.Strip(0,0,w,.21f,.065f,0,N2,lo);sh.Strip(-w*.43f,0,.027f,.18f,.055f,-.012f,hi,hi);
-            sh.Line(-w*.48f,-.108f,w*.48f,-.108f,.009f,-.014f,hi,lo);Seal(sh);
-            var text=PhaseType(t,label,0,0,-.04f,.107f,Chalk);
-            return new SpatialButton(t,home,w*.46f,hi,text,click);
+            return CreateLaneButton(p, label, new Vector3(x, y, 2.42f), w, .21f, .107f,
+                side < 0 ? Grey : SideHi(side), side < 0 ? N2 : SideDeep(side), click);
         }
+
+        private SpatialButton CreateLaneButton(Transform parent, string label, Vector3 position,
+            float width, float height, float fontSize, Color32 accent, Color32 fill, Action click)
+        {
+            var body = CrewRoot("Btn_" + label, parent);
+            body.localPosition = position;
+            var plate = Sheet(body, "Lane vectors");
+            float slant = Mathf.Min(height * .31f, width * .12f);
+            float faceWidth = width - slant;
+            // Compress the idle gradient around its midpoint; focus still uses the full team accent.
+            Color32 faceLeft = Color32.Lerp(N2, fill, .10f);
+            Color32 faceRight = Color32.Lerp(fill, N2, .10f);
+            Color32 idleAccent = Color32.Lerp(accent, fill, .20f);
+            plate.Strip(0, 0, faceWidth, height, slant, 0, faceLeft, faceRight);
+            plate.Strip(-faceWidth * .44f, 0, height * .10f, height * .86f, slant * .86f, -.012f, idleAccent, idleAccent);
+            plate.Line(-width * .47f, -height * .5f, faceWidth * .47f, -height * .5f,
+                height * .035f, -.014f, idleAccent, faceRight);
+            Seal(plate);
+
+            var focus = Sheet(body, "Focus line");
+            focus.Line(-width * .47f, -height * .5f, faceWidth * .47f, -height * .5f,
+                height * .065f, -.019f, Chalk, accent);
+            Seal(focus);
+            focus.gameObject.SetActive(false);
+            var text = PhaseType(body, label, 0, 0, -.04f, fontSize, Chalk);
+            return new SpatialButton(body, new Vector2(width, height), accent, text, click, focus.gameObject);
+        }
+
         private void BuildCrewBoard(Transform p){
             var g=Sheet(p,"Team intro broadcast plates");
             g.Strip(0,1.76f,3.52f,1.61f,.09f,2.70f,Night,N2);
@@ -209,7 +233,7 @@ namespace PicoArena
             (flowState==FlowState.OnlineRoomWait||flowState==FlowState.Countdown||flowState==FlowState.Playing||flowState==FlowState.Summary);
         private void TickCrew(bool paused){
             var r=lanSync?.CurrentRoom;bool on=CrewScene&&(flowState==FlowState.Playing||flowState==FlowState.Countdown);
-            stage.SetMatchdayScoreVisible(on);
+            stage.SetMatchdayScoreVisible(on || flowState == FlowState.Title || flowState == FlowState.ModeSelect);
             if(flowState==FlowState.Summary && phaseResultIntro){
                 float f=Mathf.Clamp01((Time.unscaledTime-phaseFinalAt)/.28f);
                 phaseResultIntro.localPosition=new Vector3(-.08f*(1-f)*(1-f),0,0);

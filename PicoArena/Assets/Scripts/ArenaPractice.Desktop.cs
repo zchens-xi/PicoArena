@@ -48,6 +48,14 @@ namespace PicoArena
             float height = Screen.height / scale;
             GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1));
 
+            if (!isCapturing && (flowState == FlowState.Title || flowState == FlowState.ModeSelect))
+            {
+                DrawAimFeedback(LayoutWidth, height, scale);
+                GUI.matrix = originalMatrix;
+                GUI.color = originalColor;
+                return;
+            }
+
             // Red edge vignette when hit by enemy orb
             if (DamageFeedback > 0f)
             {

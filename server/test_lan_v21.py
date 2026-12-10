@@ -48,6 +48,10 @@ class Peer:
     def send(self, packet):
         self.sock.sendto(LAN_HEADER + packet, self.addr)
 
+    def tracking(self, anchor, located=True):
+        payload = {"id": self.name, "anchorId": anchor, "located": located, "publish": False}
+        self.send(bytes([wire.MSG_TRACKING]) + json.dumps(payload).encode())
+
     def pose(self):
         self.pose_seq += 1
         base = wire.POSE_STRUCT.pack(wire.MSG_POSE, self.team * 3, self.name.encode(), self.pose_seq,
@@ -185,6 +189,8 @@ def play(http, udp):
                     return wire.HAND_STRUCT.unpack_from(packet, offset + wire.POSE_ENTRY_STRUCT.size)[7] == 192
             return False
         match.wait(lambda: red.take(hand), "quantized remote hand charge")
+        red.tracking(match.state()["anchorId"])
+        match.wait(lambda: match.state()["canStart"], "headset confirmed both floor points")
         match.action("start", countdown=0)
         match.wait(lambda: match.state()["state"] == "PLAYING", "match start")
 

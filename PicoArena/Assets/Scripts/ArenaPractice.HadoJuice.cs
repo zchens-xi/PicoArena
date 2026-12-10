@@ -113,6 +113,7 @@ namespace PicoArena
             currentBuild = explicitIndex >= 0
                 ? (HadoBuild)(explicitIndex % 3)
                 : (HadoBuild)(((int)currentBuild + 1) % 3);
+            RefreshBuildButtons();
             if (flowState == FlowState.Playing)
                 shieldHp = Mathf.Min(shieldHp, EffectiveMaxShield);
             else

@@ -112,7 +112,7 @@ namespace PicoArena
             }
             probe.CombatActiveProvider = () => flowState == FlowState.Countdown || flowState == FlowState.Playing;
             probe.PracticeTrackingAllowed = () => selectedMode != ArenaMode.LanDuel;
-            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup || flowState == FlowState.OnlineRoomWait;
+            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup;
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
@@ -432,19 +432,9 @@ namespace PicoArena
             }
 
             bool ready = trackingReadySince >= 0f && Time.unscaledTime - trackingReadySince >= TrackingSettleTime;
-            string roomAnchorStr = (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.CurrentRoom != null)
-                ? (lanSync.CurrentRoom.anchorId ?? "")
-                : "";
-            bool hasRoomAnchor = !string.IsNullOrEmpty(roomAnchorStr);
-            bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(roomAnchorStr, out int markerId);
-            bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(roomAnchorStr) || probe.IsLbeOriginMode;
-            string message = isLbeOrigin
-                ? "正在恢复大空间定位\n请确认 PICO 已启用同一份场馆地图"
-                : isMarkerAnchor
-                ? $"请看向场地离线标定码 #{markerId}\n完成同场对齐"
-                : (hasRoomAnchor
-                    ? "正在恢复共享空间锚点\n请面向游戏区域"
-                    : "正在重新定位空间锚点\n请面向游戏区域");
+            string message = selectedMode == ArenaMode.LanDuel
+                ? "正在恢复手柄双点校准，请核对场地中线"
+                : "正在重新定位空间锚点\n请面向游戏区域";
             ShowRecoveryMessage(hasLocatedArena && focused && headTracked && !ready, message);
             return ready;
         }

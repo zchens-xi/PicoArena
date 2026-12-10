@@ -15,46 +15,21 @@ namespace PicoArena.Tests
             Assert.AreEqual(expected, ArenaMarkerAligner.IsLbeOriginAnchorId(anchorId));
         }
 
-        [Test]
-        public void LbeRequiresDeviceStatusAndDeploysOnceAcrossRoomUpdates()
+        [TestCase("lbe:origin")]
+        [TestCase("marker:0")]
+        [TestCase("5271db9a-dba6-4c47-b4de-b165764224a0")]
+        public void LegacyRoomAnchorDoesNotActivateSharedAlignment(string anchorId)
         {
-            var root = new GameObject("LBE test probe");
+            var root = new GameObject("Room alignment test");
             try
             {
                 var probe = root.AddComponent<ArenaProbe>();
-                int deployments = 0;
-                probe.OnDomainDeployed += position =>
-                {
-                    Assert.AreEqual(Vector3.zero, position);
-                    deployments++;
-                };
-                probe.SetRoomAnchor("lbe:origin");
-                probe.ApplyEnterpriseLargeSpaceStatus(false);
-                Assert.IsFalse(probe.SharedAnchorLocated);
-                Assert.AreEqual(0, deployments);
-
                 probe.ApplyEnterpriseLargeSpaceStatus(true);
-                probe.SetRoomAnchor("LBE:ORIGIN");
-                Assert.AreEqual(1, deployments);
-                probe.ClearRoomAnchor();
-                probe.SetRoomAnchor("");
+                probe.SetRoomAnchor(anchorId);
                 Assert.IsFalse(probe.IsLbeOriginMode);
+                Assert.IsFalse(probe.IsOfflineMarkerMode);
                 Assert.IsFalse(probe.SharedAnchorLocated);
                 Assert.IsEmpty(probe.PublishedAnchorId);
-                probe.SetRoomAnchor("lbe:origin");
-                probe.ApplyEnterpriseLargeSpaceStatus(true);
-                Assert.IsTrue(probe.SharedAnchorLocated);
-                Assert.AreEqual("lbe:origin", probe.PublishedAnchorId);
-                Assert.AreEqual(2, deployments);
-
-                probe.ApplyEnterpriseLargeSpaceStatus(false);
-                Assert.IsFalse(probe.AnchorLocated);
-                Assert.IsFalse(probe.SharedAnchorLocated);
-                Assert.IsEmpty(probe.PublishedAnchorId);
-                probe.SetRoomAnchor("marker:0");
-                probe.ApplyEnterpriseLargeSpaceStatus(true);
-                Assert.IsFalse(probe.IsLbeOriginMode);
-                Assert.AreEqual(2, deployments);
             }
             finally
             {

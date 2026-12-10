@@ -119,6 +119,8 @@ namespace PicoArena
         internal bool AnchorLocated { get; private set; }
         internal bool PracticeTrackingLocated { get; private set; }
         internal bool IsManualRoomAlignment => IsManualAnchor(currentRoomAnchor);
+        internal bool IsAlignedWithManualRoom(string anchorId) =>
+            IsManualRoomAlignment && currentRoomAnchor == anchorId && SharedAnchorLocated;
         private Vector3? manualOrigin;
         private bool manualButtonHeld = true;
 
@@ -177,6 +179,8 @@ namespace PicoArena
 
         internal void SetRoomAnchor(string anchorId)
         {
+            if (!string.IsNullOrEmpty(anchorId) && !IsManualAnchor(anchorId))
+                anchorId = "";
             bool wasManual = IsManualRoomAlignment;
             string previousAnchor = currentRoomAnchor;
             bool wasLbeRequested = IsLbeOriginRequested;
@@ -581,7 +585,7 @@ namespace PicoArena
         {
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
-            AcquireEnterpriseMarkerService();
+
         }
 
         private void AcquireEnterpriseMarkerService()
@@ -761,13 +765,6 @@ namespace PicoArena
                 ApplyPassthrough();
             }
 
-            ProbeEnterpriseLargeSpaceStatus();
-            if (!lbeStatusRead && lbeStatusRequest != null && lbeStatusRequest.Task.IsCompleted)
-            {
-                lbeStatusRead = true;
-                ApplyEnterpriseLargeSpaceStatus(lbeStatusRequest.Task.Result);
-            }
-
             if (IsManualRoomAlignment)
             {
                 if (chargeIndicatorRoot && chargeIndicatorRoot.gameObject.activeSelf)
@@ -786,7 +783,7 @@ namespace PicoArena
                 return;
             }
 
-            DrainOfflineMarkerSamples();
+
 
             // Offline Enterprise ArUco marker co-location (zero cloud / zero App ID)
             if (offlineMarkerMode || (roomAnchorId == Guid.Empty && markerFilter.IsLocked))

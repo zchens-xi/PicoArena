@@ -25,8 +25,8 @@ namespace PicoArena.Editor
         public static void Configure()
         {
             PlayerSettings.companyName = "PicoArena";
-            PlayerSettings.productName = "PicoArena 混合现实竞技场";
-            PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.picoarena.mrprobe");
+            PlayerSettings.productName = "磁浮折翼 · PICO 4";
+            PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.picoarena.phasebreak");
             PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
             PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel29;

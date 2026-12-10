@@ -71,8 +71,6 @@ namespace PicoArena
         private TextMesh roomWaitRules;
         private TextMesh roomWaitBlueRoster;
         private TextMesh roomWaitRedRoster;
-        private Transform roomAnchorButton;
-        private GameObject alignmentTarget;
         private GameObject manualCenterline;
 
         private Transform summaryRoot;
@@ -115,7 +113,6 @@ namespace PicoArena
             if (practiceSetupRoot) practiceSetupRoot.gameObject.SetActive(false);
             if (roomBrowseRoot) roomBrowseRoot.gameObject.SetActive(false);
             if (roomWaitRoot) roomWaitRoot.gameObject.SetActive(false);
-            if (alignmentTarget) alignmentTarget.SetActive(false);
             if (manualCenterline) manualCenterline.SetActive(false);
             if (directorPanelRoot) directorPanelRoot.gameObject.SetActive(false);
             if (summaryRoot) summaryRoot.gameObject.SetActive(false);
@@ -167,9 +164,19 @@ namespace PicoArena
         {
             if (!menuRoot)
                 return;
+            bool frontMenu = menuRoot == titleRoot || menuRoot == modeSelectRoot;
             if (isDesktop)
             {
                 menuRoot.localPosition = Vector3.zero;
+                if (frontMenu)
+                {
+                    // Frame the 3.4 m board inside the game window even on a narrow display.
+                    float halfFov = Mathf.Tan(view.fieldOfView * Mathf.Deg2Rad * .5f);
+                    float depth = Mathf.Max(1.18f, 1.94f / view.aspect) / halfFov;
+                    var cameraLocal = stage.Root.InverseTransformPoint(view.transform.position);
+                    menuRoot.localPosition = new Vector3(0, cameraLocal.y - 1.60f + depth * view.transform.forward.y,
+                        cameraLocal.z + depth - 2.40f);
+                }
                 menuRoot.localRotation = Quaternion.identity;
                 return;
             }
@@ -181,7 +188,8 @@ namespace PicoArena
             flatFwd.Normalize();
 
             menuRoot.localRotation = ArenaSpace.SafeLookRotation(flatFwd, Vector3.up);
-            menuRoot.localPosition = new Vector3(playerLocal.x, 0f, playerLocal.z) + flatFwd * (distance - 2.45f);
+            float heightOffset = frontMenu ? playerLocal.y - 1.60f : 0f;
+            menuRoot.localPosition = new Vector3(playerLocal.x, heightOffset, playerLocal.z) + flatFwd * (distance - 2.45f);
         }
 
         private void PositionPracticeSetupPanel()
@@ -190,7 +198,7 @@ namespace PicoArena
                 return;
             if (isDesktop)
             {
-                practiceSetupRoot.localPosition = new Vector3(1.55f, 0f, 1.85f);
+                practiceSetupRoot.localPosition = new Vector3(1.26f, 0f, 1.95f);
                 practiceSetupRoot.localRotation = Quaternion.Euler(0f, 22f, 0f);
                 return;
             }
@@ -269,7 +277,7 @@ namespace PicoArena
                 SpatialButton btn = list[i];
                 if (!btn.Body || !btn.Body.gameObject.activeInHierarchy)
                     continue;
-                var halfExtents = new Vector3(btn.Radius * 1.10f, btn.Radius * 0.60f, 0.08f);
+                var halfExtents = btn.HalfExtents;
                 if (ArenaSpace.IntersectLocalBox(localRay, stage.Root, btn.Body, halfExtents, nearest, out float d))
                 {
                     Vector3 hitWorld = stage.Root.TransformPoint(localRay.GetPoint(d));
@@ -290,12 +298,17 @@ namespace PicoArena
                 return false;
             SpatialButton btn = hoveredButton;
             hoveredButton = null;
-            ShowImpact(hoveredHitLocal, btn.Tint, 1.3f);
+            ActivateButton(btn, hoveredHitLocal);
+            return true;
+        }
+
+        private void ActivateButton(SpatialButton btn, Vector3 point)
+        {
+            ShowImpact(point, btn.Tint, 1.3f);
             audioFx?.PlayHit(3);
             SendHaptic(XRNode.RightHand, 0.55f, 0.08f);
             btn.Body.localScale = Vector3.one * 0.96f;
             btn.OnHit();
-            return true;
         }
 
         private void ResetDesktopFpsPose()
@@ -334,7 +347,6 @@ namespace PicoArena
             BuildTitleMenu();
             PositionMenuInFrontOfPlayer(titleRoot);
             titleRoot.gameObject.SetActive(true);
-            ShowCallout(isDesktop ? "点击「开始游戏」" : "请将射线对准「开始游戏」并扣动右手扳机", PracticeStage.Cyan, 4.0f);
         }
 
         private void EnterLobby() => EnterModeSelect();
@@ -355,7 +367,6 @@ namespace PicoArena
             BuildModeSelectMenu();
             PositionMenuInFrontOfPlayer(modeSelectRoot);
             modeSelectRoot.gameObject.SetActive(true);
-            ShowCallout("请选择「单人自由训练」、「联机 3v3 对战」或「导播监控台」", PracticeStage.Cyan, 3.5f);
         }
 
         private void EnterDirectorMonitor()
@@ -768,11 +779,7 @@ namespace PicoArena
             if (best == null)
                 return false;
 
-            Vector3 pt = ray.GetPoint(nearest);
-            ShowImpact(pt, best.Tint, 1.3f);
-            audioFx?.PlayHit(3);
-            SendHaptic(XRNode.RightHand, 0.55f, 0.08f);
-            best.OnHit();
+            ActivateButton(best, ray.GetPoint(nearest));
             return true;
         }
 
@@ -784,7 +791,7 @@ namespace PicoArena
                 SpatialButton btn = buttons[i];
                 if (!btn.Body || !btn.Body.gameObject.activeInHierarchy)
                     continue;
-                var halfExtents = new Vector3(btn.Radius * 1.10f + pad, btn.Radius * 0.60f + pad, 0.08f + pad);
+                var halfExtents = btn.HalfExtents + Vector3.one * pad;
                 if (ArenaSpace.IntersectLocalBox(ray, stage.Root, btn.Body, halfExtents, nearest, out float d))
                 {
                     Vector3 hitWorld = stage.Root.TransformPoint(ray.GetPoint(d));
@@ -815,12 +822,37 @@ namespace PicoArena
             titleRoot = new GameObject("HADO Title").transform;
             titleRoot.SetParent(stage.Root, false);
 
-            stage.TacticalPanel(titleRoot, new Vector3(0f, 2.06f, 2.64f), new Vector3(2.75f, 0.67f, 0.045f), stage.VrAccent);
-            CreateWorldLabel(titleRoot, "磁浮折翼 · 混合现实竞技场", new Vector3(0f, 2.22f, 2.55f), 0.22f, PracticeStage.Titanium);
-            CreateWorldLabel(titleRoot, "MR 空间竞技 · 3v3 联机对战 & 无界单人训练", new Vector3(0f, 1.88f, 2.55f), 0.105f, PracticeStage.Amber);
+            var board = MakeMenuBoard(titleRoot);
+            board.Strip(-.04f, 1.86f, 3.12f, .94f, .16f, 2.55f, BDeep, Night);
+            board.Crest(0, .77f, 1.95f, .73f, 2.50f, Wave, Violet);
+            board.Crest(1, 1.10f, 1.68f, .43f, 2.48f, Ember, Pink);
+            Seal(board);
+            PhaseType(titleRoot, "磁浮折翼", -1.38f, 1.99f, 2.45f, .39f, Chalk, true);
+            PhaseType(titleRoot, "混合现实竞技场", -1.35f, 1.64f, 2.45f, .16f, Wave, true);
+            spatialButtons.Add(CreateLaneButton(titleRoot, "开始游戏", new Vector3(0, 1.11f, 2.42f),
+                2.96f, .40f, .24f, Wave, BDeep, EnterModeSelect));
+            PhaseType(titleRoot, isDesktop ? "鼠标左键确认" : "瞄准按钮 · 扣动右手扳机",
+                0, .76f, 2.47f, .115f, Grey);
+        }
 
-            AddSpatialButton(titleRoot, isDesktop ? "开始游戏\n鼠标左键" : "开始游戏\n扣动右手扳机", new Vector3(0f, 1.32f, 2.40f), 0.56f, stage.VrAccent, PracticeStage.Gold,
-                EnterModeSelect);
+        private PhaseSheet MakeMenuBoard(Transform parent)
+        {
+            var board = Sheet(parent, "Menu backplate");
+            board.Strip(0, 1.60f, 3.38f, 2.18f, .06f, 2.62f, Night, N2);
+            board.Strip(0, 2.69f, 3.34f, .026f, .012f, 2.59f, Wave, Pink);
+            return board;
+        }
+
+        private readonly SpatialButton[] buildButtons = new SpatialButton[3];
+
+        private void RefreshBuildButtons()
+        {
+            for (int i = 0; i < buildButtons.Length; i++)
+                if (buildButtons[i] != null)
+                {
+                    buildButtons[i].Selected = i == (int)currentBuild;
+                    buildButtons[i].Label.color = buildButtons[i].Selected ? Lime : Chalk;
+                }
         }
 
         private void BuildModeSelectMenu()
@@ -830,29 +862,55 @@ namespace PicoArena
             modeSelectRoot = new GameObject("HADO Mode Select").transform;
             modeSelectRoot.SetParent(stage.Root, false);
 
-            stage.TacticalPanel(modeSelectRoot, new Vector3(0f, 2.23f, 2.65f), new Vector3(2.93f, 0.63f, 0.045f), stage.VrAccent);
-            CreateWorldLabel(modeSelectRoot, "选择游戏模式", new Vector3(0f, 2.38f, 2.55f), 0.22f, PracticeStage.Cyan);
-            CreateWorldLabel(modeSelectRoot, isDesktop ? "点击选择模式 · 下方可切换流派" : "扣动右手扳机选择模式 · 下方可切换流派", new Vector3(0f, 2.08f, 2.55f), 0.10f, PracticeStage.Amber);
+            var board = MakeMenuBoard(modeSelectRoot);
+            board.Line(-1.54f, 1.26f, 1.54f, 1.26f, .011f, 2.58f, BDeep, N2);
+            Seal(board);
+            PhaseType(modeSelectRoot, "选择游戏模式", -1.52f, 2.47f, 2.49f, .235f, Chalk, true);
+            PhaseType(modeSelectRoot, "磁浮折翼", 1.17f, 2.47f, 2.49f, .12f, Grey);
+            BuildModeCard(-.79f, false, EnterPracticePlacement);
+            BuildModeCard(.79f, true, EnterOnlineRoomBrowse);
 
-            AddSpatialButton(modeSelectRoot, "单人自由训练\n无界MR · 自由布阵", new Vector3(-0.92f, 1.52f, 2.48f), 0.48f, stage.PetalMat, PracticeStage.Crimson,
-                EnterPracticePlacement);
-            AddSpatialButton(modeSelectRoot, "联机房间对战 (3v3)\n接入云控台服务器", new Vector3(0.92f, 1.52f, 2.48f), 0.48f, stage.VrAccent, PracticeStage.Cyan,
-                EnterOnlineRoomBrowse);
+            PhaseType(modeSelectRoot, "选择流派", -1.51f, 1.44f, 2.47f, .14f, Grey, true);
+            buildButtons[0] = MenuLane("疾风 · 连射", -1.04f, 1.09f, .96f, .28f, Wave, () => CycleHadoBuild(0));
+            buildButtons[1] = MenuLane("泰坦 · 重炮", 0, 1.09f, .96f, .28f, Lime, () => CycleHadoBuild(1));
+            buildButtons[2] = MenuLane("铁壁 · 强盾", 1.04f, 1.09f, .96f, .28f, Violet, () => CycleHadoBuild(2));
+            RefreshBuildButtons();
+            MenuLane("第一次弹反", -.79f, .72f, 1.46f, .255f, Grey, EnterParryLesson);
+            MenuLane("导播监控台", .79f, .72f, 1.46f, .255f, Grey, EnterDirectorMonitor);
+        }
 
-            // 3 Build Crystals below
-            AddSpatialButton(modeSelectRoot, "流派：疾风\n极速连射", new Vector3(-0.95f, 0.84f, 2.35f), 0.28f, stage.VrAccent, PracticeStage.Cyan,
-                () => CycleHadoBuild(0));
-            AddSpatialButton(modeSelectRoot, "流派：泰坦\n巨型重炮", new Vector3(0f, 0.84f, 2.35f), 0.28f, stage.ChargedPulse, PracticeStage.Gold,
-                () => CycleHadoBuild(1));
-            AddSpatialButton(modeSelectRoot, "流派：铁壁\n5格护盾", new Vector3(0.95f, 0.84f, 2.35f), 0.28f, stage.ShieldEdge, PracticeStage.ShieldBlue,
-                () => CycleHadoBuild(2));
+        private SpatialButton MenuLane(string title, float x, float y, float width, float height, Color32 accent, Action click)
+        {
+            var button = CreateLaneButton(modeSelectRoot, title, new Vector3(x, y, 2.42f),
+                width, height, height * .68f, accent, N2, click);
+            spatialButtons.Add(button);
+            return button;
+        }
 
-            AddSpatialButton(modeSelectRoot, "第一次弹反\n两步练习", new Vector3(-.8f, .34f, 2.35f), .24f,
-                stage.ShieldEdge, PracticeStage.ShieldBlue, EnterParryLesson);
-
-            // Row 3: PC Director Monitor & AR Viewfinder entry (zero overlap below Row 2)
-            AddSpatialButton(modeSelectRoot, "导播监控台\nAR寻像 · 建房总控", new Vector3(.8f, 0.34f, 2.35f), 0.24f, stage.VrAccent, PracticeStage.Cyan,
-                EnterDirectorMonitor);
+        private void BuildModeCard(float x, bool match, Action click)
+        {
+            var accent = match ? Ember : Wave;
+            var card = CreateLaneButton(modeSelectRoot, match ? "联机对战" : "单人训练",
+                new Vector3(x, 1.99f, 2.42f), 1.52f, .65f, .22f, accent, match ? RDeep : BDeep, click);
+            spatialButtons.Add(card);
+            card.Label.transform.localPosition = new Vector3(-.15f, .075f, -.045f);
+            card.Label.anchor = TextAnchor.MiddleLeft;
+            card.Label.alignment = TextAlignment.Left;
+            PhaseType(card.Body, match ? "3v3 · 加入房间" : "自由布阵", -.15f, -.13f, -.045f, .125f, accent, true);
+            var art = Sheet(card.Body, "Mode emblem");
+            if (match)
+            {
+                art.Crest(0, -.49f, .07f, .28f, -.028f, Wave, Violet);
+                art.Crest(1, -.34f, -.07f, .25f, -.031f, Ember, Pink);
+            }
+            else
+            {
+                // A training target with a cut-out diamond and a central impact point.
+                art.Strip(-.42f, 0, .32f, .30f, .075f, -.020f, Wave, Violet);
+                art.Strip(-.42f, 0, .23f, .21f, .062f, -.025f, BDeep, Night);
+                art.Strip(-.42f, 0, .095f, .085f, .035f, -.030f, Chalk, Wave);
+            }
+            Seal(art);
         }
 
         private string PracticePlaceKey => isDesktop ? "X" : "左手 X";
@@ -877,18 +935,18 @@ namespace PicoArena
             // AI HP Configuration row
             practiceHpLabel = CreateWorldLabel(practiceSetupRoot, "AI 假人血量：4 格", new Vector3(0f, 1.48f, 0.02f), 0.098f, PracticeStage.Gold);
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "血量 -", new Vector3(-0.38f, 1.28f, 0f), 0.145f,
-                stage.PetalMat, PracticeStage.Crimson, () => AdjustPracticeDummyHp(-1)));
+                PracticeStage.Crimson, () => AdjustPracticeDummyHp(-1)));
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "血量 +", new Vector3(0.38f, 1.28f, 0f), 0.145f,
-                stage.VrAccent, PracticeStage.Cyan, () => AdjustPracticeDummyHp(1)));
+                PracticeStage.Cyan, () => AdjustPracticeDummyHp(1)));
 
             // AI Difficulty Configuration row
             practiceDiffLabel = CreateWorldLabel(practiceSetupRoot, "AI 难度：普通", new Vector3(0f, 1.07f, 0.02f), 0.088f, PracticeStage.Amber);
             practiceEasyBtn = CreateSpatialButton(practiceSetupRoot, "简单", new Vector3(-0.48f, 0.88f, 0f), 0.14f,
-                stage.VrAccent, PracticeStage.Cyan, () => SetPracticeDifficulty(PracticeDifficulty.Easy));
+                PracticeStage.Cyan, () => SetPracticeDifficulty(PracticeDifficulty.Easy));
             practiceNormalBtn = CreateSpatialButton(practiceSetupRoot, "普通", new Vector3(0f, 0.88f, 0f), 0.14f,
-                stage.ChargedPulse, PracticeStage.Gold, () => SetPracticeDifficulty(PracticeDifficulty.Normal));
+                PracticeStage.Gold, () => SetPracticeDifficulty(PracticeDifficulty.Normal));
             practiceHardBtn = CreateSpatialButton(practiceSetupRoot, "困难", new Vector3(0.48f, 0.88f, 0f), 0.14f,
-                stage.PetalMat, PracticeStage.Crimson, () => SetPracticeDifficulty(PracticeDifficulty.Hard));
+                PracticeStage.Crimson, () => SetPracticeDifficulty(PracticeDifficulty.Hard));
             practiceSetupButtons.Add(practiceEasyBtn);
             practiceSetupButtons.Add(practiceNormalBtn);
             practiceSetupButtons.Add(practiceHardBtn);
@@ -896,16 +954,16 @@ namespace PicoArena
             // Extra Placement Distance row (0 / 2 / 4 / 6 m)
             practiceDistLabel = CreateWorldLabel(practiceSetupRoot, "摆位加距：+0 米（0/2/4/6米）", new Vector3(-0.24f, 0.62f, 0.02f), 0.082f, PracticeStage.Cyan);
             practiceDistBtn = CreateSpatialButton(practiceSetupRoot, "摆位加距\n+0 米", new Vector3(0.50f, 0.62f, 0f), 0.145f,
-                stage.ShieldEdge, PracticeStage.Cyan, CyclePracticeExtraDistance);
+                PracticeStage.Cyan, CyclePracticeExtraDistance);
             practiceSetupButtons.Add(practiceDistBtn);
 
             // Bottom Action Row
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, $"清空假人\n({PracticeClearKey})", new Vector3(-0.58f, 0.34f, 0f), 0.145f,
-                stage.PetalMat, PracticeStage.Amber, ClearPlacedPracticeDummies));
+                PracticeStage.Amber, ClearPlacedPracticeDummies));
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, $"开始训练\n({PracticeStartKey})", new Vector3(0f, 0.34f, 0f), 0.175f,
-                stage.ChargedPulse, PracticeStage.Gold, RequestStartPracticeCombat));
+                PracticeStage.Gold, RequestStartPracticeCombat));
             practiceSetupButtons.Add(CreateSpatialButton(practiceSetupRoot, "返回菜单", new Vector3(0.58f, 0.34f, 0f), 0.145f,
-                stage.VrWall, PracticeStage.Cyan, EnterModeSelect));
+                PracticeStage.Cyan, EnterModeSelect));
 
             RefreshPracticeSetupPanel();
         }
@@ -946,8 +1004,9 @@ namespace PicoArena
             if (btn == null || !btn.Label)
                 return;
             bool selected = practiceDifficulty == diff;
+            btn.Selected = selected;
             btn.Label.text = selected ? $"★ {title}" : title;
-            btn.Label.color = selected ? PracticeStage.Gold : btn.Tint;
+            btn.Label.color = selected ? Lime : Chalk;
         }
 
         private void BuildDirectorPanel()
@@ -967,7 +1026,7 @@ namespace PicoArena
                 float x = i % 2 == 0 ? -0.49f : 0.49f;
                 float y = i < 2 ? 1.50f : 1.20f;
                 SpatialButton button = CreateSpatialButton(directorPanelRoot, "监看房间", new Vector3(x, y, 2.45f), 0.31f,
-                    stage.VrAccent, PracticeStage.Cyan, () =>
+                    PracticeStage.Cyan, () =>
                     {
                         if (directorMonitor.HasRecentRoomList)
                             directorMonitor.SelectRoom(directorRoomCodes[index]);
@@ -977,10 +1036,10 @@ namespace PicoArena
             }
 
             directorWebButton = CreateSpatialButton(directorPanelRoot, "打开网页导播台", new Vector3(-0.49f, 0.87f, 2.45f), 0.35f,
-                stage.VrAccent, PracticeStage.Cyan, directorMonitor.OpenWebDashboard);
+                PracticeStage.Cyan, directorMonitor.OpenWebDashboard);
             spatialButtons.Add(directorWebButton);
             AddSpatialButton(directorPanelRoot, "返回菜单", new Vector3(0.49f, 0.87f, 2.45f), 0.35f,
-                stage.PetalMat, PracticeStage.Amber, EnterModeSelect);
+                PracticeStage.Amber, EnterModeSelect);
         }
 
         private void RefreshDirectorPanel()
@@ -1017,7 +1076,7 @@ namespace PicoArena
                 {
                     bool selected = room.code == directorMonitor.CurrentRoomCode;
                     button.Label.text = $"{(selected ? "★ " : "")}#{room.code}  {room.count}/{room.max}";
-                    button.Label.color = selected ? PracticeStage.Gold : PracticeStage.Cyan;
+                    button.Label.color = selected ? Lime : Chalk;
                 }
             }
         }
@@ -1048,14 +1107,13 @@ namespace PicoArena
                 float x = 0.80f + col * 0.39f;
                 float y = 1.54f - row * 0.25f;
                 string key = digits[i];
-                Material mat = key == "加入" ? stage.ChargedPulse : (key == "清空" ? stage.PetalMat : stage.VrAccent);
                 Color tint = key == "加入" ? PracticeStage.Gold : (key == "清空" ? PracticeStage.Crimson : PracticeStage.Cyan);
-                AddSpatialButton(roomBrowseRoot, key, new Vector3(x, y, 2.42f), 0.125f, mat, tint, () => OnKeypadShoot(key));
+                AddSpatialButton(roomBrowseRoot, key, new Vector3(x, y, 2.42f), 0.125f, tint, () => OnKeypadShoot(key));
             }
 
-            AddSpatialButton(roomBrowseRoot, "刷新列表", new Vector3(-1.35f, 0.62f, 2.42f), 0.20f, stage.VrAccent, PracticeStage.Cyan,
+            AddSpatialButton(roomBrowseRoot, "刷新列表", new Vector3(-1.35f, 0.62f, 2.42f), 0.20f, PracticeStage.Cyan,
                 () => { lanSync?.ClearRoomError(); lanSync?.RequestRoomList(); RefreshOnlineRoomBrowseUI(); });
-            AddSpatialButton(roomBrowseRoot, "返回", new Vector3(-0.62f, 0.62f, 2.42f), 0.20f, stage.PetalMat, PracticeStage.Amber,
+            AddSpatialButton(roomBrowseRoot, "返回", new Vector3(-0.62f, 0.62f, 2.42f), 0.20f, PracticeStage.Amber,
                 EnterModeSelect);
         }
 
@@ -1134,7 +1192,7 @@ namespace PicoArena
             if (lanSync == null || lanSync.DiscoveredRooms.Count == 0)
             {
                 AddDynamicRoomButton(roomCardsRoot, "暂无开放房间\n请在PC云控台创建", new Vector3(-0.98f, 1.50f, 2.45f), 0.36f,
-                    stage.VrWall, PracticeStage.Amber, () => lanSync?.RequestRoomList());
+                    PracticeStage.Amber, () => lanSync?.RequestRoomList());
                 return;
             }
 
@@ -1149,9 +1207,8 @@ namespace PicoArena
                     : r.state == "PAUSED" ? "已暂停"
                     : r.state == "COUNTDOWN" ? "倒计时" : "已结束";
                 string label = $"房间 #{r.code}  ·  {r.count}/{r.max}人\n血量{r.maxPetals} · {r.duration}秒 · {stateCn}";
-                Material mat = r.state == "WAITING" ? stage.VrAccent : stage.ChargedPulse;
                 Color tint = r.state == "WAITING" ? PracticeStage.Cyan : PracticeStage.Gold;
-                AddDynamicRoomButton(roomCardsRoot, label, new Vector3(-0.98f, y, 2.45f), 0.20f, mat, tint,
+                AddDynamicRoomButton(roomCardsRoot, label, new Vector3(-0.98f, y, 2.45f), 0.20f, tint,
                     () =>
                     {
                         lanSync.ClearRoomError();
@@ -1167,37 +1224,14 @@ namespace PicoArena
                 return;
             roomWaitRoot = new GameObject("HADO Room Wait").transform;
             roomWaitRoot.SetParent(stage.Root, false);
-            if (!isDesktop)
-            {
-                alignmentTarget = stage.CreateCrystalVisual(stage.Root, new Vector3(0f, 1.15f, 1.1f),
-                    Vector3.one * 0.14f, stage.ShieldEdge);
-                CreateWorldLabel(alignmentTarget.transform, "对齐校准靶", Vector3.up * 2.2f, 0.28f, PracticeStage.Cyan);
-                alignmentTarget.SetActive(false);
-            }
-
             BuildCrewBoard(roomWaitRoot);
 
             if (!isDesktop)
             {
-#if UNITY_ANDROID && !UNITY_EDITOR
+#if UNITY_ANDROID && !UNITY_EDITOR && PICOARENA_ENABLE_ROOM_SCAN
                 AddSpatialButton(roomWaitRoot, "扫场 / 结束扫场", new Vector3(-1.05f, 0.34f, 2.42f), 0.24f,
-                    stage.VrAccent, PracticeStage.Cyan, ToggleSidelineRoomScan);
+                    PracticeStage.Cyan, ToggleSidelineRoomScan);
 #endif
-                SpatialButton anchorBtn = CreateSpatialButton(roomWaitRoot, "重扫离线标定码", new Vector3(0f, 0.34f, 2.42f), 0.24f,
-                    stage.VrAccent, PracticeStage.Cyan, () =>
-                    {
-                        string curAnchor = lanSync?.CurrentRoom?.anchorId ?? "";
-                        int targetId = ArenaMarkerAligner.TryParseMarkerAnchorId(curAnchor, out int parsed) ? parsed : -1;
-                        probe.RescanOfflineMarker(targetId);
-                        ShowCallout(
-                            targetId >= 0
-                                ? $"请看向实体标定码 #{targetId} 完成离线对齐..."
-                                : "请看向地面/墙面 ArUco 标定码完成离线对齐...",
-                            PracticeStage.Cyan, 2.8f);
-                        RefreshOnlineRoomWaitUI();
-                    });
-                spatialButtons.Add(anchorBtn);
-                roomAnchorButton = anchorBtn.Body;
             }
         }
 
@@ -1229,91 +1263,16 @@ namespace PicoArena
             if (!roomWaitRoot || lanSync == null || lanSync.CurrentRoom == null)
                 return;
             RoomStateDto r = lanSync.CurrentRoom;
-            RoomRulesDto rules = r.rules ?? new RoomRulesDto();
-
-            bool hasRoomAnchor = !string.IsNullOrEmpty(r.anchorId);
-            bool isManual = ArenaProbe.IsManualAnchor(r.anchorId);
-            bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(r.anchorId, out int roomMarkerId);
-            bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(r.anchorId)
-                || (!isDesktop && probe.IsLbeOriginMode);
-
-            if (alignmentTarget)
-            {
-                bool showAlign = !isDesktop && !isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
-                if (alignmentTarget.activeSelf != showAlign)
-                    alignmentTarget.SetActive(showAlign);
-            }
-            if (roomAnchorButton)
-            {
-                bool showAnchorBtn = !isDesktop && !isLbeOrigin && !isManual;
-                if (roomAnchorButton.gameObject.activeSelf != showAnchorBtn)
-                    roomAnchorButton.gameObject.SetActive(showAnchorBtn);
-            }
-            bool showCenterline = !isDesktop && isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
+            bool showCenterline = !isDesktop && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
             if (showCenterline && !manualCenterline)
                 manualCenterline = stage.Shape(stage.Root, PrimitiveType.Cube, new Vector3(0f, 0.018f, ArenaSpace.CourtMidline),
                     new Vector3(ArenaSpace.SafetyHalfWidth * 2f, 0.02f, 0.045f), stage.VrAccent);
             if (manualCenterline)
                 manualCenterline.SetActive(showCenterline);
 
-            string anchorStatus;
-            Color rulesColor = PracticeStage.Amber;
-            if (!string.IsNullOrEmpty(lanSync.RoomError))
-            {
-                anchorStatus = $"提示：{lanSync.RoomError}";
-                rulesColor = PracticeStage.Crimson;
-            }
-            else if (isLbeOrigin)
-            {
-                bool lbeReady = !isDesktop && probe.IsLbeOriginMode && probe.SharedAnchorLocated;
-                anchorStatus = isDesktop
-                    ? "大空间直连 · 等待头显加载同一份场馆地图"
-                    : lbeReady
-                        ? "大空间直连 · 已锁定系统原点 (0,0,0) · 等待开赛"
-                        : "大空间直连 · 请在 PICO 系统中启用同一份场馆地图";
-                rulesColor = lbeReady ? PracticeStage.Cyan : PracticeStage.Gold;
-            }
-            else if (isDesktop)
-            {
-                anchorStatus = isMarkerAnchor
-                    ? $"离线标定码 #{roomMarkerId}：已设定（免外网）· 等待 PC 云控台点击开始比赛..."
-                    : (hasRoomAnchor
-                        ? "共享场地锚点：已发布 · 等待 PC 云控台点击开始比赛..."
-                        : "离线标定码：待头显扫码或裁判指定 · 等待 PC 云控台点击开始比赛...");
-            }
-            else if (isManual)
-            {
-                anchorStatus = probe.SharedAnchorStatus;
-                rulesColor = probe.SharedAnchorLocated ? PracticeStage.Cyan : PracticeStage.Gold;
-            }
-            else if (probe.SharedAnchorLocated)
-            {
-                int lockedId = probe.LockedMarkerId;
-                anchorStatus = lockedId >= 0
-                    ? $"离线标定码 #{lockedId}：已精准对齐（免外网）· 请核对地面校准靶 · 等待开赛..."
-                    : "共享场地锚点：已同步定位 · 等待 PC 云控台点击开始比赛...";
-                rulesColor = PracticeStage.Cyan;
-            }
-            else if (!string.IsNullOrEmpty(probe.SharedAnchorStatus))
-            {
-                anchorStatus = $"同场校准：{probe.SharedAnchorStatus}";
-                rulesColor = PracticeStage.Gold;
-            }
-            else if (isMarkerAnchor)
-            {
-                anchorStatus = $"离线标定码 #{roomMarkerId}：请低头看向场地实体标定码（免外网/免AppID）";
-                rulesColor = PracticeStage.Gold;
-            }
-            else if (hasRoomAnchor)
-            {
-                anchorStatus = "共享场地锚点：已发布 · 正在同步定位...";
-            }
-            else
-            {
-                anchorStatus = "离线同场校准：请直接看向地面 ArUco 标定码（免外网），扫一眼即自动对齐";
-                rulesColor = PracticeStage.Gold;
-            }
-
+            string anchorStatus = !string.IsNullOrEmpty(lanSync.RoomError) ? $"提示：{lanSync.RoomError}"
+                : isDesktop ? "等待各台头显完成手柄双点校准"
+                : probe.SharedAnchorStatus;
             RefreshCrewBoard(r, anchorStatus);
         }
 
@@ -1349,29 +1308,29 @@ namespace PicoArena
             if (selectedMode == ArenaMode.PveCampaign)
             {
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "原位再战", new Vector3(-1.05f, 0.86f, 2.40f), 0.32f,
-                    stage.VrAccent, PracticeStage.Cyan, () =>
+                    PracticeStage.Cyan, () =>
                     {
                         if (HasSavedPracticeDummies) RetrySavedPracticeDummies();
                         else EnterPracticePlacement();
                     }));
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "重新布阵", new Vector3(0f, 0.86f, 2.40f), 0.32f,
-                    stage.PetalMat, PracticeStage.Gold, EnterPracticePlacement));
+                    PracticeStage.Gold, EnterPracticePlacement));
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "返回主菜单", new Vector3(1.05f, 0.86f, 2.40f), 0.32f,
-                    stage.ChargedPulse, PracticeStage.Amber, EnterModeSelect));
+                    PracticeStage.Amber, EnterModeSelect));
             }
             else if (selectedMode == ArenaMode.LanDuel)
             {
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "退出房间", new Vector3(-0.78f, 0.86f, 2.40f), 0.36f,
-                    stage.PetalMat, PracticeStage.Crimson, LeaveOnlineRoomToBrowse));
+                    PracticeStage.Crimson, LeaveOnlineRoomToBrowse));
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "返回主菜单", new Vector3(0.78f, 0.86f, 2.40f), 0.36f,
-                    stage.ChargedPulse, PracticeStage.Amber, EnterModeSelect));
+                    PracticeStage.Amber, EnterModeSelect));
             }
             else
             {
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "再来一局", new Vector3(-0.78f, 0.86f, 2.40f), 0.36f,
-                    stage.VrAccent, PracticeStage.Cyan, () => StartMatch(selectedMode)));
+                    PracticeStage.Cyan, () => StartMatch(selectedMode)));
                 summaryButtons.Add(CreateSpatialButton(summaryButtonsRoot, "返回主菜单", new Vector3(0.78f, 0.86f, 2.40f), 0.36f,
-                    stage.ChargedPulse, PracticeStage.Amber, EnterModeSelect));
+                    PracticeStage.Amber, EnterModeSelect));
             }
         }
 
@@ -1382,45 +1341,51 @@ namespace PicoArena
             countdownText = CreateWorldLabel(stage.Root, "3", new Vector3(0f, 1.65f, 2.2f), 0.45f, PracticeStage.Gold);
         }
 
-        private void AddSpatialButton(Transform parent, string text, Vector3 pos, float radius, Material mat, Color tint, Action onHit)
+        private SpatialButton AddSpatialButton(Transform parent, string text, Vector3 pos, float radius, Color tint, Action onHit)
         {
-            spatialButtons.Add(CreateSpatialButton(parent, text, pos, radius, mat, tint, onHit));
+            var button = CreateSpatialButton(parent, text, pos, radius, tint, onHit);
+            spatialButtons.Add(button);
+            return button;
         }
 
-        private void AddDynamicRoomButton(Transform parent, string text, Vector3 pos, float radius, Material mat, Color tint, Action onHit)
+        private void AddDynamicRoomButton(Transform parent, string text, Vector3 pos, float radius, Color tint, Action onHit)
         {
-            dynamicRoomButtons.Add(CreateSpatialButton(parent, text, pos, radius, mat, tint, onHit));
+            dynamicRoomButtons.Add(CreateSpatialButton(parent, text, pos, radius, tint, onHit));
         }
 
-        private SpatialButton CreateSpatialButton(Transform parent, string text, Vector3 pos, float radius, Material mat, Color tint, Action onHit)
+        private SpatialButton CreateSpatialButton(Transform parent, string text, Vector3 pos, float radius, Color tint, Action onHit)
         {
-            var holder = new GameObject($"Btn_{text}").transform;
-            holder.SetParent(parent, false);
-            holder.localPosition = pos;
-            stage.TacticalPanel(holder, Vector3.zero, new Vector3(radius * 2.15f, radius * 1.15f, 0.05f), mat);
-            TextMesh lbl = CreateWorldLabel(holder, text, new Vector3(0f, 0f, -0.06f), radius * 0.27f, PracticeStage.Titanium);
-            return new SpatialButton(holder, pos, radius, tint, lbl, onHit);
+            Color32 accent = tint == PracticeStage.Crimson ? Ember
+                : tint == PracticeStage.Gold ? Lime : tint == PracticeStage.Amber ? Grey : Wave;
+            Color32 fill = accent.Equals(Ember) ? RDeep : accent.Equals(Grey) ? Night : BDeep;
+            float width = parent == roomCardsRoot ? 1.42f : radius * 2.15f;
+            if (parent == practiceSetupRoot)
+                return CreateLaneButton(parent, text, pos, Mathf.Min(.53f, radius * 3.25f),
+                    radius * 1.22f, radius * .77f, accent, fill, onHit);
+            return CreateLaneButton(parent, text, pos, width, radius * 1.08f, radius * .50f, accent, fill, onHit);
         }
 
         private void AnimateSpatialButtons()
         {
-            float scaleLerp = Mathf.Clamp01(Time.deltaTime * 14f);
-            AnimateButtonList(spatialButtons, 0, 0.03f, scaleLerp);
-            AnimateButtonList(dynamicRoomButtons, 7, 0.02f, scaleLerp);
-            AnimateButtonList(summaryButtons, 14, 0.025f, scaleLerp);
-            AnimateButtonList(practiceSetupButtons, 21, 0.008f, scaleLerp);
+            float blend = Mathf.Clamp01(Time.unscaledDeltaTime * 16f);
+            AnimateButtonList(spatialButtons, blend);
+            AnimateButtonList(dynamicRoomButtons, blend);
+            AnimateButtonList(summaryButtons, blend);
+            AnimateButtonList(practiceSetupButtons, blend);
         }
 
-        private void AnimateButtonList(List<SpatialButton> list, int phaseOffset, float bobAmp, float scaleLerp)
+        private void AnimateButtonList(List<SpatialButton> buttons, float blend)
         {
-            for (int i = 0; i < list.Count; i++)
+            foreach (SpatialButton button in buttons)
             {
-                SpatialButton b = list[i];
-                if (!b.Body || !b.Body.gameObject.activeInHierarchy)
+                if (!button.Body || !button.Body.gameObject.activeInHierarchy)
                     continue;
-                b.Body.localPosition = b.Home + Vector3.up * (Mathf.Sin(stageTime * 2.1f + (i + phaseOffset) * 0.9f) * bobAmp);
-                Vector3 targetScale = b == hoveredButton ? Vector3.one * 1.08f : Vector3.one;
-                b.Body.localScale = Vector3.Lerp(b.Body.localScale, targetScale, scaleLerp);
+                bool focused = button == hoveredButton;
+                if (button.Focus.activeSelf != (focused || button.Selected))
+                    button.Focus.SetActive(focused || button.Selected);
+                button.FitLabel();
+                var target = Vector3.one * (focused ? 1.045f : 1f);
+                button.Body.localScale = Vector3.Lerp(button.Body.localScale, target, blend);
             }
         }
 
@@ -1444,20 +1409,34 @@ namespace PicoArena
         internal sealed class SpatialButton
         {
             internal readonly Transform Body;
-            internal readonly Vector3 Home;
-            internal readonly float Radius;
+            internal readonly Vector3 HalfExtents;
+            internal readonly GameObject Focus;
+            internal bool Selected;
+            private readonly Renderer textRenderer;
+            private string fittedText;
             internal readonly Color Tint;
             internal readonly TextMesh Label;
             internal readonly Action OnHit;
 
-            internal SpatialButton(Transform body, Vector3 home, float radius, Color tint, TextMesh label, Action onHit)
+            internal SpatialButton(Transform body, Vector2 size, Color tint, TextMesh label, Action onHit, GameObject focus)
             {
                 Body = body;
-                Home = home;
-                Radius = radius;
+                HalfExtents = new Vector3(size.x * .5f, size.y * .5f, .08f);
+                Focus = focus;
+                textRenderer = label ? label.GetComponent<Renderer>() : null;
                 Tint = tint;
                 Label = label;
                 OnHit = onHit;
+            }
+
+            internal void FitLabel()
+            {
+                if (fittedText == Label.text) return;
+                fittedText = Label.text;
+                var size = textRenderer.localBounds.size;
+                float scale = Mathf.Min(1f, HalfExtents.x * 1.70f / Mathf.Max(.001f, size.x));
+                scale = Mathf.Min(scale, HalfExtents.y * 1.66f / Mathf.Max(.001f, size.y));
+                Label.transform.localScale = Vector3.one * scale;
             }
         }
     }

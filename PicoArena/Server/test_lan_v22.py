@@ -23,6 +23,10 @@ def play(http, udp):
     def start(**rules):
         match.action("reset")
         match.action("rules", duration=30, **rules)
+        anchor = match.state()["anchorId"]
+        for headset in (blue_spare, red, protected):
+            headset.tracking(anchor)
+        match.wait(lambda: match.state()["canStart"], "all headsets confirmed both floor points")
         match.action("start", countdown=0)
         match.wait(lambda: match.state()["state"] == "PLAYING", "no countdown")
         match.delay(.09)

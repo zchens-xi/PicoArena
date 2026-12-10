@@ -135,8 +135,8 @@ namespace PicoArena.Tests.EditMode
         [Test]
         public void IsBetterButtonHit_Applies005fTieBreakerByCenterDistance()
         {
-            var btnA = new ArenaPractice.SpatialButton(null, Vector3.zero, 0.4f, Color.cyan, null, null);
-            var btnB = new ArenaPractice.SpatialButton(null, Vector3.zero, 0.4f, Color.cyan, null, null);
+            var btnA = new ArenaPractice.SpatialButton(null, Vector2.one, Color.cyan, null, null, null);
+            var btnB = new ArenaPractice.SpatialButton(null, Vector2.one, Color.cyan, null, null, null);
 
             Assert.IsTrue(ArenaPractice.IsBetterButtonHit(2.0f, 0.5f, 99f, 99f, null));
             // Within 0.005f tie window -> smaller centerDistSq wins

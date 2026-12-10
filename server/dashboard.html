@@ -990,32 +990,15 @@
             </div>
             <div class="calib-grid">
               <div class="calib-cell">
-                <span class="k">同场锚点 / 标定码</span>
-                <span class="v" id="calibAnchorId">待扫码或指定 (免外网)</span>
+                <span class="k">同场校准方式</span>
+                <span class="v" id="calibAnchorId">手柄双点校准</span>
               </div>
               <div class="calib-cell">
                 <span class="k">头显定位</span>
                 <span class="v" id="calibLocatedSummary">0 / 0 PICO · —</span>
               </div>
             </div>
-            <div class="demo-bar" aria-label="离线 ArUco 标定码控制">
-              <select id="calibMarkerIdSelect" aria-label="离线标定码编号" style="min-height:26px;padding:2px 6px;font-size:11px;">
-                <option value="0">标定码 #0</option>
-                <option value="1">标定码 #1</option>
-                <option value="2">标定码 #2</option>
-                <option value="3">标定码 #3</option>
-                <option value="4">标定码 #4</option>
-                <option value="5">标定码 #5</option>
-                <option value="6">标定码 #6</option>
-                <option value="7">标定码 #7</option>
-                <option value="8">标定码 #8</option>
-                <option value="9">标定码 #9</option>
-              </select>
-              <button class="btn btn-xs btn-primary" id="btnSetMarkerAnchor" type="button" title="无需 PICO App ID 与外网，将当前房间绑定到实体 ArUco 标定码">锁定离线标定码</button>
-              <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
-              <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
-              <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
-              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄双点校准</button>
+            <div class="demo-bar" aria-label="手柄双点校准">
               <button class="btn btn-xs" id="btnRestartManual" type="button" hidden>全员重新校准…</button>
             </div>
           </section>
@@ -3448,12 +3431,9 @@
         ? `还差 ${missing.length} 台头显完成校准：${missing.map(p => p.name || p.id).join("、")}`
         : snap.players.some(p => !p.online && !p.isBot)
           ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
-          : "请先设置场地校准方式，等待设备就绪";
+          : "请等待设备完成手柄双点校准";
     }
     const manual = snap?.anchorId?.startsWith("manual:");
-    const enable = $("btnSetManualAlignment");
-    enable.disabled = snap?.state !== "WAITING" || manual || enable.dataset.busy === "true";
-    enable.textContent = manual ? "手柄双点校准已启用" : "启用手柄双点校准";
     const restart = $("btnRestartManual");
     restart.hidden = !manual || snap.state !== "WAITING";
     restart.disabled = restart.hidden || restart.dataset.busy === "true";
@@ -4719,59 +4699,11 @@
     const players = roomState.players || [];
     const headsets = players.filter((p) => !p.isBot && p.device === "PICO");
     const locatedCount = headsets.filter((p) => p.located).length;
-    const owner = headsets.find((p) => p.id === roomState.anchorOwnerId);
-    const ownerName = owner ? owner.name : "等待 PICO 入房";
-    const anchorId = roomState.anchorId || "";
     const isPaused = roomState.state === "PAUSED";
-    const isWaiting = roomState.state === "WAITING";
-    const isLbeOrigin = anchorId.toLowerCase() === "lbe:origin";
-    const isManual = anchorId.startsWith("manual:");
-    const markerMatch = /^marker:(\d{1,4})$/i.exec(anchorId);
-
-    const lbeBtn = $("btnSetLbeOrigin");
-    const setBtn = $("btnSetMarkerAnchor");
-    const clrBtn = $("btnClearAnchor");
-    if (lbeBtn) lbeBtn.disabled = !isWaiting;
-    if (setBtn) setBtn.disabled = !isWaiting;
-    if (clrBtn) clrBtn.disabled = !isWaiting || !anchorId;
-
-    if (isPaused) {
-      tag.className = "tag paused";
-      tag.textContent = "PAUSED · 已暂停";
-    } else if (isLbeOrigin) {
-      tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
-      tag.textContent = "大空间直连 (LBE)";
-    } else if (isManual) {
-      tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
-      tag.textContent = "手柄双点校准";
-    } else if (markerMatch) {
-      tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
-      tag.textContent = `离线标定码 #${markerMatch[1]}`;
-    } else if (anchorId) {
-      tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
-      tag.textContent = "锚点已发布";
-    } else {
-      tag.className = "tag";
-      tag.textContent = "等待扫标定纸";
-    }
-
-    if (isLbeOrigin) {
-      anchorEl.textContent = "企业版大空间原点 (0,0,0) · 免码/跳过长按A";
-      anchorEl.title = "PICO 4 Ultra Enterprise 大空间共享地图直连模式 (lbe:origin)";
-    } else if (isManual) {
-      anchorEl.textContent = "右手柄依次指向 A 点（红蓝分界线中央）和 B 点（朝红方，距 A 至少 0.5 米），每次点按右 A";
-      anchorEl.title = "手柄双点校准";
-    } else if (markerMatch) {
-      anchorEl.textContent = `离线标定码 #${markerMatch[1]} (免外网)`;
-      anchorEl.title = `PICO Enterprise 离线 ArUco 标定码 (${anchorId})`;
-    } else if (anchorId) {
-      anchorEl.textContent = `云端锚点 · ${anchorId.slice(0, 8)}`;
-      anchorEl.title = anchorId;
-    } else {
-      anchorEl.textContent = "让每台 PICO 扫同一张 ArUco 纸";
-      anchorEl.title = "";
-    }
-    summaryEl.textContent = `${locatedCount}/${headsets.length} 已定位 · ${ownerName}`;
+    tag.className = isPaused || !headsets.length || locatedCount < headsets.length ? "tag paused" : "tag ok";
+    tag.textContent = isPaused ? "已暂停" : "手柄双点校准";
+    anchorEl.textContent = "右手柄依次指向 A 点（红蓝分界线中央）和 B 点（朝红方，距 A 至少 0.5 米），每次点按右 A";
+    summaryEl.textContent = `${locatedCount}/${headsets.length} 已定位`;
     pausedBanner.classList.toggle("show", isPaused);
   }
 
@@ -5256,47 +5188,23 @@
     }
   }));
 
-  if ($("calibMarkerIdSelect")) {
-    $("calibMarkerIdSelect").addEventListener("change", () => {
-      const mid = Number($("calibMarkerIdSelect").value) || 0;
-      const link = $("btnPrintMarkerBoard");
-      if (link) link.href = `/marker-print?id=${encodeURIComponent(String(mid))}`;
-    });
-  }
-  async function changeRoomCalibration(body, changesAnchor, success) {
+  async function restartManualCalibration() {
     const snap = roomState;
     if (!snap || snap.code !== activeCode || snap.state !== "WAITING") return;
-    const restarting = body.mode === "restartManual";
-    if (restarting && !snap.anchorId.startsWith("manual:")) return;
-    if (restarting || (snap.anchorId && changesAnchor)) {
-      const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
-      const effect = restarting ? "每位选手都要重新确认 A、B 两点" : "当前校准将被替换，选手需要重新对齐";
-      if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。${effect}。确定继续？`)) return;
-    }
+    const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
+    if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。每位选手都要重新确认 A、B 两点。确定继续？`)) return;
     try {
       const updated = await api("POST", `/api/rooms/${encodeURIComponent(snap.code)}/anchor`, {
-        ...body, expectedAnchorId: snap.anchorId
+        mode: "restartManual", expectedAnchorId: snap.anchorId
       });
       onStateUpdate(updated);
-      showToast(success);
+      showToast("已开始全员重新校准");
     } catch (err) {
       showToast(`更新场地校准失败：${err.message}`);
     }
   }
 
-  $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), () =>
-    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄双点校准已启用")));
-  $("btnRestartManual").addEventListener("click", () => withBusy($("btnRestartManual"), () =>
-    changeRoomCalibration({ mode: "restartManual" }, true, "已开始全员重新校准")));
-  $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), () =>
-    changeRoomCalibration({ anchorId: "lbe:origin" }, roomState?.anchorId !== "lbe:origin", "已启用企业版大空间直连")));
-  $("btnSetMarkerAnchor").addEventListener("click", () => withBusy($("btnSetMarkerAnchor"), () => {
-    const mid = Number($("calibMarkerIdSelect").value);
-    return changeRoomCalibration({ markerId: mid }, roomState?.anchorId !== `marker:${mid}`, `已锁定离线标定码 #${mid}`);
-  }));
-  $("btnClearAnchor").addEventListener("click", () => withBusy($("btnClearAnchor"), () =>
-    changeRoomCalibration({ anchorId: "" }, true, "已清除绑定，请让每台 PICO 扫同一张 ArUco 纸")));
-
+  $("btnRestartManual").addEventListener("click", () => withBusy($("btnRestartManual"), restartManualCalibration));
   $("btnDeleteRoom").addEventListener("click", () => withBusy($("btnDeleteRoom"), async () => {
     if (!activeCode) return;
     const delCode = activeCode;
