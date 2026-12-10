@@ -25,7 +25,7 @@ namespace PicoArena.Editor
         public static void Configure()
         {
             PlayerSettings.companyName = "PicoArena";
-            PlayerSettings.productName = "磁浮折翼 · PICO 4";
+            PlayerSettings.productName = "PicoArena";
             PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, "com.picoarena.phasebreak");
             PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
             PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
@@ -174,6 +174,8 @@ namespace PicoArena.Editor
                 throw new InvalidOperationException("Target practice requires shaders and a probe camera.");
             EnsureAlwaysIncludedShaders(hexShield, energyOrb, glow, shader, fpvCameraBlit, torsoDepth);
 
+            if (GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(probe.gameObject) != 0)
+                throw new InvalidOperationException("XR Origin has an unresolved scene script.");
             bool added = !probe.TryGetComponent(out ArenaPractice component);
             if (added)
                 component = probe.gameObject.AddComponent<ArenaPractice>();

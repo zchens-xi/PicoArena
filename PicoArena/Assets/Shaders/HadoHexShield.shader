@@ -4,6 +4,7 @@ Shader "PicoArena/Hado Hex Shield"
     {
         _Color ("Team tint and edge opacity", Color) = (0, 0.91, 0.78, 0.72)
         _RippleOrigin ("Contact UV", Vector) = (0.5, 0.5, 0, 0)
+        _RippleColor ("Contact tint", Color) = (0.957, 0.965, 0.980, 1)
         _RippleAge ("Contact age", Float) = -10
         _CrackAmount ("Fracture progression", Range(0,1)) = 0
     }
@@ -24,6 +25,7 @@ Shader "PicoArena/Hado Hex Shield"
 
             fixed4 _Color;
             float4 _RippleOrigin;
+            fixed4 _RippleColor;
             float _RippleAge;
             half _CrackAmount;
             struct Varying
@@ -70,7 +72,8 @@ Shader "PicoArena/Hado Hex Shield"
                 half pulse = 0.73 + 0.27 * sin(_Time.y * 34.0);
                 half crack = (1.0 - smoothstep(.002, .008, d)) * pulse * step(.01, _CrackAmount);
                 half white = saturate(ripple + crack);
-                return fixed4(lerp(_Color.rgb, fixed3(.957,.965,.980), white),
+                fixed3 surface = lerp(_Color.rgb, fixed3(.957,.965,.980), crack);
+                return fixed4(lerp(surface, _RippleColor.rgb, ripple),
                     saturate((.020 + guide * .035 + edge * .11) * _Color.a + white * .79));
             }
             ENDCG

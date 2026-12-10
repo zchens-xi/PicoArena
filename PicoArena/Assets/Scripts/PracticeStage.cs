@@ -77,6 +77,7 @@ namespace PicoArena
 
         private static readonly int ColorId = Shader.PropertyToID("_Color");
         private static readonly int RippleOriginId = Shader.PropertyToID("_RippleOrigin");
+        private static readonly int RippleColorId = Shader.PropertyToID("_RippleColor");
         private static readonly int RippleAgeId = Shader.PropertyToID("_RippleAge");
         private static readonly int CrackAmountId = Shader.PropertyToID("_CrackAmount");
 
@@ -143,6 +144,8 @@ namespace PicoArena
 
         private TextMesh scoreboard;
         private readonly GameObject legacyScoreBacking;
+        private readonly GameObject damageFrame;
+        private readonly Material damageFrameMaterial;
         private TextMesh callout;
         private readonly GameObject calloutBacking;
         private string scoreLabel;
@@ -279,6 +282,10 @@ namespace PicoArena
                 var notice = TacticalPanel(hudHolder, new Vector3(0f, 1.86f, 2.34f), new Vector3(1.46f, 0.16f, 0.024f), prismBlue);
                 scoreboard = Label("0 分", new Vector3(0f, 2.15f, 2.34f), 0.165f, Cyan, hudHolder);
                 callout = Label("", new Vector3(0f, 1.86f, 2.29f), 0.145f, Titanium, hudHolder);
+                damageFrameMaterial = CreateGlow(glow, Crimson);
+                damageFrame = CreateMeshObject(hudHolder, "Body hit corners", cornerBracketsMesh,
+                    new Vector3(0f, 1.55f, 1.6f), new Vector3(1.8f, 1.2f, 0.01f), damageFrameMaterial);
+                damageFrame.SetActive(false);
                 calloutBacking = notice;
                 calloutBacking.SetActive(false);
             }
@@ -286,10 +293,16 @@ namespace PicoArena
 
         internal void SetActive(bool active) => root.gameObject.SetActive(active);
 
-        internal void UpdateHudPose(Transform viewTransform)
+        internal void UpdateHudPose(Transform viewTransform, float damageFeedback = 0f)
         {
             if (desktop || !hudHolder || !viewTransform)
                 return;
+            bool showDamage = damageFeedback > 0f;
+            if (damageFrame.activeSelf != showDamage)
+                damageFrame.SetActive(showDamage);
+            if (showDamage)
+                damageFrameMaterial.color = WithAlpha(Crimson, 0.85f * damageFeedback);
+
             Vector3 playerLocal = root.InverseTransformPoint(viewTransform.position);
             Vector3 fwdLocal = root.InverseTransformDirection(viewTransform.forward);
             Vector3 flatFwd = new Vector3(fwdLocal.x, 0f, fwdLocal.z);
@@ -817,13 +830,14 @@ namespace PicoArena
             return Vector3.zero;
         }
 
-        internal void MarkShieldContact(GameObject shieldObj, Vector3 worldPoint, float now)
+        internal void MarkShieldContact(GameObject shieldObj, Vector3 worldPoint, float now, bool parry = false)
         {
             if (!shieldObj || !shieldObj.TryGetComponent(out HadoShieldFx fx))
                 return;
             Vector3 local = shieldObj.transform.InverseTransformPoint(worldPoint);
             fx.RippleOrigin = new Vector4(local.x + 0.5f, local.y + 0.5f, 0f, 0f);
             fx.RippleStartTime = now;
+            fx.RippleColor = parry ? Burst : fx == localShieldFx ? ShieldBlue : Titanium;
         }
 
         internal void UpdateShieldColor(GameObject shieldObj, int hp, int maxHp, float now)
@@ -846,6 +860,7 @@ namespace PicoArena
             }
             shieldBlock.Clear();
             shieldBlock.SetColor(ColorId, WithAlpha(team, 0.72f));
+            shieldBlock.SetColor(RippleColorId, fx.RippleColor);
             shieldBlock.SetVector(RippleOriginId, fx.RippleOrigin);
             shieldBlock.SetFloat(RippleAgeId, fx.RippleStartTime < 0f ? -10f : now - fx.RippleStartTime);
             shieldBlock.SetFloat(CrackAmountId, ratio > 0.66f ? 0f : (ratio > 0.34f ? 0.38f : 0.86f));
@@ -1524,6 +1539,7 @@ namespace PicoArena
         internal Vector3 LastWorldPos;
         internal Quaternion LastWorldRot;
         internal bool HasCachedPose;
+        internal Color RippleColor;
         internal float RippleStartTime = -10f;
         internal Vector4 RippleOrigin = new Vector4(0.5f, 0.5f, 0f, 0f);
         internal MeshRenderer Face;

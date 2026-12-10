@@ -75,14 +75,16 @@ namespace PicoArena
             ? (onlineOvertime ? 1 : Mathf.Max(1, onlineMaxPetals))
             : 4;
         private int BallisticBuild => AuthoritativeCombat ? onlineBuild : (int)currentBuild;
+        private static float BaseShotInterval(int build) => build == 0 ? 0.14f : build == 1 ? 0.34f : 0.23f;
+        private static float BaseShotSpeed(int build) => build == 0 ? 25f : build == 1 ? 15.5f : 19.5f;
         private float CurrentShotInterval => !AuthoritativeCombat && IsOverclocked ? 0.10f :
-            (BallisticBuild == 0 ? 0.14f : BallisticBuild == 1 ? 0.34f : 0.23f)
+            BaseShotInterval(BallisticBuild)
             * (OnlineOverdrive ? 0.65f : 1f) * (OnlineOverload ? 1.4f : 1f);
         private float CurrentShotSpeed
         {
             get
             {
-                float baseSpeed = BallisticBuild == 0 ? 25f : BallisticBuild == 1 ? 15.5f : 19.5f;
+                float baseSpeed = BaseShotSpeed(BallisticBuild);
                 return AuthoritativeCombat ? baseSpeed * onlineOrbSpeed / 16f : IsOverclocked ? 26f : baseSpeed;
             }
         }

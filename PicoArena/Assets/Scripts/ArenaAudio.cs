@@ -209,7 +209,7 @@ namespace PicoArena
             blastHit = Track(MakeExplosion("BlastHit", 0.38f, 0.58f));
             bonusHit = Track(MakeArpeggio("BonusHit", 0.32f, new[] { 784f, 988f, 1318.5f }, 0.44f));
             enemyFire = Track(MakeSweep("EnemyFire", 0.19f, 240f, 540f, 0.34f, true));
-            shieldBlock = Track(MakeChord("ShieldBlock", 0.19f, 410f, 820f, 0.48f));
+            shieldBlock = Track(MakeBulwarkPing("ShieldBlock", 0.13f, 0.52f));
             shieldBreak = Track(MakeBulwarkShatter("ShieldBreak", 0.36f, 0.54f));
             bulwarkHit = Track(MakeBulwarkPing("BulwarkHit", 0.16f, 0.48f));
             bulwarkBreak = Track(MakeBulwarkShatter("BulwarkBreak", 0.40f, 0.58f));

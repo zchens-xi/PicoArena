@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run one native simulated PICO with five tick-driven AI through a shared-anchor match."""
+import json
 from urllib.error import HTTPError
 
 from test_lan_v21 import Match, Peer, main, wire
@@ -9,6 +10,11 @@ def play(http, udp):
     pico = Peer(udp, "pico2221", 0, "PICO")
     pico.head = (0, 1.60, -.60)
     match = Match(http, [pico])
+
+    def tracking(located, publish=False):
+        pico.send(bytes([wire.MSG_TRACKING]) + json.dumps({
+            "id": pico.name, "anchorId": "marker:222", "located": located, "publish": publish,
+        }).encode())
 
     def rejected_start():
         try:
@@ -28,11 +34,10 @@ def play(http, udp):
         assert [p["team"] for p in filled["players"]].count(0) == 3
         assert [p["team"] for p in filled["players"]].count(1) == 3
         rejected_start()
-        anchor = match.state()["anchorId"]
-        assert anchor.startswith("manual:")
-        pico.tracking(anchor, False)
+        tracking(False, publish=True)
+        match.wait(lambda: match.state()["anchorId"] == "marker:222", "offline anchor published")
         rejected_start()
-        pico.tracking(anchor)
+        tracking(True)
         match.wait(lambda: match.state()["canStart"], "only real PICO needs localization")
         match.action("start", countdown=0)
 
@@ -66,7 +71,7 @@ def play(http, udp):
         assert len(seen_ids) >= 3 and charge_seen and shots == {False, True} and moved
         assert final["blueScore"] + final["redScore"] >= 1 and final["mvpId"]
         assert any(p["isBot"] and p["hits"] > 0 and p["ko"] > 0 for p in final["players"])
-        print("PASS: two-point alignment, five AI, both teams, tracked charge, normal/heavy FIRE, K.O. and MVP", flush=True)
+        print("PASS: shared marker, five AI, both teams, tracked charge, normal/heavy FIRE, K.O. and MVP", flush=True)
     finally:
         pico.sock.close()
 

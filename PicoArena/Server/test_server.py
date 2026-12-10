@@ -327,12 +327,6 @@ class TestArenaServerV2(unittest.TestCase):
         self.clients.append(c)
         return c
 
-    def confirm_headset_alignment(self, code, *peers):
-        anchor = self.wait_state(code, lambda state: True)["anchorId"]
-        for peer in peers:
-            peer.tracking(anchor, True)
-        self.wait_state(code, lambda state: state["canStart"])
-
     def wait_state(self, code: str, predicate, timeout: float = 2.5) -> Dict[str, Any]:
         deadline = time.monotonic() + timeout
         latest: Dict[str, Any] = {}
@@ -607,7 +601,6 @@ class TestArenaServerV2(unittest.TestCase):
         self.wait_state("7777", lambda s: any(p["id"] == "vic00001" and abs(p["headPos"][2] - 2.5) < 0.05 for p in s["players"]))
 
         # Start immediately (countdown=0)
-        self.confirm_headset_alignment("7777", c1)
         st, _, _ = self.http_req("POST", "/api/rooms/7777/start", {"countdown": 0})
         self.assertEqual(st, 200)
         c1.drain()
@@ -777,7 +770,6 @@ class TestArenaServerV2(unittest.TestCase):
         c2.send_pose(seq=1, head_pos=(0.0, 1.6, 2.2), head_rot=(0.0, 1.0, 0.0, 0.0))
         self.wait_state("8811", lambda s: any(p["id"] == "vic00002" and abs(p["headPos"][2] - 2.2) < 0.05 for p in s["players"]))
 
-        self.confirm_headset_alignment("8811", c1, c2)
         st, _, _ = self.http_req("POST", "/api/rooms/8811/start", {"countdown": 0})
         self.assertEqual(st, 200)
         c1.drain()
@@ -1584,7 +1576,6 @@ class TestArenaServerV2(unittest.TestCase):
         rs_init = c2_old.recv_json(srv.MSG_ROOM_STATE)
         atk_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "atk00009")
 
-        self.confirm_headset_alignment("8899", c1, c2_old)
         st, _, _ = self.http_req("POST", "/api/rooms/8899/start", {"countdown": 0})
         self.assertEqual(st, 200)
         c1.drain()
@@ -1631,7 +1622,6 @@ class TestArenaServerV2(unittest.TestCase):
         rs_init = vic.recv_json(srv.MSG_ROOM_STATE)
         atk_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "atk00010")
 
-        self.confirm_headset_alignment("8901", atk, vic)
         st, _, _ = self.http_req("POST", "/api/rooms/8901/start", {"countdown": 0})
         self.assertEqual(st, 200)
         atk.drain()
@@ -1672,7 +1662,6 @@ class TestArenaServerV2(unittest.TestCase):
         vic_slot = next(p["slot"] for p in rs_init["players"] if p["id"] == "vic00011")
         bot_id = next(p["id"] for p in rs_init["players"] if p["id"].startswith("bot"))
 
-        self.confirm_headset_alignment("8902", p1, vic)
         st, _, _ = self.http_req("POST", "/api/rooms/8902/start", {"countdown": 0})
         self.assertEqual(st, 200)
         p1.drain()
@@ -1842,7 +1831,6 @@ class TestArenaServerV2(unittest.TestCase):
         c1.send_pose(1, (0.0, 1.6, -0.5), (0.0, 0.0, 0.0, 1.0))
         c2.send_pose(1, (0.0, 1.6, 0.8), (0.0, 0.0, 0.0, 1.0))
 
-        self.confirm_headset_alignment("4829", c1, c2)
         st_start, _, _ = self.http_req("POST", "/api/rooms/4829/start", {"countdown": 0})
         self.assertEqual(st_start, 200)
         b1_slot = players_by_id["ffblue1"]["slot"]
@@ -1968,7 +1956,6 @@ class TestArenaServerV2(unittest.TestCase):
         c2.send_pose(1, (0.0, 1.6, 2.0), (0.0, 1.0, 0.0, 0.0))
         self.wait_state("8904", lambda s: any(p["id"] == "listen02" and abs(p["headPos"][2] - 2.0) < 0.05 for p in s["players"]))
 
-        self.confirm_headset_alignment("8904", c1, c2)
         st_start, _, _ = self.http_req("POST", "/api/rooms/8904/start", {"countdown": 0})
         self.assertEqual(st_start, 200)
         c1.drain()
@@ -1989,8 +1976,6 @@ class TestArenaServerV2(unittest.TestCase):
         c1_re = self.make_client("rejoinf1", "RejoinFire1")
         c1_re.join("8904", team=srv.TEAM_BLUE)
         c1_re.recv_json(srv.MSG_ROOM_STATE)
-        self.confirm_headset_alignment("8904", c1_re, c2)
-        self.wait_state("8904", lambda s: s["state"] == "PLAYING")
         c2.drain()
 
         c1_re.send_fire(seq=1, origin=(0.0, 1.26, -0.2), direction=(0.0, 0.0, 1.0), charged=1, team=srv.TEAM_BLUE)
@@ -2548,15 +2533,25 @@ class TestArenaServerV2(unittest.TestCase):
         red_key = uuid.uuid4().hex
         blue = self.make_client("pico0001", "蓝方头显", "PICO", session_key=blue_key)
         red = self.make_client("pico0002", "红方头显", "PICO", session_key=red_key)
-        anchor = self.wait_state(code, lambda s: True)["anchorId"]
+        anchor = str(uuid.uuid4())
 
         for i, client in enumerate((blue, red)):
             client.join(code, i)
             client.recv_json(srv.MSG_ROOM_STATE)
             client.send_pose(1, (0.0, 1.6, float(i)), (0.0, 0.0, 0.0, 1.0))
 
-        # Both headsets must acknowledge the server-issued room revision.
-        blue.tracking(anchor, True)
+        # Second PICO cannot publish anchor (only first non-bot PICO can)
+        red.tracking(str(uuid.uuid4()), True, publish=True)
+        time.sleep(0.08)
+        self.assertEqual(self.wait_state(code, lambda s: True)["anchorId"], "")
+
+        # First PICO publishes shared anchor -> room.anchorId set
+        blue.tracking(anchor, True, publish=True)
+        st_pub = self.wait_state(code, lambda s: s["anchorId"] == anchor)
+        self.assertEqual(st_pub["anchorOwnerId"], "pico0001")
+        self.assertTrue(next(p["located"] for p in st_pub["players"] if p["id"] == "pico0001"))
+        self.assertFalse(next(p["located"] for p in st_pub["players"] if p["id"] == "pico0002"))
+
         # Wrong anchor UUID on red keeps red unlocated and blocks /start with 409
         red.tracking(str(uuid.uuid4()), True)
         time.sleep(0.05)
@@ -2610,7 +2605,7 @@ class TestArenaServerV2(unittest.TestCase):
         legit_key = uuid.uuid4().hex
         legit = self.make_client("sec00001", "LegitPICO", "PICO", session_key=legit_key)
         legit.join(code, team=srv.TEAM_BLUE)
-        anchor = legit.recv_json(srv.MSG_ROOM_STATE)["anchorId"]
+        legit.recv_json(srv.MSG_ROOM_STATE)
         legit_addr = legit.sock.getsockname()
 
         # Hijacker with wrong sessionKey is silently rejected
@@ -2634,7 +2629,7 @@ class TestArenaServerV2(unittest.TestCase):
             self.assertEqual(p.name, "LegitPICO")
             self.assertEqual(p.team, srv.TEAM_BLUE)
             self.assertEqual(p.addr, legit_addr)
-            self.assertEqual(self.server.rooms[code].anchor_id, anchor)
+            self.assertEqual(self.server.rooms[code].anchor_id, "")
 
         # Matching sessionKey from a new socket succeeds
         reconn = self.make_client("sec00001", "LegitPICO", "PICO", session_key=legit_key)
@@ -2644,7 +2639,6 @@ class TestArenaServerV2(unittest.TestCase):
         with self.server.lock:
             self.assertEqual(self.server.rooms[code].players["sec00001"].addr, reconn.sock.getsockname())
 
-        self.confirm_headset_alignment(code, reconn)
         # Start match -> new outsider joining already-started room gets RoomError
         self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
         late = self.make_client("late0001", "LatePC", "PC", session_key=uuid.uuid4().hex)
@@ -3205,21 +3199,83 @@ class TestArenaServerV2(unittest.TestCase):
         p1.recv_json(srv.MSG_ROOM_STATE)
         p2.recv_json(srv.MSG_ROOM_STATE)
 
-        anchor = self.wait_state(code, lambda s: len(s["players"]) == 2)["anchorId"]
-        self.assertRegex(anchor, r"^manual:[0-9a-f]{32}$")
-        for legacy in ("lbe:origin", "marker:0", str(uuid.uuid4()), ""):
-            p1.tracking(legacy, True, publish=True)
-            p2.tracking(legacy, True, publish=True)
-            for peer in (p1, p2):
-                peer.list_rooms()
-                peer.recv_json(srv.MSG_ROOM_LIST)
-            waiting = self.wait_state(code, lambda s: True)
-            self.assertEqual(waiting["anchorId"], anchor)
-            self.assertFalse(any(p["located"] for p in waiting["players"]))
-            self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
-            self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"anchorId": legacy})[0], 400)
-        for body in ({"markerId": 0}, {"mode": "lbe"}, {"mode": "manual", "markerId": 0}):
-            self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", body)[0], 400)
+        # A headset in large-space mode cannot choose the room origin by itself.
+        p1.tracking("lbe:origin", True, publish=True)
+        p1.list_rooms()
+        p1.recv_json(srv.MSG_ROOM_LIST)
+        waiting = self.wait_state(code, lambda s: len(s["players"]) == 2)
+        self.assertEqual(waiting["anchorId"], "")
+        self.assertFalse(waiting["canStart"])
+        self.assertFalse(any(p["located"] for p in waiting["players"]))
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
+
+        # Invalid marker IDs rejected
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": -1})[0], 400)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"anchorId": "not-valid-anchor"})[0], 400)
+
+        # Referee binds room to offline marker #0 via REST -> both headsets receive anchorId='marker:0'
+        st_set, _, raw_set = self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": 0})
+        self.assertEqual(st_set, 200)
+        self.assertEqual(json.loads(raw_set.decode("utf-8"))["anchorId"], "marker:0")
+
+        # Cannot start match before both PICO headsets lock onto marker:0
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 409)
+
+        # Both headsets scan physical marker #0 and report located=True -> match can start
+        p1.tracking("marker:0", True, publish=False)
+        p2.tracking("marker:0", True, publish=False)
+        st_ready = self.wait_state(code, lambda s: bool(s["canStart"]))
+        self.assertTrue(all(p["located"] for p in st_ready["players"]))
+
+        # Clear anchor -> second PICO scanning marker:3 auto-publishes room anchor without cloud UUID
+        st_clr, _, raw_clr = self.http_req("POST", f"/api/rooms/{code}/anchor", {"anchorId": ""})
+        self.assertEqual(st_clr, 200)
+        self.assertEqual(json.loads(raw_clr.decode("utf-8"))["anchorId"], "")
+        p2.tracking("marker:3", True, publish=True)
+        st_m3 = self.wait_state(code, lambda s: s["anchorId"] == "marker:3")
+        self.assertFalse(st_m3["canStart"])
+        p1.tracking("marker:4", True, publish=True)
+        p1.list_rooms()
+        p1.recv_json(srv.MSG_ROOM_LIST)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start")[0], 409)
+        p1.tracking("marker:3", True, publish=False)
+        self.wait_state(code, lambda s: bool(s["canStart"]))
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        # Anchor cannot be mutated while PLAYING
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/anchor", {"markerId": 1})[0], 409)
+
+    def test_lbe_origin_room_requires_both_headsets_to_report_the_origin(self) -> None:
+        code = "7621"
+        self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
+        blue = self.make_client("lbe_blue", "LBE Blue")
+        red = self.make_client("lbe_red", "LBE Red")
+        blue.join(code, team=0)
+        red.join(code, team=1)
+        self.wait_state(code, lambda s: len(s["players"]) == 2)
+
+        path = f"/api/rooms/{code}/anchor"
+        self.assertEqual(self.http_req("POST", path, {"anchorId": "lbe:other"})[0], 400)
+        status, _, body = self.http_req("POST", path, {"anchorId": " LBE:ORIGIN "})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["anchorId"], "lbe:origin")
+        self.assertEqual(self.http_req("POST", path, {"mode": "lbe"})[0], 200)
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/offset", {
+            "id": "lbe_blue", "axis": "x", "step": 1,
+        })[0], 409)
+
+        blue.tracking("LBE:ORIGIN", True)
+        red.tracking("marker:0", True)
+        waiting = self.wait_state(code, lambda s: any(p["located"] for p in s["players"]))
+        self.assertEqual({p["id"]: p["located"] for p in waiting["players"]}, {
+            "lbe_blue": True,
+            "lbe_red": False,
+        })
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 409)
+
+        red.tracking("lbe:origin", True)
+        self.wait_state(code, lambda s: s["canStart"])
+        self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+        self.assertEqual(self.http_req("POST", path, {"anchorId": ""})[0], 409)
 
     # 58. Offline YOLO11n-seg Vendor Assets, MIME Types, Traversal Guard & /api/info Status
     def test_yolo_vendor_assets_and_info_status(self) -> None:

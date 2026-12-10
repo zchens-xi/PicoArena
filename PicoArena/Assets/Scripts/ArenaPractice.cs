@@ -112,7 +112,7 @@ namespace PicoArena
             }
             probe.CombatActiveProvider = () => flowState == FlowState.Countdown || flowState == FlowState.Playing;
             probe.PracticeTrackingAllowed = () => selectedMode != ArenaMode.LanDuel;
-            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup;
+            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup || flowState == FlowState.OnlineRoomWait;
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
@@ -314,7 +314,7 @@ namespace PicoArena
             // Phase 4: Flush outbound POSE, PING, staggered FIRE retries, TRACKING, and on-demand FPV
             FlushLanOutbound(allowPose: true);
 
-            stage.UpdateHudPose(view.transform);
+            stage.UpdateHudPose(view.transform, DamageFeedback);
             stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat, lessonHud: parryLesson != ParryLesson.Off);
         }
 
@@ -432,9 +432,19 @@ namespace PicoArena
             }
 
             bool ready = trackingReadySince >= 0f && Time.unscaledTime - trackingReadySince >= TrackingSettleTime;
-            string message = selectedMode == ArenaMode.LanDuel
-                ? "正在恢复手柄双点校准，请核对场地中线"
-                : "正在重新定位空间锚点\n请面向游戏区域";
+            string roomAnchorStr = (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.CurrentRoom != null)
+                ? (lanSync.CurrentRoom.anchorId ?? "")
+                : "";
+            bool hasRoomAnchor = !string.IsNullOrEmpty(roomAnchorStr);
+            bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(roomAnchorStr, out int markerId);
+            bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(roomAnchorStr) || probe.IsLbeOriginMode;
+            string message = isLbeOrigin
+                ? "正在恢复大空间定位\n请确认 PICO 已启用同一份场馆地图"
+                : isMarkerAnchor
+                ? $"请看向场地离线标定码 #{markerId}\n完成同场对齐"
+                : (hasRoomAnchor
+                    ? "正在恢复共享空间锚点\n请面向游戏区域"
+                    : "正在重新定位空间锚点\n请面向游戏区域");
             ShowRecoveryMessage(hasLocatedArena && focused && headTracked && !ready, message);
             return ready;
         }
@@ -855,6 +865,20 @@ namespace PicoArena
             }
         }
 
+        private void PlayLocalBlock(Vector3 contactWorld)
+        {
+            audioFx?.PlayShieldBlock(contactWorld);
+            SendHaptic(XRNode.LeftHand, 0.50f, 0.045f);
+        }
+
+        private void PlayLocalBodyHit()
+        {
+            lastDamaged = stageTime;
+            audioFx?.PlayDamaged();
+            SendHaptic(XRNode.LeftHand, 0.85f, 0.22f);
+            SendHaptic(XRNode.RightHand, 0.85f, 0.22f);
+        }
+
         private static bool IsTracked(InputDevice device) =>
             device.isValid && device.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) && tracked;
 
@@ -908,6 +932,8 @@ namespace PicoArena
             if (lanSync != null && lanSync.InRoom && flowState == FlowState.Playing)
                 lanSync.SendFire(ray.origin, ray.direction, charged);
 
+            if (countershot)
+                return;
             audioFx?.PlayShot(charged);
             SendHaptic(XRNode.RightHand, charged ? 0.85f : 0.35f, charged ? 0.14f : 0.05f);
         }
@@ -1244,15 +1270,15 @@ namespace PicoArena
                         hitBody ? bodyLimit : stepDist, out float shieldDist))
                 {
                     Vector3 blockPos = stepRay.GetPoint(shieldDist);
-                    stage.MarkShieldContact(shieldVisual, stage.Root.TransformPoint(blockPos), stageTime);
                     bool parry = IsTimedParry(stageTime - shieldRaisedAt);
+                    Vector3 contactWorld = stage.Root.TransformPoint(blockPos);
+                    stage.MarkShieldContact(shieldVisual, contactWorld, stageTime, parry);
                     bool lessonComplete = parryLesson != ParryLesson.Off && parry;
                     if (parryLesson != ParryLesson.Off && !lessonComplete)
                     {
                         if (parryLesson == ParryLesson.Block) Debug.Log("[PicoArena] Parry lesson: block complete");
                         parryLesson = ParryLesson.Reflect;
-                        audioFx?.PlayShieldBlock();
-                        ShowOnlineContact(blockPos, PracticeStage.ShieldBlue, .24f);
+                        PlayLocalBlock(contactWorld);
                         ShowCallout(LessonHint, PracticeStage.ShieldBlue, 2.2f);
                         Destroy(es.Body.gameObject);
                         enemyShots.RemoveAt(index);
@@ -1267,15 +1293,12 @@ namespace PicoArena
                     {
                         parryCount++;
                         // Reflect the enemy orb right back as a charged counter-shot!
-                        Vector3 reflectWorldO = stage.Root.TransformPoint(blockPos);
                         Vector3 reflectWorldD = stage.Root.TransformDirection((-es.Direction).normalized);
-                        lastShot = float.NegativeInfinity;
-                        Fire(new Ray(reflectWorldO, reflectWorldD), true, countershot: true);
+                        Fire(new Ray(contactWorld, reflectWorldD), true, countershot: true);
                         AddUlt(25f);
                         AwardBonus(200, lessonComplete ? "弹反成功 · 进入自由训练" : "完美弹反 +200", PracticeStage.Burst, blockPos);
-                        audioFx?.PlayPerfectParry(reflectWorldO);
+                        audioFx?.PlayPerfectParry(contactWorld);
                         SendHaptic(XRNode.LeftHand, 0.85f, 0.14f);
-                        ShowOnlineContact(blockPos, PracticeStage.Burst, .40f);
                     }
                     else
                     {
@@ -1284,19 +1307,17 @@ namespace PicoArena
                         {
                             shieldBrokenAt = stageTime;
                             UpdateShieldPose(false, Vector3.zero, Quaternion.identity);
+                            ShowImpact(blockPos, PracticeStage.ShieldBlue, 1.35f);
                             audioFx?.PlayShieldBreak();
                             ShowCallout("护盾破碎！充能中...", PracticeStage.Burst);
                             SendHaptic(XRNode.LeftHand, 0.9f, 0.18f);
                         }
                         else
                         {
-                            audioFx?.PlayShieldBlock();
+                            PlayLocalBlock(contactWorld);
                             AddUlt(15f);
                             AwardBonus(75, "格挡 +75", PracticeStage.ShieldBlue, blockPos);
-                            SpawnPopup3D("格挡 +75", PracticeStage.ShieldBlue, blockPos);
-                            SendHaptic(XRNode.LeftHand, 0.65f, 0.10f);
                         }
-                        ShowImpact(blockPos, PracticeStage.ShieldBlue, 1.35f);
                     }
                     if (clearGen != effectsClearGeneration || index >= enemyShots.Count)
                         break;
@@ -1308,6 +1329,7 @@ namespace PicoArena
                 // 2) Player body hit check (offline TargetDrill & PvE Practice)
                 if (parryLesson != ParryLesson.Off && (hitBody || es.Age >= es.Lifetime))
                 {
+                    if (hitBody) PlayLocalBodyHit();
                     ShowCallout(LessonHint, PracticeStage.ShieldBlue, 1.6f);
                     Destroy(es.Body.gameObject);
                     enemyShots.RemoveAt(index);
@@ -1318,7 +1340,7 @@ namespace PicoArena
                     chain = 0;
                     timesDamaged++;
                     score = Mathf.Max(0, score - 50);
-                    lastDamaged = stageTime;
+                    PlayLocalBodyHit();
                     if (selectedMode == ArenaMode.PveCampaign && localPetals > 0)
                     {
                         localPetals--;
@@ -1328,10 +1350,7 @@ namespace PicoArena
                             break;
                         }
                     }
-                    audioFx?.PlayDamaged();
-                    ShowCallout("被命中！-50 分", PracticeStage.Crimson, 1.0f);
-                    SendHaptic(XRNode.LeftHand, 0.85f, 0.16f);
-                    SendHaptic(XRNode.RightHand, 0.85f, 0.16f);
+                    ShowCallout("身体中弹 · -50 分", PracticeStage.Crimson, 1.0f);
                     if (clearGen != effectsClearGeneration || index >= enemyShots.Count)
                         break;
                     Destroy(es.Body.gameObject);

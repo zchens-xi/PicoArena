@@ -64,20 +64,15 @@ namespace PicoArena
             var body = CrewRoot("Btn_" + label, parent);
             body.localPosition = position;
             var plate = Sheet(body, "Lane vectors");
-            float slant = Mathf.Min(height * .31f, width * .12f);
-            float faceWidth = width - slant;
-            // Compress the idle gradient around its midpoint; focus still uses the full team accent.
-            Color32 faceLeft = Color32.Lerp(N2, fill, .10f);
-            Color32 faceRight = Color32.Lerp(fill, N2, .10f);
-            Color32 idleAccent = Color32.Lerp(accent, fill, .20f);
-            plate.Strip(0, 0, faceWidth, height, slant, 0, faceLeft, faceRight);
-            plate.Strip(-faceWidth * .44f, 0, height * .10f, height * .86f, slant * .86f, -.012f, idleAccent, idleAccent);
-            plate.Line(-width * .47f, -height * .5f, faceWidth * .47f, -height * .5f,
-                height * .035f, -.014f, idleAccent, faceRight);
+            float depth = Mathf.Min(.098f, height * .32f);
+            Color32 enamel = Color32.Lerp(N2, fill, .34f);
+            plate.Panel(0, 0, 0, width, height, depth, enamel, Grey);
+            plate.Strip(-width * .5f + height * .16f, 0, height * .045f, height * .46f,
+                0, -.002f, accent, accent);
             Seal(plate);
 
             var focus = Sheet(body, "Focus line");
-            focus.Line(-width * .47f, -height * .5f, faceWidth * .47f, -height * .5f,
+            focus.Line(-width * .40f, -height * .42f, width * .40f, -height * .42f,
                 height * .065f, -.019f, Chalk, accent);
             Seal(focus);
             focus.gameObject.SetActive(false);

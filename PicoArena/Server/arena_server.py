@@ -1588,7 +1588,7 @@ class ArenaRoom:
         self.combat_v4 = False
         self.bot_training = False
         self.state = STATE_WAITING
-        self.anchor_id = f"manual:{uuid.uuid4().hex}"
+        self.anchor_id = ""
         self.sideline_scan: Optional[SidelineRoomScan] = None
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
@@ -3785,7 +3785,31 @@ class ArenaServer:
             player.tracking = body.get("located") is True
             player.anchor_id = anchor_id
 
-            if player.is_located(room.anchor_id, now) != prev_located:
+            published = False
+            first_pico = next(
+                (p for p in room.players.values() if p.device == "PICO" and not p.is_bot),
+                None,
+            )
+            is_offline_marker = anchor_id.startswith("marker:")
+            can_publish = (player is first_pico) or (is_offline_marker and player.device == "PICO" and not player.is_bot)
+            if (
+                room.state == STATE_WAITING
+                and not room.anchor_id
+                and anchor_id
+                and anchor_id != LBE_ORIGIN_ANCHOR_ID
+                and not anchor_id.startswith("manual:")
+                and body.get("publish") is True
+                and (not player.requires_arena_alignment or player.tracking)
+                and can_publish
+            ):
+                room.anchor_id = anchor_id
+                if is_offline_marker:
+                    room.push_event(f"离线标定码 #{anchor_id.split(':', 1)[1]} 已绑定，等待头显扫码对齐", "info")
+                else:
+                    room.push_event("场地锚点已发布，等待头显定位", "info")
+                published = True
+
+            if published or player.is_located(room.anchor_id, now) != prev_located:
                 outbox.extend(self._collect_room_state_packets(room))
         self._dispatch_udp(outbox)
 
@@ -5604,7 +5628,11 @@ class ArenaServer:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
                             if err_resp is None and room.has_pico_players() and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "有头显尚未完成手柄双点校准，请在等待室依次确认 A 点和 B 点"},
+                                    {"error": "有头显尚未完成手柄双点校准，请在等待室依次确认 A 点和 B 点"
+                                              if room.anchor_id.startswith("manual:")
+                                              else "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
+                                              if not room.anchor_id or room.anchor_id.startswith("marker:")
+                                              else "有头显尚未完成同场锚点定位，请等待定位后再开赛"},
                                     HTTPStatus.CONFLICT,
                                 )
                             if err_resp is None:
@@ -5645,23 +5673,49 @@ class ArenaServer:
                                 snap = room.to_spectator_state(now, fpv_meta_fn=None)
                         elif action == "anchor":
                             if room.state != STATE_WAITING:
-                                err_resp = ({"error": "仅可在等待开赛阶段调整手柄双点校准"}, HTTPStatus.CONFLICT)
+                                err_resp = ({"error": "仅可在等待开赛阶段修改场地锚点/标定码"}, HTTPStatus.CONFLICT)
                             elif "expectedAnchorId" in body and body["expectedAnchorId"] != room.anchor_id:
                                 err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
                             else:
-                                mode = body.get("mode")
-                                if mode not in ("manual", "restartManual") or "anchorId" in body or "markerId" in body:
-                                    err_resp = ({"error": "房间仅支持手柄双点校准"}, HTTPStatus.BAD_REQUEST)
-                                elif mode == "restartManual" and body.get("expectedAnchorId") != room.anchor_id:
-                                    err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
-                                else:
-                                    if mode == "restartManual":
-                                        room.anchor_id = f"manual:{uuid.uuid4().hex}"
-                                        for participant in room.players.values():
-                                            participant.tracking = False
-                                        room.push_event("全员重新校准 · 请依次确认 A 点和 B 点", "info")
+                                raw_anchor: Any = body.get("anchorId")
+                                if body.get("mode") == "restartManual":
+                                    if not room.anchor_id.startswith("manual:") or body.get("expectedAnchorId") != room.anchor_id:
+                                        err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
+                                    else:
+                                        raw_anchor = f"manual:{uuid.uuid4().hex}"
+                                elif raw_anchor is None and body.get("mode") == "manual":
+                                    raw_anchor = room.anchor_id if room.anchor_id.startswith("manual:") else f"manual:{uuid.uuid4().hex}"
+                                if raw_anchor is None and str(body.get("mode") or "").strip().lower() in ("lbe", "lbe:origin"):
+                                    raw_anchor = LBE_ORIGIN_ANCHOR_ID
+                                if raw_anchor is None and "markerId" in body and body["markerId"] is not None:
+                                    mid = body["markerId"]
+                                    if isinstance(mid, bool) or not isinstance(mid, int) or mid < 0 or mid > 9999:
+                                        err_resp = ({"error": "Invalid markerId (expected integer 0..9999)"}, HTTPStatus.BAD_REQUEST)
+                                    else:
+                                        raw_anchor = f"marker:{mid}"
+                                if err_resp is None:
+                                    norm_anchor = normalize_anchor_id(raw_anchor)
+                                    if norm_anchor is None:
+                                        err_resp = ({"error": "Invalid anchorId (expected 'lbe:origin', 'marker:<id>', UUID, or empty)"}, HTTPStatus.BAD_REQUEST)
+                                    elif norm_anchor == room.anchor_id and norm_anchor.startswith("manual:"):
+                                        snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                                    else:
+                                        if room.anchor_id != norm_anchor:
+                                            for participant in room.players.values():
+                                                participant.tracking = False
+                                        room.anchor_id = norm_anchor
+                                        if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
+                                            room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
+                                        elif norm_anchor.startswith("manual:"):
+                                            room.push_event("裁判启用手柄双点校准 · 请依次确认 A 点和 B 点", "info")
+                                        elif norm_anchor.startswith("marker:"):
+                                            room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
+                                        elif norm_anchor:
+                                            room.push_event("裁判设定共享场地锚点", "info")
+                                        else:
+                                            room.push_event("已清除房间锚点绑定", "info")
                                         outbox.extend(server_ref._collect_room_state_packets(room))
-                                    snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                                        snap = room.to_spectator_state(now, fpv_meta_fn=None)
                         elif action == "bots":
                             command, team = body.get("action"), body.get("team")
                             if not self._is_local_console():

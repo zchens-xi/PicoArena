@@ -495,10 +495,11 @@ namespace PicoArena
                         Vector3 blockPos = shieldVisual && shieldVisual.activeSelf
                             ? shieldVisual.transform.localPosition
                             : localHead + (localHeadRot * Vector3.forward) * 0.55f;
-                        stage.MarkShieldContact(shieldVisual, stage.Root.TransformPoint(blockPos), stageTime);
-                        ShowOnlineContact(blockPos, BuildAccentColor(), .24f);
-                        audioFx?.PlayShieldBlock();
-                        SendHaptic(XRNode.LeftHand, 0.55f, 0.10f);
+                        Vector3 world = stage.Root.TransformPoint(blockPos);
+                        stage.MarkShieldContact(shieldVisual, world, stageTime);
+                        if (!shieldVisual || !shieldVisual.activeInHierarchy)
+                            ShowOnlineContact(blockPos, PracticeStage.ShieldBlue, .24f);
+                        PlayLocalBlock(world);
                         ShowCallout("护盾格挡！", PracticeStage.ShieldBlue, 0.9f);
                     }
                     else if (remoteAvatars.TryGetValue(hit.VictimId, out RemoteAvatarSlot blocker))
@@ -521,12 +522,8 @@ namespace PicoArena
                 {
                     chain = 0;
                     timesDamaged++;
-                    lastDamaged = stageTime;
-                    ShowOnlineContact(hit.AuthoritativeDetail ? hit.Position : localHead - Vector3.up * .34f, PracticeStage.Crimson, .26f);
-                    audioFx?.PlayDamaged();
-                    SendHaptic(XRNode.LeftHand, 0.85f, 0.16f);
-                    SendHaptic(XRNode.RightHand, 0.85f, 0.16f);
-                    ShowCallout($"被命中！-{hit.Damage} 格生命", PracticeStage.Crimson, 1.1f);
+                    PlayLocalBodyHit();
+                    ShowCallout($"身体中弹 · -{hit.Damage} 格生命", PracticeStage.Crimson, 1.1f);
                 }
                 else if (remoteAvatars.TryGetValue(hit.VictimId, out RemoteAvatarSlot avatar))
                 {
@@ -581,10 +578,25 @@ namespace PicoArena
             if (!isDirector && lanSync.InRoom)
             {
                 string roomAnchor = lanSync.CurrentRoom != null ? (lanSync.CurrentRoom.anchorId ?? "") : "";
-                bool located = isDesktop || (!systemPaused && Application.isFocused &&
-                    IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head)) && probe &&
-                    probe.IsAlignedWithManualRoom(roomAnchor));
-                lanSync.SendTracking(now, located, roomAnchor, false);
+                bool located;
+                string anchorId;
+                bool publish;
+                if (isDesktop)
+                {
+                    located = true;
+                    anchorId = roomAnchor;
+                    publish = false;
+                }
+                else
+                {
+                    bool headOk = !systemPaused && Application.isFocused
+                        && IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
+                    string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";
+                    located = headOk && probe && probe.RoomAlignmentSettled;
+                    publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
+                    anchorId = publish ? publishedAnchor : roomAnchor;
+                }
+                lanSync.SendTracking(now, located, anchorId, publish);
             }
 
             string appState = isDirector ? "Monitor" : flowState.ToString();
@@ -1073,8 +1085,9 @@ namespace PicoArena
                 if (broken && avatar.ShieldVisual)
                     avatar.ShieldVisual.SetActive(false);
             }
-            stage.MarkShieldContact(shield, world, stageTime);
-            ShowOnlineContact(hit.Position, parry ? PracticeStage.Burst : team, parry ? .40f : broken ? .32f : .24f);
+            stage.MarkShieldContact(shield, world, stageTime, parry);
+            if (broken || (!parry && !mine) || !shield || !shield.activeInHierarchy)
+                ShowOnlineContact(hit.Position, parry ? PracticeStage.Burst : mine && !broken ? PracticeStage.ShieldBlue : team, parry ? .40f : broken ? .32f : .24f);
             if (broken)
             {
                 stage.PlayOnlineShieldBreak(shield, world, stage.Root.rotation * localHeadRotation, red);
@@ -1108,9 +1121,11 @@ namespace PicoArena
             if (mine)
             {
                 if (freshLocal) shieldHp = hit.ShieldHp;
-                SendHaptic(XRNode.LeftHand, 0.55f, 0.10f);
+                PlayLocalBlock(world);
+                ShowCallout("护盾格挡", PracticeStage.ShieldBlue, 0.9f);
+                return;
             }
-            else if (byMe)
+            if (byMe)
                 SendHaptic(XRNode.RightHand, 0.35f, 0.06f);
             audioFx?.PlayShieldBlock(world);
         }
