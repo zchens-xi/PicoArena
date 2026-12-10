@@ -71,6 +71,9 @@ namespace PicoArena
         private TextMesh roomWaitRules;
         private TextMesh roomWaitBlueRoster;
         private TextMesh roomWaitRedRoster;
+#if UNITY_ANDROID && !UNITY_EDITOR
+        private Transform roomScanButton;
+#endif
         private GameObject alignmentTarget;
 
         private Transform summaryRoot;
@@ -1254,8 +1257,11 @@ namespace PicoArena
             if (!isDesktop)
             {
 #if UNITY_ANDROID && !UNITY_EDITOR
-                AddSpatialButton(roomWaitRoot, "扫场 / 结束扫场", new Vector3(-1.05f, 0.34f, 2.42f), 0.24f,
-                    PracticeStage.Cyan, ToggleSidelineRoomScan);
+                SpatialButton scanBtn = CreateSpatialButton(roomWaitRoot, "扫场 / 结束扫场",
+                    new Vector3(-1.05f, 0.34f, 2.42f), 0.24f, PracticeStage.Cyan, ToggleSidelineRoomScan);
+                roomScanButton = scanBtn.Body;
+                roomScanButton.gameObject.SetActive(false);
+                spatialButtons.Add(scanBtn);
 #endif
             }
         }
@@ -1264,7 +1270,8 @@ namespace PicoArena
         private void ToggleSidelineRoomScan()
         {
             RoomStateDto room = lanSync?.CurrentRoom;
-            if (room == null || room.state != "WAITING" || !view || !view.transform.parent ||
+            if (room == null || room.state != "WAITING" || ArenaProbe.IsManualAnchor(room.anchorId) ||
+                !view || !view.transform.parent ||
                 !isReady || string.IsNullOrEmpty(lanSync.ServerIp))
             {
                 ShowCallout("请完成场地定位并留在联机等待室。", PracticeStage.Gold, 3f);
@@ -1296,6 +1303,11 @@ namespace PicoArena
             bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(r.anchorId)
                 || (!isDesktop && probe.IsLbeOriginMode);
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            bool showScanButton = !isManual;
+            if (roomScanButton && roomScanButton.gameObject.activeSelf != showScanButton)
+                roomScanButton.gameObject.SetActive(showScanButton);
+#endif
             if (alignmentTarget)
             {
                 bool showAlign = !isDesktop && !isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;

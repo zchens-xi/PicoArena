@@ -2310,6 +2310,7 @@
   function setScanAssistButton() {
     const button = $("sidelineScanAssist");
     button.textContent = scanAssist ? "取消同步标定" : "扫场同步标定";
+    button.hidden = !scanAssist && Boolean(roomState?.anchorId?.startsWith("manual:"));
     button.disabled = !scanAssist && (!sidelineKey || !!sidelinePhotoRoom || roomState?.state !== "WAITING" || yoloCalib.active || yoloCalib.solving || !!sidelineEightDraft);
     $("sidelineYoloCalib").disabled = !!scanAssist || !sidelineKey || !roomState || yoloCalib.active || yoloCalib.solving || !!sidelineEightDraft;
   }
@@ -2326,7 +2327,8 @@
       sidelineMessage("已取消扫场同步标定。");
       return;
     }
-    if (!sidelineKey || sidelinePhotoRoom || roomState?.state !== "WAITING" || yoloCalib.active || yoloCalib.solving) return;
+    if (!sidelineKey || sidelinePhotoRoom || roomState?.state !== "WAITING" ||
+        roomState.anchorId?.startsWith("manual:") || yoloCalib.active || yoloCalib.solving) return;
     const assist = {geometry:sidelineGeometry(), code:roomState.code, started:performance.now(), id:null, timer:0};
     scanAssist = assist;
     setScanAssistButton();
@@ -4075,10 +4077,11 @@
       }
     }
     recordFinalReplay(snap, arrived);
-    const previouslyLbe = roomState?.anchorId === "lbe:origin";
+    const previousAnchor = roomState?.anchorId;
+    const previouslyLbe = previousAnchor === "lbe:origin";
     const previousPhase = roomState?.state;
     roomState = snap;
-    if (previousPhase !== snap.state) setScanAssistButton();
+    if (previousPhase !== snap.state || previousAnchor !== snap.anchorId) setScanAssistButton();
     $("sidelineFieldPhoto").hidden = !readFieldCalibration()?.photo;
     if (pendingCalibratedBackdrop) {
       const field = pendingCalibratedBackdrop === "field-photo";
