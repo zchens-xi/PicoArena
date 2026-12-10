@@ -9,8 +9,9 @@ namespace PicoArena
         private MeshRenderer[] gratingPanels;
         private MaterialPropertyBlock safetyProperties;
         private Transform safetyPrompt;
+        private Vector2 safetyCourtSize;
 
-        private void CreateCourtSafety()
+        private void CreateCourtSafety(Vector2 size)
         {
             safetyCourt = new GameObject("MR standing court safety guides");
             safetyCourt.transform.SetParent(root, false);
@@ -25,10 +26,11 @@ namespace PicoArena
             Material blue = CreateGlow(glow, WithAlpha(Cyan, 0.25f));
             Material red = CreateGlow(glow, WithAlpha(Crimson, 0.25f));
 
-            const float w = ArenaSpace.SafetyHalfWidth;
-            const float near = ArenaSpace.SafetyNearZ;
-            const float far = ArenaSpace.SafetyFarZ;
-            const float cut = 0.22f;
+            float w = size.x > 0f ? size.x * 0.5f : ArenaSpace.SafetyHalfWidth;
+            float near = size.y > 0f ? ArenaSpace.CourtMidline - size.y * 0.5f : ArenaSpace.SafetyNearZ;
+            float far = size.y > 0f ? ArenaSpace.CourtMidline + size.y * 0.5f : ArenaSpace.SafetyFarZ;
+            float cut = size.x > 0f ? 0f : 0.22f;
+            safetyCourtSize = size;
             var corners = new[]
             {
                 new Vector3(-w + cut, 0f, near), new Vector3(w - cut, 0f, near),
@@ -37,7 +39,8 @@ namespace PicoArena
                 new Vector3(-w, 0f, far - cut), new Vector3(-w, 0f, near + cut)
             };
             for (int i = 0; i < corners.Length; i++)
-                AddSafetyLine(corners[i], corners[(i + 1) % corners.Length], neutral);
+                if (corners[i] != corners[(i + 1) % corners.Length])
+                    AddSafetyLine(corners[i], corners[(i + 1) % corners.Length], neutral);
             AddSafetyLine(new Vector3(-w, 0f, ArenaSpace.CourtMidline), new Vector3(0f, 0f, ArenaSpace.CourtMidline), blue);
             AddSafetyLine(new Vector3(0f, 0f, ArenaSpace.CourtMidline), new Vector3(w, 0f, ArenaSpace.CourtMidline), red);
 
@@ -66,12 +69,19 @@ namespace PicoArena
             line.localRotation = ArenaSpace.SafeLookRotation(delta, Vector3.up) * Quaternion.Euler(90f, 0f, 0f);
         }
 
-        internal void SetCourtSafety(bool active, Vector3 edge, Vector3 along, float intensity, bool locked, Transform camera, bool preview = false)
+        internal void SetCourtSafety(bool active, Vector3 edge, Vector3 along, float intensity, bool locked, Transform camera, bool preview = false, Vector2 court = default)
         {
             if ((desktop && !preview) || (!active && !safetyCourt))
                 return;
-            if (!safetyCourt)
-                CreateCourtSafety();
+            if (active && (!safetyCourt || safetyCourtSize != court))
+            {
+                if (safetyCourt)
+                {
+                    safetyCourt.SetActive(false);
+                    Object.Destroy(safetyCourt);
+                }
+                CreateCourtSafety(court);
+            }
             safetyCourt.SetActive(active);
             if (!active)
                 return;

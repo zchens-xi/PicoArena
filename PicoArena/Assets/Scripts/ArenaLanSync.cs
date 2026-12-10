@@ -93,6 +93,8 @@ namespace PicoArena
         public string mvpId;
         public TacticalEventDto[] tactics = Array.Empty<TacticalEventDto>();
         public string anchorId = "";
+        public float courtWidth;
+        public float courtLength;
         public string error = "";
         public RoomPlayerDto[] players = Array.Empty<RoomPlayerDto>();
     }
@@ -906,20 +908,21 @@ namespace PicoArena
 
         internal void ClearRoomError() => RoomError = "";
 
-        internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish)
+        internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish, Vector2 courtSize = default)
         {
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
                 $"\"located\":{(located ? "true" : "false")}," +
                 $"\"anchorId\":\"{EscapeJson(anchorId ?? "")}\"," +
-                $"\"publish\":{(publish ? "true" : "false")}}}";
+                $"\"publish\":{(publish ? "true" : "false")}" +
+                (courtSize.x > 0f ? FormattableString.Invariant($",\"courtWidth\":{courtSize.x:F3},\"courtLength\":{courtSize.y:F3}") : "") + "}";
         }
 
-        internal void SendTracking(float now, bool located, string anchorId, bool publish)
+        internal void SendTracking(float now, bool located, string anchorId, bool publish, Vector2 courtSize = default)
         {
             if (disposed || !InRoom || serverEndPoint == null)
                 return;
-            string json = BuildTrackingJson(localId, located, anchorId, publish);
+            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize);
             if (json != lastTrackingJson || now - lastTrackingSent >= 0.8f)
             {
                 lastTrackingSent = now;

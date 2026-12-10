@@ -1244,7 +1244,7 @@ namespace PicoArena
                 // In LanDuel, server _tick_orbs is authoritative for PvP hits & shield blocks (resolved via MSG_HIT)
                 if (es.IsFriendly || selectedMode == ArenaMode.LanDuel)
                 {
-                    if (es.Age >= es.Lifetime || (AuthoritativeCombat && !ArenaSpace.InOnlineOrbBounds(pos)))
+                    if (es.Age >= es.Lifetime || (AuthoritativeCombat && !ArenaSpace.InOnlineOrbBounds(pos, OnlineCourtSize)))
                     {
                         Destroy(es.Body.gameObject);
                         enemyShots.RemoveAt(index);

@@ -270,6 +270,7 @@ UDP_DSCP_EF_TOS = 0xB8         # DSCP EF (46) -> WMM AC_VO low-latency Wi-Fi que
 COURT_MIN_X = -3.45
 COURT_MAX_X = 3.45
 COURT_MID_Z = 1.55
+COURT_SIZE_TOLERANCE = 0.30
 BLUE_MIN_Z = -2.2
 BLUE_MAX_Z = 1.15
 RED_MIN_Z = 1.95
@@ -1571,11 +1572,14 @@ class ImpactEffect:
         }
 
 
-def default_spawn_pose(team: int, slot: int) -> Tuple[List[float], List[float]]:
+def default_spawn_pose(team: int, slot: int, court: Optional[Tuple[float, float]] = None) -> Tuple[List[float], List[float]]:
     """Return the slot's head pose, matching OnlineSpawnPosition in ArenaPractice."""
     lane = slot % 3
     x = (0.0, -1.45, 1.45)[lane]
     depth = 2.2 if lane == 0 else 1.8
+    if court is not None:
+        x *= court[0] / 5.8
+        depth *= court[1] / 6.3
     z = COURT_MID_Z + (depth if team == TEAM_RED else -depth)
     yaw = math.pi if team == TEAM_RED else 0.0
     return [x, 1.62, z], quat_from_yaw_pitch(yaw, 0.0)
@@ -1589,6 +1593,7 @@ class ArenaRoom:
         self.bot_training = False
         self.state = STATE_WAITING
         self.anchor_id = ""
+        self.court_size: Optional[Tuple[float, float]] = None
         self.sideline_scan: Optional[SidelineRoomScan] = None
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
@@ -1642,7 +1647,29 @@ class ArenaRoom:
             "",
         )
 
+    def court_contains(self, position: List[float]) -> bool:
+        return self.court_size is None or (
+            abs(position[0]) <= self.court_size[0] / 2
+            and abs(position[2] - COURT_MID_Z) <= self.court_size[1] / 2
+        )
+
+    def accept_court_measurement(self, body: Dict[str, Any]) -> bool:
+        width, length = body.get("courtWidth"), body.get("courtLength")
+        if type(width) not in (float, int) or type(length) not in (float, int):
+            return False
+        if not (2.0 <= width <= 20.0 and 3.0 <= length <= 20.0):
+            return False
+        if self.court_size is None:
+            if self.state != STATE_WAITING:
+                return False
+            self.court_size = (width, length)
+            self.push_event(f"四角场地尺寸已锁定：{width:.2f} × {length:.2f} 米", "info")
+        return all(abs(value - reference) <= COURT_SIZE_TOLERANCE + 1e-6
+                   for value, reference in zip((width, length), self.court_size))
+
     def ready_to_play(self, now: float) -> bool:
+        if self.anchor_id.startswith("manual:") and self.court_size is None:
+            return False
         if self.bot_training and self.has_pico_players() and not self.anchor_id:
             return False
         if not self.players:
@@ -1782,7 +1809,7 @@ class ArenaRoom:
         if picked is None:
             return None
         team, slot = picked
-        head_pos, head_rot = default_spawn_pose(team, slot)
+        head_pos, head_rot = default_spawn_pose(team, slot, self.court_size)
         player = PlayerState(
             client_id=cid,
             name=clean_name,
@@ -1828,7 +1855,7 @@ class ArenaRoom:
         player.team = want
         player.slot = new_slot
         if player.is_bot or self.state == STATE_WAITING:
-            pos, rot = default_spawn_pose(want, new_slot)
+            pos, rot = default_spawn_pose(want, new_slot, self.court_size)
             player.head_pos = pos
             player.head_rot = rot
             player.bot_home_x = pos[0]
@@ -1974,8 +2001,8 @@ class ArenaRoom:
         self._seen_hit.clear()
         self._seen_hit_set.clear()
         for p in self.players.values():
-            if p.device == "PC":
-                p.head_pos, p.head_rot = default_spawn_pose(p.team, p.slot)
+            if p.device == "PC" or p.is_bot:
+                p.head_pos, p.head_rot = default_spawn_pose(p.team, p.slot, self.court_size)
                 p.shield_active = False
                 p.pose_history.clear()
                 p.pose_dirty = True
@@ -1984,6 +2011,7 @@ class ArenaRoom:
             p.ko = p.hits = p.breaks = p.parries = p.saves = 0
             p.energy = p.overdrive_until = 0.0
             if p.is_bot:
+                p.bot_home_x, _, p.bot_home_z = p.head_pos
                 p.bot_heavy_next = bool(p.slot % 2)
                 p.bot_next_fire = now + self.countdown + .65 + .12 * (p.slot % 3)
             p.alive = True
@@ -2000,6 +2028,11 @@ class ArenaRoom:
     def reset_match(self) -> None:
         self.crew_calls.clear()
         now = time.monotonic()
+        if self.anchor_id.startswith("manual:"):
+            self.anchor_id = f"manual:{uuid.uuid4().hex}"
+            self.court_size = None
+            for participant in self.players.values():
+                participant.tracking = False
         self.state = STATE_WAITING
         self.paused_from = STATE_WAITING
         self.paused_at = 0.0
@@ -2165,6 +2198,8 @@ class ArenaRoom:
             "mvpId": self.mvp_id(),
             "anchorId": self.anchor_id,
             "anchorOwnerId": self.anchor_owner_id(),
+            "courtWidth": self.court_size[0] if self.court_size else 0,
+            "courtLength": self.court_size[1] if self.court_size else 0,
             "canStart": self.ready_to_play(now),
             "players": [p.to_protocol_dict(self.anchor_id, now) for p in ordered],
             "tactics": list(self.tactical_events),
@@ -2215,6 +2250,8 @@ class ArenaRoom:
             "mvpId": self.mvp_id(),
             "anchorId": self.anchor_id,
             "anchorOwnerId": self.anchor_owner_id(),
+            "courtWidth": self.court_size[0] if self.court_size else 0,
+            "courtLength": self.court_size[1] if self.court_size else 0,
             "canStart": self.ready_to_play(now),
             "serverTime": round(time.time(), 3),
             "players": players_out,
@@ -3097,6 +3134,7 @@ class ArenaServer:
         self,
         code: Optional[str] = None,
         rules_dict: Optional[Dict[str, Any]] = None,
+        manual_court: bool = False,
     ) -> ArenaRoom:
         clean_in = normalize_room_code(code) if (code is not None and str(code).strip()) else ""
         cloud_code = ""
@@ -3117,6 +3155,8 @@ class ArenaServer:
 
             rules = RoomRules.from_dict(rules_dict)
             room = ArenaRoom(room_code, rules)
+            if manual_court:
+                room.anchor_id = f"manual:{uuid.uuid4().hex}"
             room.push_event(f"Room {room_code} created", "info")
             self.rooms[room_code] = room
             self.log(f"Created room {room_code} (rules={rules.to_dict()})")
@@ -3784,6 +3824,10 @@ class ArenaServer:
             player.last_seen = now
             player.tracking = body.get("located") is True
             player.anchor_id = anchor_id
+            court_was_set = room.court_size is not None
+            if room.anchor_id.startswith("manual:") and player.device == "PICO":
+                player.tracking = (player.tracking and anchor_id == room.anchor_id
+                                   and room.accept_court_measurement(body))
 
             published = False
             first_pico = next(
@@ -3809,7 +3853,7 @@ class ArenaServer:
                     room.push_event("场地锚点已发布，等待头显定位", "info")
                 published = True
 
-            if published or player.is_located(room.anchor_id, now) != prev_located:
+            if published or court_was_set != (room.court_size is not None) or player.is_located(room.anchor_id, now) != prev_located:
                 outbox.extend(self._collect_room_state_packets(room))
         self._dispatch_udp(outbox)
 
@@ -3995,7 +4039,8 @@ class ArenaServer:
                 return
             denied = room.state == STATE_PAUSED or not player.alive
             if room.combat_v4:
-                denied |= room.state != STATE_PLAYING or not player.can_fire(now, bool(charged))
+                denied |= (room.state != STATE_PLAYING or not player.can_fire(now, bool(charged))
+                           or not room.court_contains(player.head_pos))
             if denied:
                 if player.proto_version >= PROTO_V4:
                     outbox.append((FIRE_REJECT_STRUCT.pack(MSG_FIRE_REJECT, seq), addr))
@@ -4240,10 +4285,16 @@ class ArenaServer:
                     dx, dz, distance = (1.0 if bot.slot > teammate.slot else -1.0), 0.0, 1.0
                 x, z = tx + dx / distance * spacing, tz + dz / distance * spacing
         lo, hi = (-1.36, 1.15) if bot.team == TEAM_BLUE else (1.95, 4.46)
-        x, z = clamp(x, -2.55, 2.55), clamp(z, lo, hi)
+        half_width = 2.55
+        if room.court_size:
+            half_width = room.court_size[0] / 2 - .25
+            half_length = room.court_size[1] / 2
+            lo, hi = ((COURT_MID_Z - half_length + .25, COURT_MID_Z - .25)
+                      if bot.team == TEAM_BLUE else (COURT_MID_Z + .25, COURT_MID_Z + half_length - .25))
+        x, z = clamp(x, -half_width, half_width), clamp(z, lo, hi)
         blend = 1.0 - math.exp(-3.5 * dt)
         crouch = .22 * max(0.0, math.sin(t * 1.9 + .7)) if active else 0.0
-        bot.head_pos = [old_x + (x - old_x) * blend, 1.62 - crouch + math.sin(t * 2.6) * .03,
+        bot.head_pos = [clamp(old_x + (x - old_x) * blend, -half_width, half_width), 1.62 - crouch + math.sin(t * 2.6) * .03,
                         clamp(old_z + (z - old_z) * blend, lo, hi)]
 
     def _defend_bot(self, room: ArenaRoom, bot: PlayerState, now: float, active: bool) -> None:
@@ -4355,13 +4406,16 @@ class ArenaServer:
         reflected: List[Tuple[PlayerState, List[float], List[float]]] = []
         check_combat = room.state == STATE_PLAYING
 
+        half_width = room.court_size[0] / 2 if room.court_size else 4.6
+        min_z = COURT_MID_Z - room.court_size[1] / 2 if room.court_size else COURT_WALL_MIN_Z
+        max_z = COURT_MID_Z + room.court_size[1] / 2 if room.court_size else COURT_WALL_MAX_Z
         for orb in room.orbs:
             start = orb.pos
             travel = min(dt, max(0.0, orb.ttl - orb.age)) * orb.speed
             orb.age += dt
             if room.combat_v4:
                 # Clip the swept segment before contacts beyond the court are considered.
-                for point, direction, lo, hi in zip(start, orb.direction, (-4.6, .05, COURT_WALL_MIN_Z), (4.6, COURT_WALL_MAX_Y, COURT_WALL_MAX_Z)):
+                for point, direction, lo, hi in zip(start, orb.direction, (-half_width, .05, min_z), (half_width, COURT_WALL_MAX_Y, max_z)):
                     if not lo <= point <= hi:
                         travel = -1.0
                         break
@@ -4452,9 +4506,9 @@ class ArenaServer:
             x, y, z = orb.pos
             if (
                 orb.age < orb.ttl
-                and abs(x) <= 4.6
+                and abs(x) <= half_width
                 and 0.05 <= y <= COURT_WALL_MAX_Y
-                and COURT_WALL_MIN_Z <= z <= COURT_WALL_MAX_Z
+                and min_z <= z <= max_z
             ):
                 orb.trail.append(list(orb.pos))
                 remaining.append(orb)
@@ -5555,7 +5609,8 @@ class ArenaServer:
                         return
                     rules_in = body.get("rules") if isinstance(body.get("rules"), dict) else body
                     try:
-                        room = server_ref.create_room(code=req_code, rules_dict=rules_in)
+                        room = server_ref.create_room(code=req_code, rules_dict=rules_in,
+                                                      manual_court=body.get("calibration") == "fourCorners")
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
                         return
@@ -5609,6 +5664,8 @@ class ArenaServer:
                         room = server_ref.rooms.get(code) if code else None
                         if room is None:
                             err_resp = ({"error": "Room not found"}, HTTPStatus.NOT_FOUND)
+                        elif action == "start" and room.anchor_id.startswith("manual:") and room.state != STATE_WAITING:
+                            err_resp = ({"error": "请先重置比赛，再重新采集场地四角"}, HTTPStatus.CONFLICT)
                         elif action == "start":
                             if "countdown" in body and body["countdown"] is not None:
                                 cd_raw = body["countdown"]
@@ -5626,9 +5683,9 @@ class ArenaServer:
                                         cd_val = clamp(cd_val, 0.0, 60.0)
                             else:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
-                            if err_resp is None and room.has_pico_players() and not room.ready_to_play(now):
+                            if err_resp is None and (room.has_pico_players() or room.anchor_id.startswith("manual:")) and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "有头显尚未完成手柄双点校准，请在等待室依次确认 A 点和 B 点"
+                                    {"error": "场地或头显尚未就绪，请在等待室依次确认蓝左、蓝右、红右、红左四角"
                                               if room.anchor_id.startswith("manual:")
                                               else "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
                                               if not room.anchor_id or room.anchor_id.startswith("marker:")
@@ -5701,13 +5758,14 @@ class ArenaServer:
                                         snap = room.to_spectator_state(now, fpv_meta_fn=None)
                                     else:
                                         if room.anchor_id != norm_anchor:
+                                            room.court_size = None
                                             for participant in room.players.values():
                                                 participant.tracking = False
                                         room.anchor_id = norm_anchor
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
                                         elif norm_anchor.startswith("manual:"):
-                                            room.push_event("裁判启用手柄双点校准 · 请依次确认 A 点和 B 点", "info")
+                                            room.push_event("裁判启用手柄四点校准 · 请依次确认蓝左、蓝右、红右、红左四角", "info")
                                         elif norm_anchor.startswith("marker:"):
                                             room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
                                         elif norm_anchor:

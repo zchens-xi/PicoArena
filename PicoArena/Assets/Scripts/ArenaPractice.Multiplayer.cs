@@ -283,7 +283,7 @@ namespace PicoArena
 
         private void PositionDesktopForOnlineTeam()
         {
-            fpsPos = OnlineSpawnPosition(lanSync.LocalTeam, lanSync.LocalSlot);
+            fpsPos = RoomSpawnPosition(lanSync.LocalTeam, lanSync.LocalSlot);
             fpsYaw = OnlineSpawnYaw(lanSync.LocalTeam);
             fpsVelY = 0f;
             fpsEyeHeight = FpsStandHeight;
@@ -358,8 +358,12 @@ namespace PicoArena
                 fpsVelY = 0f;
             }
 
-            fpsPos.x = Mathf.Clamp(fpsPos.x, -PracticeStage.CourtHalfWidth, PracticeStage.CourtHalfWidth);
-            fpsPos.z = Mathf.Clamp(fpsPos.z, PracticeStage.CourtMinZ, PracticeStage.CourtMaxZ);
+            Vector2 size = OnlineCourtSize;
+            float halfWidth = size.x > 0f ? size.x * 0.5f : PracticeStage.CourtHalfWidth;
+            fpsPos.x = Mathf.Clamp(fpsPos.x, -halfWidth, halfWidth);
+            fpsPos.z = Mathf.Clamp(fpsPos.z,
+                size.y > 0f ? ArenaSpace.CourtMidline - size.y * 0.5f : PracticeStage.CourtMinZ,
+                size.y > 0f ? ArenaSpace.CourtMidline + size.y * 0.5f : PracticeStage.CourtMaxZ);
 
             ApplyDesktopFpsCameraPose();
 
@@ -569,7 +573,7 @@ namespace PicoArena
                 (flowState == FlowState.OnlineRoomWait || highRatePose);
             if (sendPose && isDesktop && flowState == FlowState.OnlineRoomWait)
             {
-                localHead = OnlineSpawnPosition(lanSync.LocalTeam, lanSync.LocalSlot) + Vector3.up * FpsStandHeight;
+                localHead = RoomSpawnPosition(lanSync.LocalTeam, lanSync.LocalSlot) + Vector3.up * FpsStandHeight;
                 localHeadRot = Quaternion.Euler(0f, OnlineSpawnYaw(lanSync.LocalTeam), 0f);
             }
             lanSync.PollOutbound(now, sendPose, highRatePose, localHead, localHeadRot,
@@ -596,7 +600,8 @@ namespace PicoArena
                     publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
                     anchorId = publish ? publishedAnchor : roomAnchor;
                 }
-                lanSync.SendTracking(now, located, anchorId, publish);
+                lanSync.SendTracking(now, located, anchorId, publish,
+                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero);
             }
 
             string appState = isDirector ? "Monitor" : flowState.ToString();
@@ -625,6 +630,29 @@ namespace PicoArena
                 fpvCapture.Configure(view, lanSync.ServerIp, lanSync.ServerHttpPort, lanSync.LocalId,
                     fpvActive, demandLevel, lanSync.FpvTargetFps);
             }
+        }
+
+        private Vector2 OnlineCourtSize
+        {
+            get
+            {
+                RoomStateDto room = lanSync?.CurrentRoom;
+                return room != null && room.courtWidth > 0f && room.courtLength > 0f
+                    ? new Vector2(room.courtWidth, room.courtLength) : Vector2.zero;
+            }
+        }
+
+        private Vector3 RoomSpawnPosition(int team, int slot)
+        {
+            Vector3 spot = OnlineSpawnPosition(team, slot);
+            Vector2 size = OnlineCourtSize;
+            if (size.x > 0f)
+            {
+                spot.x *= size.x / (ArenaSpace.SafetyHalfWidth * 2f);
+                spot.z = ArenaSpace.CourtMidline + (spot.z - ArenaSpace.CourtMidline)
+                    * size.y / (ArenaSpace.SafetyFarZ - ArenaSpace.SafetyNearZ);
+            }
+            return spot;
         }
 
         private void ApplyServerRoomState()
@@ -930,7 +958,7 @@ namespace PicoArena
                     // Fallback standby position before first pose packet arrives
                     if (!avatar.HasInitialPose)
                     {
-                        avatar.Root.localPosition = OnlineSpawnPosition(p.team, p.slot);
+                        avatar.Root.localPosition = RoomSpawnPosition(p.team, p.slot);
                         avatar.Root.localRotation = Quaternion.Euler(0f, OnlineSpawnYaw(p.team), 0f);
                     }
                     if (avatar.ShieldVisual && avatar.ShieldVisual.activeSelf)
@@ -1002,7 +1030,7 @@ namespace PicoArena
                 Quaternion.Inverse(stage.Root.rotation) * view.transform.rotation, shieldActive,
                 shieldVisual.transform.localPosition, shieldVisual.transform.localRotation, localPetals, pveKoCount, CaptureCombatHand(false));
             int sequence = lanSync.SendFire(ray.origin, ray.direction, charged);
-            if (sequence < 0 || !ArenaSpace.InOnlineOrbBounds(ray.origin))
+            if (sequence < 0 || !ArenaSpace.InOnlineOrbBounds(ray.origin, OnlineCourtSize))
                 return;
             var model = stage.CreatePrismDart(ray.origin, ray.direction, radius * 2f, charged, LocalPrismRed);
             float speed = CurrentShotSpeed * (charged ? ChargedSpeedMultiplier : 1f);
@@ -1044,7 +1072,7 @@ namespace PicoArena
                 if (shot.Rejected)
                     return;
             }
-            if (resolved || (AuthoritativeCombat && !ArenaSpace.InOnlineOrbBounds(position)))
+            if (resolved || (AuthoritativeCombat && !ArenaSpace.InOnlineOrbBounds(position, OnlineCourtSize)))
                 return;
             float radius = shot.Radius > 0f ? shot.Radius : (shot.Charged ? ChargedRadius : ShotRadius);
             GameObject orb = stage.CreatePrismDart(position, direction, radius * 2f, shot.Charged, shot.Team == 1);

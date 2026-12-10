@@ -119,8 +119,15 @@ namespace PicoArena
         internal bool AnchorLocated { get; private set; }
         internal bool PracticeTrackingLocated { get; private set; }
         internal bool IsManualRoomAlignment => IsManualAnchor(currentRoomAnchor);
-        private Vector3? manualOrigin;
+        private readonly Vector3[] manualCorners = new Vector3[4];
+        private static readonly string[] ManualCornerNames = { "蓝左", "蓝右", "红右", "红左" };
+        private const string ManualFloorPrompt = "先把右手柄轻放在真实地面上，短按右手 A 记录地面高度";
+        private const float ControllerRestHeight = 0.04f;
+        private float? manualFloorHeight;
+        private int manualCornerCount;
+        internal Vector2 MeasuredCourtSize { get; private set; }
         private bool manualButtonHeld = true;
+        private double? manualButtonPressedAt;
 
         internal static bool IsManualAnchor(string anchorId) =>
             anchorId != null && anchorId.StartsWith("manual:", System.StringComparison.Ordinal);
@@ -184,8 +191,11 @@ namespace PicoArena
             currentRoomAnchor = anchorId ?? "";
             if ((wasManual || IsManualRoomAlignment) && previousAnchor != currentRoomAnchor)
             {
-                manualOrigin = null;
+                manualCornerCount = 0;
+                manualFloorHeight = null;
+                MeasuredCourtSize = Vector2.zero;
                 manualButtonHeld = true;
+                manualButtonPressedAt = null;
                 SharedAnchorLocated = false;
                 AnchorLocated = false;
                 PublishedAnchorId = "";
@@ -205,7 +215,7 @@ namespace PicoArena
                 if (lbeOriginMode)
                     ClearLbeAlignment();
                 if (string.IsNullOrEmpty(SharedAnchorStatus))
-                    SharedAnchorStatus = "用右手柄指向红蓝分界线中央的 A 点，点按右 A";
+                    SharedAnchorStatus = ManualFloorPrompt;
                 return;
             }
 
@@ -950,49 +960,85 @@ namespace PicoArena
         private void PollManualRoomAlignment()
         {
             InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            bool pressed = right.TryGetFeatureValue(CommonUsages.primaryButton, out bool value) && value;
-            bool pressedNow = pressed && !manualButtonHeld;
-            manualButtonHeld = pressed;
-            if (!pressedNow || IsCombatActive || !Application.isFocused || !mainCam || !mainCam.transform.parent)
+            if (IsCombatActive || !Application.isFocused || !mainCam || !mainCam.transform.parent ||
+                !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed))
+            {
+                manualButtonHeld = true;
+                manualButtonPressedAt = null;
                 return;
+            }
+
+            double now = Time.unscaledTimeAsDouble;
+            if (pressed && !manualButtonHeld)
+                manualButtonPressedAt = now;
+            manualButtonHeld = pressed;
+
+            if (!manualButtonPressedAt.HasValue)
+                return;
+            bool longPress = now - manualButtonPressedAt.Value >= HoldDeployTracker.InitialHoldSeconds;
+            if (pressed && !longPress)
+                return;
+            manualButtonPressedAt = null;
+
+            if (longPress)
+            {
+                NotifyDomainAligned();
+                return;
+            }
+
             if (!right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked
                 || !right.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position)
                 || !right.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
                 return;
 
             Transform trackingSpace = mainCam.transform.parent;
-            var ray = new Ray(trackingSpace.TransformPoint(position),
-                trackingSpace.TransformDirection(rotation * Vector3.forward));
-            var floor = new Plane(Vector3.up, Vector3.zero);
+            Vector3 controllerPosition = trackingSpace.TransformPoint(position);
+            if (manualCornerCount == manualCorners.Length)
+            {
+                manualCornerCount = 0;
+                manualFloorHeight = null;
+                MeasuredCourtSize = Vector2.zero;
+                SharedAnchorLocated = false;
+                SharedAnchorStatus = ManualFloorPrompt;
+                return;
+            }
+
+            if (!manualFloorHeight.HasValue)
+            {
+                manualFloorHeight = controllerPosition.y - ControllerRestHeight;
+                SharedAnchorStatus = "地面高度已记录 · 站在蓝方朝向红方，指向蓝左角（1/4），短按右手 A";
+                Debug.Log($"[PicoArena] Manual floor height recorded: {manualFloorHeight.Value:F3} m.");
+                return;
+            }
+
+            var ray = new Ray(controllerPosition, trackingSpace.TransformDirection(rotation * Vector3.forward));
+            var floor = new Plane(Vector3.up, Vector3.up * manualFloorHeight.Value);
             if (ray.direction.y >= -0.1f || !floor.Raycast(ray, out float distance) || distance > 12f)
             {
-                SharedAnchorStatus = "请将右手柄向下指向地面标记，再点按右 A";
-                return;
-            }
-            Vector3 point = ray.GetPoint(distance);
-            if (!manualOrigin.HasValue || SharedAnchorLocated)
-            {
-                manualOrigin = point;
-                SharedAnchorLocated = false;
-                SharedAnchorStatus = "A 点已记录，请指向朝红方的地面 B 点，再点按右 A";
+                SharedAnchorStatus = $"请向下指向{ManualCornerNames[manualCornerCount]}角（{manualCornerCount + 1}/4），再短按右手 A";
                 return;
             }
 
-            Vector3 forward = Vector3.ProjectOnPlane(point - manualOrigin.Value, Vector3.up);
-            if (forward.sqrMagnitude < 0.25f)
+            manualCorners[manualCornerCount++] = ray.GetPoint(distance);
+            if (manualCornerCount < manualCorners.Length)
             {
-                SharedAnchorStatus = "B 点离 A 点太近，请选至少相距 0.5 米的正向点";
+                SharedAnchorStatus = $"指向{ManualCornerNames[manualCornerCount]}角（{manualCornerCount + 1}/4），短按右手 A";
                 return;
             }
 
-            Quaternion arenaRotation = Quaternion.LookRotation(forward, Vector3.up);
-            // The physical A point marks the court midline, expressed at +Z in arena coordinates.
-            Vector3 arenaOrigin = manualOrigin.Value - arenaRotation * (Vector3.forward * ArenaSpace.CourtMidline);
-            SetTrackedArenaPose(arenaOrigin, arenaRotation);
+            if (!ArenaSpace.TryFitCourt(manualCorners, out var court, out Vector2 size))
+            {
+                manualCornerCount = 0;
+                SharedAnchorStatus = "四角未组成有效矩形 · 面向红方，从蓝左角重新短按右手 A";
+                return;
+            }
+
+            MeasuredCourtSize = size;
+            SetTrackedArenaPose(court.position, court.rotation);
             SharedAnchorLocated = true;
-            SharedAnchorStatus = "双点已对齐，请核对地面中线；点按右 A 可重测";
+            SharedAnchorStatus = $"四角已采集 · {size.x:F2} × {size.y:F2} 米 · 短按右手 A 重测地面和四角";
             NotifyDomainAligned();
-            Debug.Log("[PicoArena] Manual room alignment locked.");
+            Debug.Log($"[PicoArena] Four-corner court aligned: {size.x:F2} x {size.y:F2} m.");
         }
 
         private void UpdateIdlePreviewPose()

@@ -1015,7 +1015,7 @@
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
               <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
               <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
-              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄双点校准</button>
+              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄四点校准</button>
               <button class="btn btn-xs" id="btnRestartManual" type="button" hidden>全员重新校准…</button>
             </div>
           </section>
@@ -3436,12 +3436,14 @@
       if (b) b.disabled = !hasRoom;
     }
     const snap = hasRoom && roomState?.code === activeCode ? roomState : null;
-    const canBegin = snap?.state === "WAITING" || snap?.state === "SUMMARY";
+    const needsRescan = snap?.state === "SUMMARY" && snap.anchorId?.startsWith("manual:");
+    const canBegin = snap?.state === "WAITING" || (snap?.state === "SUMMARY" && !needsRescan);
     const start = $("btnStartMatch");
     start.disabled = !canBegin || !snap.canStart || start.dataset.busy === "true";
     const hint = $("startReadiness");
     const pending = canBegin && !snap.canStart;
-    hint.hidden = !pending;
+    hint.hidden = !pending && !needsRescan;
+    if (needsRescan) hint.textContent = "下一局请先重置比赛，再由全员重新采集场地四角";
     if (pending) {
       const missing = snap.players.filter(p => p.device === "PICO" && !p.isBot && !p.located);
       hint.textContent = missing.length
@@ -3453,7 +3455,7 @@
     const manual = snap?.anchorId?.startsWith("manual:");
     const enable = $("btnSetManualAlignment");
     enable.disabled = snap?.state !== "WAITING" || manual || enable.dataset.busy === "true";
-    enable.textContent = manual ? "手柄双点校准已启用" : "启用手柄双点校准";
+    enable.textContent = manual ? "手柄四点校准已启用" : "启用手柄四点校准";
     const restart = $("btnRestartManual");
     restart.hidden = !manual || snap.state !== "WAITING";
     restart.disabled = restart.hidden || restart.dataset.busy === "true";
@@ -4743,7 +4745,9 @@
       tag.textContent = "大空间直连 (LBE)";
     } else if (isManual) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
-      tag.textContent = "手柄双点校准";
+      tag.textContent = roomState.courtWidth > 0
+        ? `四点场地 · ${roomState.courtWidth.toFixed(2)} × ${roomState.courtLength.toFixed(2)} 米`
+        : "四点场地 · 等待采集";
     } else if (markerMatch) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
       tag.textContent = `离线标定码 #${markerMatch[1]}`;
@@ -4759,8 +4763,8 @@
       anchorEl.textContent = "企业版大空间原点 (0,0,0) · 免码/跳过长按A";
       anchorEl.title = "PICO 4 Ultra Enterprise 大空间共享地图直连模式 (lbe:origin)";
     } else if (isManual) {
-      anchorEl.textContent = "右手柄依次指向 A 点（红蓝分界线中央）和 B 点（朝红方，距 A 至少 0.5 米），每次点按右 A";
-      anchorEl.title = "手柄双点校准";
+      anchorEl.textContent = "先将右手柄轻放真实地面，短按 A 记录高度；再按蓝左、蓝右、红右、红左顺序指向四角，每步短按 A。长按 0.8 秒将菜单移到正前方";
+      anchorEl.title = "手柄四点校准";
     } else if (markerMatch) {
       anchorEl.textContent = `离线标定码 #${markerMatch[1]} (免外网)`;
       anchorEl.title = `PICO Enterprise 离线 ArUco 标定码 (${anchorId})`;
@@ -5232,6 +5236,7 @@
     try {
       const created = await api("POST", "/api/rooms", {
         code: custom || undefined,
+        calibration: "fourCorners",
         rules: readRuleInputs(),
       });
       $("customCodeInput").value = "";
@@ -5270,7 +5275,7 @@
     if (restarting && !snap.anchorId.startsWith("manual:")) return;
     if (restarting || (snap.anchorId && changesAnchor)) {
       const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
-      const effect = restarting ? "每位选手都要重新确认 A、B 两点" : "当前校准将被替换，选手需要重新对齐";
+      const effect = restarting ? "每位选手都要重新确认蓝左、蓝右、红右、红左四角" : "当前校准将被替换，选手需要重新对齐";
       if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。${effect}。确定继续？`)) return;
     }
     try {
@@ -5285,7 +5290,7 @@
   }
 
   $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), () =>
-    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄双点校准已启用")));
+    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄四点校准已启用")));
   $("btnRestartManual").addEventListener("click", () => withBusy($("btnRestartManual"), () =>
     changeRoomCalibration({ mode: "restartManual" }, true, "已开始全员重新校准")));
   $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), () =>
@@ -6003,40 +6008,31 @@
   }
 
   function drawArenaCourt(c, cam, nowSec) {
-    // Blue half-court tint (Z: -3.0 .. 1.55)
-    drawPoly3D(
-      c, cam,
-      [[-3.55, 0, -3.0], [3.55, 0, -3.0], [3.55, 0, 1.55], [-3.55, 0, 1.55]],
-      "rgba(0, 232, 198, 0.075)",
-      null
-    );
-    // Red half-court tint (Z: 1.55 .. 5.5)
-    drawPoly3D(
-      c, cam,
-      [[-3.55, 0, 1.55], [3.55, 0, 1.55], [3.55, 0, 5.5], [-3.55, 0, 5.5]],
-      "rgba(255, 74, 38, 0.075)",
-      null
-    );
+    const mid = 1.55;
+    const calibrated = roomState?.courtWidth > 0 && roomState?.courtLength > 0;
+    const width = calibrated ? roomState.courtWidth / 2 : 3.55;
+    const near = calibrated ? mid - roomState.courtLength / 2 : -3.0;
+    const far = calibrated ? mid + roomState.courtLength / 2 : 5.5;
+    drawPoly3D(c, cam, [[-width, 0, near], [width, 0, near], [width, 0, mid], [-width, 0, mid]],
+      "rgba(0, 232, 198, 0.075)", null);
+    drawPoly3D(c, cam, [[-width, 0, mid], [width, 0, mid], [width, 0, far], [-width, 0, far]],
+      "rgba(255, 74, 38, 0.075)", null);
+    const gridTint = "rgba(0, 232, 198, 0.14)";
+    for (let x = Math.ceil(-width); x <= width; x++)
+      drawLine3D(c, cam, [x, 0, near], [x, 0, far], gridTint, 1);
+    for (let z = Math.ceil(near); z <= far; z++)
+      drawLine3D(c, cam, [-width, 0, z], [width, 0, z], gridTint, 1);
 
-    // Floor Grid (matches Unity PracticeStage.CreateRoom X in [-4..4], Z in [-3..5])
-    for (let x = -4; x <= 4; x++) {
-      const col = Math.abs(x) === 4 ? "rgba(0, 232, 198, 0.20)" : "rgba(0, 232, 198, 0.14)";
-      drawLine3D(c, cam, [x, 0, -3.0], [x, 0, 5.5], col, 1);
-    }
-    for (let z = -3; z <= 5; z++) {
-      drawLine3D(c, cam, [-4.0, 0, z], [4.0, 0, z], "rgba(0, 232, 198, 0.14)", 1);
-    }
-
-    // Glowing HADO Sidelines & Endlines
-    drawLine3D(c, cam, [-3.55, 0.02, -3.0], [-3.55, 0.02, 5.5], "rgba(0, 232, 198, 0.85)", 2.2);
-    drawLine3D(c, cam, [3.55, 0.02, -3.0], [3.55, 0.02, 5.5], "rgba(0, 232, 198, 0.85)", 2.2);
-    drawLine3D(c, cam, [-3.55, 0.02, -3.0], [3.55, 0.02, -3.0], "rgba(0, 232, 198, 0.85)", 2.2);
-    drawLine3D(c, cam, [-3.55, 0.02, 5.5], [3.55, 0.02, 5.5], "rgba(255, 74, 38, 0.85)", 2.2);
-
-    // Neon Center Divider Strip (Z = 1.55)
+    const blue = "rgba(0, 232, 198, 0.85)";
+    const red = "rgba(255, 74, 38, 0.85)";
+    for (const x of [-width, width])
+      drawLine3D(c, cam, [x, 0.02, near], [x, 0.02, far], blue, 2.2);
+    drawLine3D(c, cam, [-width, 0.02, near], [width, 0.02, near], blue, 2.2);
+    drawLine3D(c, cam, [-width, 0.02, far], [width, 0.02, far], red, 2.2);
     const pulse = 0.75 + 0.25 * Math.sin(nowSec * 3.8);
-    drawLine3D(c, cam, [-3.6, 0.03, 1.55], [3.6, 0.03, 1.55], `rgba(0, 232, 198, ${pulse.toFixed(2)})`, 3.2);
+    drawLine3D(c, cam, [-width, 0.03, mid], [width, 0.03, mid], `rgba(0, 232, 198, ${pulse.toFixed(2)})`, 3.2);
 
+    if (calibrated) return;
     // Keep the near sideline clear in the fixed broadcast shot.
     for (const side of cam.isBroadcast ? [1] : [-1, 1]) {
       const wx = side * 4.15;
@@ -6737,6 +6733,7 @@ precision highp int;
 in vec3 vWorld;
 uniform vec3 uCamPos;
 uniform float uTime;
+uniform vec3 uCourtBounds;
 uniform int uLightCount;
 uniform vec4 uLightPos[12];
 uniform vec4 uLightCol[12];
@@ -6751,13 +6748,16 @@ float gridLine(vec2 coord, float widthPx) {
 void main() {
   float x = vWorld.x;
   float z = vWorld.z;
+  float halfWidth = uCourtBounds.x;
+  float nearEdge = uCourtBounds.y;
+  float farEdge = uCourtBounds.z;
   vec3 V = normalize(uCamPos - vWorld);
   float ndotv = clamp(V.y, 0.0, 1.0);
   float fresnel = pow(1.0 - ndotv, 3.2);
 
   // Court region & soft outer apron
-  float inCourtX = smoothstep(4.25, 3.55, abs(x));
-  float inCourtZ = smoothstep(-3.75, -3.0, z) * smoothstep(6.25, 5.5, z);
+  float inCourtX = (1.0 - smoothstep(halfWidth, halfWidth + .70, abs(x)));
+  float inCourtZ = smoothstep(nearEdge - .75, nearEdge, z) * (1.0 - smoothstep(farEdge, farEdge + .75, z));
   float inCourt = inCourtX * inCourtZ;
   float apronFade = smoothstep(6.4, 4.4, abs(x)) * smoothstep(-5.0, -3.3, z) * smoothstep(7.5, 5.8, z);
 
@@ -6767,20 +6767,20 @@ void main() {
   vec3 base = vec3(.0627,.0745,.1020) * mix(.37,1.0,inCourt);
   float sideT = smoothstep(-.12,.12,z - 1.55);
   vec3 team = mix(blue,red,sideT);
-  float courtMask = step(abs(x),3.55)*step(-3.0,z)*step(z,5.5);
+  float courtMask = step(abs(x),halfWidth)*step(nearEdge,z)*step(z,farEdge);
   base += team * (.034 + .035 * fresnel) * courtMask;
 
   // Sparse cuts read as angled deck panels under the players.
   float facet = gridLine(vec2((z - 1.55 - abs(x)*.325)*.62,x*.42),.78);
   base += ceramic * facet * .078 * apronFade;
   float bw = .043;
-  float sideLine = (1.0 - smoothstep(0.0,bw,abs(abs(x)-3.55))) * step(-3.0,z) * step(z,5.5);
-  float blueEnd = (1.0 - smoothstep(0.0,bw,abs(z+3.0))) * step(abs(x),3.55);
-  float redEnd = (1.0 - smoothstep(0.0,bw,abs(z-5.5))) * step(abs(x),3.55);
+  float sideLine = (1.0 - smoothstep(0.0,bw,abs(abs(x)-halfWidth))) * step(nearEdge,z) * step(z,farEdge);
+  float blueEnd = (1.0 - smoothstep(0.0,bw,abs(z-nearEdge))) * step(abs(x),halfWidth);
+  float redEnd = (1.0 - smoothstep(0.0,bw,abs(z-farEdge))) * step(abs(x),halfWidth);
   base += team*sideLine*.67 + blue*blueEnd*.85 + red*redEnd*.85;
 
   float midDist = abs(z-1.55);
-  float middle = (1.0-smoothstep(0.0,.031,midDist))*step(abs(x),3.55);
+  float middle = (1.0-smoothstep(0.0,.031,midDist))*step(abs(x),halfWidth);
   float arrow = (1.0-smoothstep(.018,.044,abs(abs(z-1.55)-abs(x)*.404-.29))) * step(abs(x),.80);
   base += ceramic * (middle*.52 + arrow*(.39+.13*sin(uTime*2.4)));
 
@@ -7052,7 +7052,7 @@ void main() {
     }
 
     const skyU = getUniforms(skyProg, ["uCamRight", "uCamUp", "uCamFwd", "uTanHalf", "uTime"]);
-    const floorU = getUniforms(floorProg, ["uVP", "uCamPos", "uTime", "uLightCount", "uLightPos", "uLightCol"]);
+    const floorU = getUniforms(floorProg, ["uVP", "uCamPos", "uTime", "uCourtBounds", "uLightCount", "uLightPos", "uLightCol"]);
     const pbrU = getUniforms(pbrProg, [
       "uVP", "uModel", "uNormalMat", "uCamPos", "uBaseColor", "uEmissive", "uRimColor",
       "uMetallic", "uRoughness", "uHitFlash", "uAlpha", "uLightCount", "uLightPos", "uLightCol",
@@ -7711,6 +7711,9 @@ void main() {
         gl.uniformMatrix4fv(floorU.uVP, false, vpMat);
         gl.uniform3fv(floorU.uCamPos, cam.pos);
         gl.uniform1f(floorU.uTime, nowSec);
+        const width = roomState?.courtWidth || 0, length = roomState?.courtLength || 0;
+        gl.uniform3f(floorU.uCourtBounds, width ? width / 2 : 3.55,
+          length ? 1.55 - length / 2 : -3, length ? 1.55 + length / 2 : 5.5);
         gl.uniform1i(floorU.uLightCount, activeLightCount);
         gl.uniform4fv(floorU.uLightPos, lightPosArr);
         gl.uniform4fv(floorU.uLightCol, lightColArr);
@@ -7730,7 +7733,7 @@ void main() {
       gl.uniform4fv(pbrU.uLightPos, lightPosArr);
       gl.uniform4fv(pbrU.uLightCol, lightColArr);
 
-      if (!overlay) drawStadiumArchitecture(cam, nowSec);
+      if (!overlay && !roomState?.courtWidth) drawStadiumArchitecture(cam, nowSec);
 
       const playerExtras = [];
       const deadPlayers = [];

@@ -12,8 +12,50 @@ namespace PicoArena
         internal static Pose ApplyLocalAdjustment(Pose anchor, Vector3 translation, float yaw) =>
             new Pose(anchor.position + anchor.rotation * translation, anchor.rotation * Quaternion.Euler(0f, yaw, 0f));
 
-        internal static bool InOnlineOrbBounds(Vector3 point) =>
-            Mathf.Abs(point.x) <= 4.6f && point.y >= 0.05f && point.y <= 4.2f && point.z >= -3.6f && point.z <= 5.8f;
+        internal const float CourtSizeTolerance = 0.30f;
+
+        internal static bool TryFitCourt(Vector3[] corners, out Pose pose, out Vector2 size)
+        {
+            pose = default;
+            size = default;
+            if (corners == null || corners.Length != 4)
+                return false;
+
+            Vector3 blue = (corners[0] + corners[1]) * 0.5f;
+            Vector3 red = (corners[2] + corners[3]) * 0.5f;
+            Vector3 forward = Vector3.ProjectOnPlane(red - blue, Vector3.up);
+            float length = forward.magnitude;
+            if (!IsFinite(length) || length < 3f || length > 20f)
+                return false;
+
+            Quaternion rotation = Quaternion.LookRotation(forward, Vector3.up);
+            Vector3 right = rotation * Vector3.right;
+            float width = Vector3.Dot((corners[1] - corners[0] + corners[2] - corners[3]) * 0.5f, right);
+            if (!IsFinite(width) || width < 2f || width > 20f)
+                return false;
+
+            Vector3 center = (blue + red) * 0.5f;
+            for (int i = 0; i < corners.Length; i++)
+            {
+                float x = (i == 1 || i == 2 ? 1f : -1f) * width * 0.5f;
+                float z = (i >= 2 ? 1f : -1f) * length * 0.5f;
+                Vector3 error = corners[i] - (center + rotation * new Vector3(x, 0f, z));
+                if (!IsFinite(error) || error.sqrMagnitude > CourtSizeTolerance * CourtSizeTolerance)
+                    return false;
+            }
+
+            size = new Vector2(width, length);
+            pose = new Pose(center - rotation * (Vector3.forward * CourtMidline), rotation);
+            return true;
+        }
+
+        internal static bool InOnlineOrbBounds(Vector3 point, Vector2 size = default) =>
+            point.y >= 0.05f && point.y <= 4.2f && (size.x > 0f
+                ? Mathf.Abs(point.x) <= size.x * 0.5f && Mathf.Abs(point.z - CourtMidline) <= size.y * 0.5f
+                : Mathf.Abs(point.x) <= 4.6f && point.z >= -3.6f && point.z <= 5.8f);
+
+        internal static bool OutsideCourt(Vector3 point, Vector2 size) =>
+            size.x > 0f && (Mathf.Abs(point.x) > size.x * 0.5f || Mathf.Abs(point.z - CourtMidline) > size.y * 0.5f);
 
         internal static Quaternion HorizontalViewRotation(Quaternion rotation, Quaternion fallback)
         {
@@ -24,16 +66,19 @@ namespace PicoArena
 
         internal static bool InOpposingHalf(float z, bool red) => red ? z < CourtMidline : z > CourtMidline;
 
-        internal static void NearestSafetyEdge(Vector3 head, out Vector3 edge, out Vector3 along, out float distance)
+        internal static void NearestSafetyEdge(Vector3 head, out Vector3 edge, out Vector3 along, out float distance, Vector2 size = default)
         {
             head.y = 0f;
-            const float w = SafetyHalfWidth, cut = 0.22f;
-            float near = SafetyNearZ, far = SafetyFarZ;
+            float w = size.x > 0f ? size.x * 0.5f : SafetyHalfWidth;
+            float near = size.y > 0f ? CourtMidline - size.y * 0.5f : SafetyNearZ;
+            float far = size.y > 0f ? CourtMidline + size.y * 0.5f : SafetyFarZ;
+            float cut = size.x > 0f ? 0f : 0.22f;
             Vector3 bestPoint = Vector3.zero, bestAlong = Vector3.right;
             float bestDistanceSq = float.PositiveInfinity;
             void Consider(float ax, float az, float bx, float bz)
             {
                 Vector3 a = new Vector3(ax, 0f, az), segment = new Vector3(bx - ax, 0f, bz - az);
+                if (segment.sqrMagnitude < 0.0001f) return;
                 Vector3 point = a + segment * Mathf.Clamp01(Vector3.Dot(head - a, segment) / segment.sqrMagnitude);
                 float sq = (point - head).sqrMagnitude;
                 if (sq >= bestDistanceSq)

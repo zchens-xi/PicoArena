@@ -110,7 +110,7 @@ class UdpTestClient:
             body["team"] = team
         self.send_ctrl(srv.MSG_SWITCH_TEAM, body)
 
-    def tracking(self, anchor: str, located: bool, publish: bool = False) -> None:
+    def tracking(self, anchor: str, located: bool, publish: bool = False, **measurement) -> None:
         self.send_ctrl(
             srv.MSG_TRACKING,
             {
@@ -118,6 +118,7 @@ class UdpTestClient:
                 "anchorId": anchor,
                 "located": located,
                 "publish": publish,
+                **measurement,
             },
         )
 
@@ -3142,7 +3143,7 @@ class TestArenaServerV2(unittest.TestCase):
             mtx_srv.stop()
 
     # 57. Offline Enterprise ArUco Marker Anchor (marker:<id>) + Printable Board Route
-    def test_manual_alignment_requires_both_headsets_to_confirm_current_revision(self) -> None:
+    def test_four_corners_require_matching_dimensions_and_current_revision(self) -> None:
         code = "7625"
         base = f"/api/rooms/{code}"
         self.assertEqual(self.http_req("POST", "/api/rooms", {"code": code})[0], 201)
@@ -3156,8 +3157,18 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(status, 200)
         first = json.loads(raw)["anchorId"]
         self.assertTrue(first.startswith("manual:"))
-        blue.tracking(first, True, publish=False)
-        red.tracking(first, True, publish=False)
+        blue.tracking(first, True)
+        blue.list_rooms()
+        blue.recv_json(srv.MSG_ROOM_LIST)
+        self.assertFalse(self.wait_state(code, lambda s: len(s["players"]) == 2)["canStart"])
+        measured = {"courtWidth": 4.2, "courtLength": 6.1}
+        blue.tracking(first, True, **measured)
+        self.wait_state(code, lambda s: s["courtWidth"] == 4.2)
+        red.tracking(first, True, courtWidth=5.0, courtLength=6.1)
+        red.list_rooms()
+        red.recv_json(srv.MSG_ROOM_LIST)
+        self.assertFalse(self.wait_state(code, lambda s: s["courtWidth"] == 4.2)["canStart"])
+        red.tracking(first, True, **measured)
         self.wait_state(code, lambda s: s["canStart"])
         status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "manual"})
         self.assertEqual(status, 200)
@@ -3173,14 +3184,21 @@ class TestArenaServerV2(unittest.TestCase):
         current = json.loads(raw)["anchorId"]
         self.assertNotEqual(current, first)
 
-        blue.tracking(current, True, publish=False)
-        red.tracking(first, True, publish=False)
+        blue.tracking(current, True, **measured)
+        red.tracking(first, True, **measured)
         waiting = self.wait_state(code, lambda s: any(p["located"] for p in s["players"]))
         self.assertFalse(waiting["canStart"])
         self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
-        red.tracking(current, True, publish=False)
+        red.tracking(current, True, **measured)
         self.wait_state(code, lambda s: s["canStart"])
         self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 200)
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
+        status, _, raw = self.http_req("POST", base + "/reset", {})
+        self.assertEqual(status, 200)
+        following = json.loads(raw)
+        self.assertNotEqual(following["anchorId"], current)
+        self.assertEqual(following["courtWidth"], 0)
+        self.assertFalse(following["canStart"])
 
     def test_offline_marker_anchor_and_printable_board(self) -> None:
         st_b, hdrs_b, body_b = self.http_req_raw("GET", "/marker-print")

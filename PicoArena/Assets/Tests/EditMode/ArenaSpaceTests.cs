@@ -6,6 +6,31 @@ namespace PicoArena.Tests.EditMode
     public sealed class ArenaSpaceTests
     {
         [Test]
+        public void FourCornersFitMeasuredCourtWithBlueToRedHeading()
+        {
+            Vector3 center = new Vector3(2f, -0.82f, 3f);
+            Quaternion rotation = Quaternion.Euler(0f, 37f, 0f);
+            var corners = new[]
+            {
+                center + rotation * new Vector3(-2f, 0f, -3f),
+                center + rotation * new Vector3(2f, 0f, -3f),
+                center + rotation * new Vector3(2f, 0f, 3f),
+                center + rotation * new Vector3(-2f, 0f, 3f)
+            };
+            Assert.IsTrue(ArenaSpace.TryFitCourt(corners, out Pose pose, out Vector2 size));
+            Assert.That(size.x, Is.EqualTo(4f).Within(0.001f));
+            Assert.That(size.y, Is.EqualTo(6f).Within(0.001f));
+            Assert.That(Quaternion.Angle(pose.rotation, rotation), Is.LessThan(0.05f));
+            Assert.That(pose.position.y, Is.EqualTo(center.y).Within(0.001f));
+            Assert.That(Vector3.Distance(pose.position + pose.rotation * Vector3.forward * ArenaSpace.CourtMidline, center),
+                Is.LessThan(0.001f));
+            Assert.IsFalse(ArenaSpace.OutsideCourt(new Vector3(1.95f, 0f, ArenaSpace.CourtMidline), size));
+            Assert.IsTrue(ArenaSpace.OutsideCourt(new Vector3(2.05f, 0f, ArenaSpace.CourtMidline), size));
+            (corners[2], corners[3]) = (corners[3], corners[2]);
+            Assert.IsFalse(ArenaSpace.TryFitCourt(corners, out _, out _));
+        }
+
+        [Test]
         public void HorizontalViewRotation_KeepsTheReportedOpposingHeadYaw()
         {
             Quaternion red = Quaternion.Euler(37f, 180f, 7f);

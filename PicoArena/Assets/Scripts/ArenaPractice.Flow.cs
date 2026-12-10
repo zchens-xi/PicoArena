@@ -73,7 +73,6 @@ namespace PicoArena
         private TextMesh roomWaitRedRoster;
         private Transform roomAnchorButton;
         private GameObject alignmentTarget;
-        private GameObject manualCenterline;
 
         private Transform summaryRoot;
         private Transform summaryButtonsRoot;
@@ -116,7 +115,6 @@ namespace PicoArena
             if (roomBrowseRoot) roomBrowseRoot.gameObject.SetActive(false);
             if (roomWaitRoot) roomWaitRoot.gameObject.SetActive(false);
             if (alignmentTarget) alignmentTarget.SetActive(false);
-            if (manualCenterline) manualCenterline.SetActive(false);
             if (directorPanelRoot) directorPanelRoot.gameObject.SetActive(false);
             if (summaryRoot) summaryRoot.gameObject.SetActive(false);
             if (crewReceipt) crewReceipt.gameObject.SetActive(false);
@@ -1326,13 +1324,6 @@ namespace PicoArena
                 if (roomAnchorButton.gameObject.activeSelf != showAnchorBtn)
                     roomAnchorButton.gameObject.SetActive(showAnchorBtn);
             }
-            bool showCenterline = !isDesktop && isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
-            if (showCenterline && !manualCenterline)
-                manualCenterline = stage.Shape(stage.Root, PrimitiveType.Cube, new Vector3(0f, 0.018f, ArenaSpace.CourtMidline),
-                    new Vector3(ArenaSpace.SafetyHalfWidth * 2f, 0.02f, 0.045f), stage.VrAccent);
-            if (manualCenterline)
-                manualCenterline.SetActive(showCenterline);
-
             string anchorStatus;
             Color rulesColor = PracticeStage.Amber;
             if (!string.IsNullOrEmpty(lanSync.RoomError))
@@ -1360,8 +1351,16 @@ namespace PicoArena
             }
             else if (isManual)
             {
-                anchorStatus = probe.SharedAnchorStatus;
-                rulesColor = probe.SharedAnchorLocated ? PracticeStage.Cyan : PracticeStage.Gold;
+                Vector2 measured = probe.MeasuredCourtSize;
+                RoomPlayerDto self = System.Array.Find(r.players ?? System.Array.Empty<RoomPlayerDto>(), p => p != null && p.id == lanSync.LocalId);
+                bool mismatch = probe.SharedAnchorLocated && r.courtWidth > 0f &&
+                    (Mathf.Abs(measured.x - r.courtWidth) > ArenaSpace.CourtSizeTolerance
+                    || Mathf.Abs(measured.y - r.courtLength) > ArenaSpace.CourtSizeTolerance);
+                anchorStatus = mismatch ? "四角尺寸与房间不符 · 短按右手 A 重新测量同一组角标"
+                    : self != null && self.located && probe.SharedAnchorLocated
+                        ? $"四点定位完成 · {r.courtWidth:F2} × {r.courtLength:F2} 米 · 等待开赛"
+                        : probe.SharedAnchorStatus;
+                rulesColor = self != null && self.located && !mismatch ? PracticeStage.Cyan : PracticeStage.Gold;
             }
             else if (probe.SharedAnchorLocated)
             {
