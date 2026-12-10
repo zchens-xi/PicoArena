@@ -71,7 +71,6 @@ namespace PicoArena
         private TextMesh roomWaitRules;
         private TextMesh roomWaitBlueRoster;
         private TextMesh roomWaitRedRoster;
-        private Transform roomAnchorButton;
         private GameObject alignmentTarget;
 
         private Transform summaryRoot;
@@ -1258,21 +1257,6 @@ namespace PicoArena
                 AddSpatialButton(roomWaitRoot, "扫场 / 结束扫场", new Vector3(-1.05f, 0.34f, 2.42f), 0.24f,
                     PracticeStage.Cyan, ToggleSidelineRoomScan);
 #endif
-                SpatialButton anchorBtn = CreateSpatialButton(roomWaitRoot, "重扫离线标定码", new Vector3(0f, 0.34f, 2.42f), 0.24f,
-                    PracticeStage.Cyan, () =>
-                    {
-                        string curAnchor = lanSync?.CurrentRoom?.anchorId ?? "";
-                        int targetId = ArenaMarkerAligner.TryParseMarkerAnchorId(curAnchor, out int parsed) ? parsed : -1;
-                        probe.RescanOfflineMarker(targetId);
-                        ShowCallout(
-                            targetId >= 0
-                                ? $"请看向实体标定码 #{targetId} 完成离线对齐..."
-                                : "请看向地面/墙面 ArUco 标定码完成离线对齐...",
-                            PracticeStage.Cyan, 2.8f);
-                        RefreshOnlineRoomWaitUI();
-                    });
-                spatialButtons.Add(anchorBtn);
-                roomAnchorButton = anchorBtn.Body;
             }
         }
 
@@ -1317,12 +1301,6 @@ namespace PicoArena
                 bool showAlign = !isDesktop && !isManual && flowState == FlowState.OnlineRoomWait && probe.SharedAnchorLocated;
                 if (alignmentTarget.activeSelf != showAlign)
                     alignmentTarget.SetActive(showAlign);
-            }
-            if (roomAnchorButton)
-            {
-                bool showAnchorBtn = !isDesktop && !isLbeOrigin && !isManual;
-                if (roomAnchorButton.gameObject.activeSelf != showAnchorBtn)
-                    roomAnchorButton.gameObject.SetActive(showAnchorBtn);
             }
             string anchorStatus;
             Color rulesColor = PracticeStage.Amber;

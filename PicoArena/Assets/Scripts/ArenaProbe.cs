@@ -981,10 +981,7 @@ namespace PicoArena
             manualButtonPressedAt = null;
 
             if (longPress)
-            {
-                NotifyDomainAligned();
                 return;
-            }
 
             if (!right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked
                 || !right.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position)
