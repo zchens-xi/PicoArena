@@ -20,6 +20,7 @@ namespace PicoArena
         private static bool binding;
         private static bool isBound;
         private static int refCount;
+        private static bool roomSleepTimeoutChecked;
 #endif
 
         internal static bool IsBound
@@ -32,6 +33,32 @@ namespace PicoArena
                 return false;
 #endif
             }
+        }
+
+        internal static void ExtendRoomSleepTimeout()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!isBound || roomSleepTimeoutChecked)
+                return;
+
+            roomSleepTimeoutChecked = true;
+            const SleepDelayTimeEnum minimum = SleepDelayTimeEnum.SIX_HUNDRED;
+            try
+            {
+                if (PXR_Enterprise.GetSleepDelay() >= minimum)
+                    return;
+
+                int result = PXR_Enterprise.SetSystemAutoSleepTime(minimum);
+                if (result != 0)
+                    Debug.LogWarning($"[PicoArena][Enterprise] Could not extend system sleep timeout ({result}).");
+                else
+                    Debug.Log("[PicoArena][Enterprise] System sleep timeout set to 10 minutes.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[PicoArena][Enterprise] System sleep timeout unavailable: {ex.Message}");
+            }
+#endif
         }
 
         internal static void Acquire(Action<bool> onBoundChanged)

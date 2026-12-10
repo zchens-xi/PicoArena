@@ -690,6 +690,7 @@ namespace PicoArena
 
             if (!isDesktop && probe)
             {
+                PicoEnterpriseBridge.ExtendRoomSleepTimeout();
                 probe.SetRoomAnchor(room.anchorId);
                 RoomPlayerDto local = System.Array.Find(room.players ?? System.Array.Empty<RoomPlayerDto>(),
                     player => player != null && player.id == lanSync.LocalId);
