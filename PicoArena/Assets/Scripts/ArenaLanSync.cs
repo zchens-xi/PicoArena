@@ -911,7 +911,7 @@ namespace PicoArena
         internal void ClearRoomError() => RoomError = "";
 
         internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish,
-            Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = "")
+            Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = null, bool? headsetWorn = null)
         {
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
@@ -919,16 +919,16 @@ namespace PicoArena
                 $"\"anchorId\":\"{EscapeJson(anchorId ?? "")}\"," +
                 $"\"publish\":{(publish ? "true" : "false")}" +
                 (courtSize.x > 0f ? FormattableString.Invariant($",\"courtWidth\":{courtSize.x:F3},\"courtLength\":{courtSize.y:F3},\"offsetRevision\":{offsetRevision}") : "") +
-                (courtSize.x > 0f && !string.IsNullOrEmpty(courtSampleId)
-                    ? $",\"courtSampleId\":\"{EscapeJson(courtSampleId)}\"" : "") + "}";
+                (courtSampleId != null ? $",\"courtSampleId\":\"{EscapeJson(courtSampleId)}\"" : "") +
+                (headsetWorn.HasValue ? $",\"headsetWorn\":{(headsetWorn.Value ? "true" : "false")}" : "") + "}";
         }
 
         internal void SendTracking(float now, bool located, string anchorId, bool publish,
-            Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = "")
+            Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = null, bool? headsetWorn = null)
         {
             if (disposed || !InRoom || serverEndPoint == null)
                 return;
-            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize, offsetRevision, courtSampleId);
+            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize, offsetRevision, courtSampleId, headsetWorn);
             if (json != lastTrackingJson || now - lastTrackingSent >= 0.8f)
             {
                 lastTrackingSent = now;

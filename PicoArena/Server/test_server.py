@@ -3264,6 +3264,42 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(json.loads(raw)["players"][0]["offsetRevision"], 0)
         self.assertNotIn("courtCornerOffsets", json.loads(raw)["players"][0])
 
+    def test_calibrated_headset_removal_retains_seat_and_saved_sample(self) -> None:
+        code = "7622"
+        base = f"/api/rooms/{code}"
+        status, _, raw = self.http_req("POST", "/api/rooms", {"code": code, "calibration": "fourCorners"})
+        self.assertEqual(status, 201)
+        anchor = json.loads(raw)["anchorId"]
+        device = self.make_client("presence_blue", "PICO Blue")
+        device.join(code, team=0, requires_arena_alignment=True)
+        device.recv_json(srv.MSG_ROOM_STATE)
+        measured = {"courtWidth": 4.2, "courtLength": 6.1, "courtSampleId": "c" * 32}
+        device.tracking(anchor, True, headsetWorn=True, **measured)
+        self.wait_state(code, lambda s: s["canStart"])
+
+        device.tracking(anchor, True, headsetWorn=False, **measured)
+        paused = self.wait_state(code, lambda s: not s["canStart"])
+        self.assertFalse(paused["players"][0]["headsetWorn"])
+        self.assertFalse(paused["players"][0]["located"])
+        self.assertEqual(paused["players"][0]["courtSampleId"], measured["courtSampleId"])
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
+
+        with self.server.lock:
+            room = self.server.rooms[code]
+            player = next(iter(room.players.values()))
+            player.last_seen = time.monotonic() - srv.PLAYER_TIMEOUT_SEC - 1
+        retained = self.wait_state(code, lambda s: s["players"] and not s["players"][0]["online"])
+        self.assertEqual(retained["players"][0]["courtSampleId"], measured["courtSampleId"])
+
+        device.tracking(anchor, True, headsetWorn=True, **measured)
+        recovered = self.wait_state(code, lambda s: s["canStart"])
+        self.assertTrue(recovered["players"][0]["headsetWorn"])
+        self.assertEqual(recovered["players"][0]["courtSampleId"], measured["courtSampleId"])
+
+        device.tracking(anchor, False, headsetWorn=True, courtSampleId="")
+        cleared = self.wait_state(code, lambda s: not s["canStart"])
+        self.assertEqual(cleared["players"][0]["courtSampleId"], "")
+
     def test_manual_alignment_confirmation_follows_sample_and_revision(self) -> None:
         code = "7623"
         base = f"/api/rooms/{code}"

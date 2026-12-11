@@ -273,6 +273,12 @@ namespace PicoArena.Tests.EditMode
             Assert.IsTrue(trackingDto.located);
             Assert.AreEqual("11111111-2222-3333-4444-555555555555", trackingDto.anchorId);
             Assert.IsTrue(trackingDto.publish);
+            StringAssert.DoesNotContain("headsetWorn", trackingJson);
+
+            string unwornJson = ArenaLanSync.BuildTrackingJson("p0000001", located: false,
+                anchorId: "manual:room", publish: false, courtSampleId: "", headsetWorn: false);
+            StringAssert.Contains("\"headsetWorn\":false", unwornJson);
+            StringAssert.Contains("\"courtSampleId\":\"\"", unwornJson);
         }
 
         [Test]

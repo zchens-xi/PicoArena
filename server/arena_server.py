@@ -240,6 +240,7 @@ HEAD_RADIUS_M = 0.32
 NORMAL_ORB_RADIUS_M = 0.058
 CHARGED_ORB_RADIUS_M = 0.135
 PLAYER_TIMEOUT_SEC = 18.0
+CALIBRATED_LOBBY_TIMEOUT_SEC = 60.0
 SUMMARY_PLAYER_TIMEOUT_SEC = 45.0
 TRACKING_TIMEOUT_SEC = 2.5
 KICK_COOLDOWN_SEC = 10.0
@@ -761,6 +762,7 @@ class PlayerState:
     calibration_revision: int = 0
     court_corner_offsets: Tuple[float, ...] = ()
     court_sample_id: str = ""
+    headset_worn: Optional[bool] = None
 
     head_pos: List[float] = field(default_factory=lambda: [0.0, 1.60, 0.0])
     head_rot: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 1.0])
@@ -898,6 +900,8 @@ class PlayerState:
             return False
         if self.device != "PICO":
             return True
+        if self.headset_worn is False:
+            return False
         if not room_anchor:
             return not self.requires_arena_alignment
         pose_ok = self.last_pose_at <= 0.0 or (now - self.last_pose_at) <= TRACKING_TIMEOUT_SEC
@@ -2232,10 +2236,12 @@ class ArenaRoom:
             snapshot = p.to_spectator_dict(
                 now, self.max_petals, has_fpv=has_fpv, fpv_updated_ms=fpv_ms, room_anchor=self.anchor_id,
             )
-            if self.anchor_id.startswith("manual:") and p.device == "PICO" and not p.is_bot:
-                snapshot["courtSampleId"] = p.court_sample_id
-                snapshot["alignmentConfirmed"] = (snapshot["located"] and
-                    self.manual_confirmations.get(p.client_id) == (p.calibration_revision, p.court_sample_id))
+            if p.device == "PICO" and not p.is_bot:
+                snapshot["headsetWorn"] = p.headset_worn
+                if self.anchor_id.startswith("manual:"):
+                    snapshot["courtSampleId"] = p.court_sample_id
+                    snapshot["alignmentConfirmed"] = (snapshot["located"] and
+                        self.manual_confirmations.get(p.client_id) == (p.calibration_revision, p.court_sample_id))
             players_out.append(snapshot)
         return {
             "code": self.code,
@@ -3829,6 +3835,14 @@ class ArenaServer:
             prev_located = player.is_located(room.anchor_id, now)
             player.last_seen = now
             player.tracking = body.get("located") is True
+            if player.device == "PICO":
+                worn = body.get("headsetWorn")
+                if type(worn) is bool:
+                    player.headset_worn = worn
+                elif player.tracking:
+                    player.headset_worn = None
+                if player.headset_worn is False:
+                    player.tracking = False
             player.anchor_id = anchor_id
             court_was_set = room.court_size is not None
             if room.anchor_id.startswith("manual:") and player.device == "PICO":
@@ -3836,9 +3850,11 @@ class ArenaServer:
                 player.tracking = (player.tracking and anchor_id == room.anchor_id
                                    and type(revision) is int and revision == player.calibration_revision
                                    and room.accept_court_measurement(body))
-                if player.tracking:
-                    sample = body.get("courtSampleId")
-                    player.court_sample_id = sample if isinstance(sample, str) and re.fullmatch(r"[0-9a-f]{32}", sample) else ""
+                sample = body.get("courtSampleId")
+                if anchor_id == room.anchor_id and sample == "":
+                    player.court_sample_id = ""
+                elif player.tracking and isinstance(sample, str) and re.fullmatch(r"[0-9a-f]{32}", sample):
+                    player.court_sample_id = sample
 
             published = False
             first_pico = next(
@@ -4093,7 +4109,10 @@ class ArenaServer:
             timeout_sec = SUMMARY_PLAYER_TIMEOUT_SEC if room.state == STATE_SUMMARY else PLAYER_TIMEOUT_SEC
             expired_ids = [
                 cid for cid, p in room.players.items()
-                if (not p.is_bot) and (now - p.last_seen > timeout_sec)
+                if not p.is_bot and now - p.last_seen > (
+                    CALIBRATED_LOBBY_TIMEOUT_SEC if room.state == STATE_WAITING and p.court_sample_id
+                    else timeout_sec
+                )
             ]
             for cid in expired_ids:
                 removed = room.remove_player(cid)
@@ -5697,7 +5716,7 @@ class ArenaServer:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
                             if err_resp is None and (room.has_pico_players() or room.anchor_id.startswith("manual:")) and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "场地或头显尚未就绪，请在等待室依次确认蓝左、蓝右、红右、红左四角"
+                                    {"error": "场地或头显尚未就绪，请查看候场列表中的头显状态"
                                               if room.anchor_id.startswith("manual:")
                                               else "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
                                               if not room.anchor_id or room.anchor_id.startswith("marker:")

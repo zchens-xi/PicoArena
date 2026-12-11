@@ -1474,8 +1474,8 @@
     $("offsetCornerValues").textContent = `ΔX ${cornerX} cm  ·  ΔZ ${cornerZ} cm`;
     $("offsetValues").textContent = `ΔX ${Math.round((p.offsetX || 0)*100)} cm  ·  ΔZ ${Math.round((p.offsetZ || 0)*100)} cm  ·  ΔYaw ${p.offsetYaw || 0}°`;
     const ready = p.online && p.located && Boolean(p.courtSampleId);
-    $("offsetApprovalStatus").textContent = !p.online ? "头显离线"
-      : !ready ? "等待头显完成定位并应用当前偏移"
+    $("offsetApprovalStatus").textContent = !p.online || !p.located ? headsetWaitMessage(p)
+      : !ready ? "等待头显应用当前偏移"
       : p.alignmentConfirmed ? "已确认对齐" : "头显已应用 · 请核对四角后确认";
     $("offsetConfirm").disabled = offsetBusy || !ready || p.alignmentConfirmed;
   }
@@ -3464,6 +3464,13 @@
     }
   }
 
+  function headsetWaitMessage(player) {
+    const state = player.headsetWorn === false ? "已摘下头显，等待戴回"
+      : player.online === false ? "头显离线，等待重连"
+      : player.courtSampleId ? "等待恢复定位" : "待完成校准";
+    return player.courtSampleId ? `${state}（四点已记录）` : state;
+  }
+
   function syncControlsEnabled(hasRoom) {
     const ids = [
       "btnResetMatch", "btnDemoOne",
@@ -3484,7 +3491,7 @@
     if (pending) {
       const missing = snap.players.filter(p => p.device === "PICO" && !p.isBot && !p.located);
       hint.textContent = missing.length
-        ? `还差 ${missing.length} 台头显完成校准：${missing.map(p => p.name || p.id).join("、")}`
+        ? missing.map(p => `${p.name || p.id} · ${headsetWaitMessage(p)}`).join("；")
         : snap.players.some(p => !p.online && !p.isBot)
           ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
           : "请先设置场地校准方式，等待设备就绪";
@@ -5164,7 +5171,7 @@
       players.map((p) => [
         p.id, p.name, p.device, p.team, p.slot, p.petals, p.ko, p.alive,
         !!p.invuln, p.isBot, Math.ceil(p.respawnIn || 0), hasDeviceFpv(p.id),
-        p.online !== false, Boolean(p.located), Boolean(p.alignmentConfirmed), p.overdriveIn > 0, p.overloadIn > 0, p.hits, p.breaks, p.parries, p.saves,
+        p.online !== false, p.headsetWorn, Boolean(p.courtSampleId), Boolean(p.located), Boolean(p.alignmentConfirmed), p.overdriveIn > 0, p.overloadIn > 0, p.hits, p.breaks, p.parries, p.saves,
       ])
     ]);
     if (rosterKey === lastRosterKey) {
@@ -5222,9 +5229,10 @@
         : (p.invuln ? `<span class="invuln-tag">保护中</span>` : "");
       const net = formatNetStatus(p);
       const status = !p.alive || p.invuln ? respawnHtml
-        : p.online === false ? '<span class="respawn-tag">离线</span>'
-        : !p.isBot && roomState?.anchorId && !p.located ? '<span class="respawn-tag">定位中</span>'
-        : `<span class="net-pill ${net.cls}" data-net-pid="${escapeHtml(p.id)}">${escapeHtml(net.text)}</span>`;
+        : !p.isBot && p.device === "PICO" && !p.located
+          ? `<span class="respawn-tag" title="${escapeHtml(headsetWaitMessage(p))}">${p.headsetWorn === false ? "已摘下" : p.online === false ? "离线" : "定位中"}</span>`
+          : p.online === false ? '<span class="respawn-tag">离线</span>'
+          : `<span class="net-pill ${net.cls}" data-net-pid="${escapeHtml(p.id)}">${escapeHtml(net.text)}</span>`;
 
       div.innerHTML = `
         <div class="matchup-heading player-ident">

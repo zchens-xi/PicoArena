@@ -556,6 +556,45 @@ namespace PicoArena
         }
 
         private uint onlineCourtOffsetRevision;
+        private bool? picoHeadsetWorn;
+
+        private bool? ReadHeadsetWorn(InputDevice headset)
+        {
+            return picoHeadsetWorn ?? (headset.TryGetFeatureValue(CommonUsages.userPresence, out bool worn)
+                ? worn : (bool?)null);
+        }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        private void OnHeadsetPresenceChanged(bool worn)
+        {
+            picoHeadsetWorn = worn;
+            ReportRoomTracking(Time.unscaledTime, forceUnavailable: !worn, headsetWorn: worn);
+        }
+#endif
+
+        private void ReportRoomTracking(float now, bool forceUnavailable = false, bool? headsetWorn = null)
+        {
+            if (flowState == FlowState.DirectorMonitor || lanSync?.InRoom != true)
+                return;
+
+            string roomAnchor = lanSync.CurrentRoom?.anchorId ?? "";
+            if (isDesktop)
+            {
+                lanSync.SendTracking(now, true, roomAnchor, false);
+                return;
+            }
+
+            var headset = InputDevices.GetDeviceAtXRNode(XRNode.Head);
+            headsetWorn ??= ReadHeadsetWorn(headset);
+            bool headOk = !forceUnavailable && !systemPaused && Application.isFocused
+                && headsetWorn != false && IsTracked(headset);
+            string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";
+            bool located = headOk && probe && probe.RoomAlignmentSettled;
+            bool publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
+            string sample = probe && probe.IsManualRoomAlignment ? probe.ManualCourtSampleId : null;
+            lanSync.SendTracking(now, located, publish ? publishedAnchor : roomAnchor, publish,
+                probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision, sample, headsetWorn);
+        }
 
         private void FlushLanOutbound(bool allowPose = true)
         {
@@ -582,31 +621,7 @@ namespace PicoArena
             lanSync.PollOutbound(now, sendPose, highRatePose, localHead, localHeadRot,
                 shieldActive && !paused, localShieldPos, localShieldRot, localPetals, pveKoCount, CaptureCombatHand(paused));
 
-            if (!isDirector && lanSync.InRoom)
-            {
-                string roomAnchor = lanSync.CurrentRoom != null ? (lanSync.CurrentRoom.anchorId ?? "") : "";
-                bool located;
-                string anchorId;
-                bool publish;
-                if (isDesktop)
-                {
-                    located = true;
-                    anchorId = roomAnchor;
-                    publish = false;
-                }
-                else
-                {
-                    bool headOk = !systemPaused && Application.isFocused
-                        && IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
-                    string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";
-                    located = headOk && probe && probe.RoomAlignmentSettled;
-                    publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
-                    anchorId = publish ? publishedAnchor : roomAnchor;
-                }
-                lanSync.SendTracking(now, located, anchorId, publish,
-                    !isDesktop && probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision,
-                    !isDesktop && probe ? probe.ManualCourtSampleId : "");
-            }
+            ReportRoomTracking(now);
 
             string appState = isDirector ? "Monitor" : flowState.ToString();
             string role = isDirector ? "director" : "player";

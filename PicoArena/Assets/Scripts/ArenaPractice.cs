@@ -116,6 +116,9 @@ namespace PicoArena
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            Unity.XR.PXR.PXR_Plugin.System.UserPresenceChangedAction += OnHeadsetPresenceChanged;
+#endif
             stage = new PracticeStage(probe.ArenaRoot, practiceSurface, practiceGlow, cube, sphere, cylinder, isDesktop);
             audioFx = new ArenaAudio(view.transform);
             shieldVisual = stage.CreateShieldVisual(stage.Root, local: true);
@@ -391,9 +394,9 @@ namespace PicoArena
 
         private bool IsTrackingReady()
         {
-            bool headTracked = IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
+            InputDevice headset = InputDevices.GetDeviceAtXRNode(XRNode.Head);
             bool focused = !systemPaused && Application.isFocused;
-            if (!focused || !headTracked)
+            if (!focused || !IsTracked(headset) || ReadHeadsetWorn(headset) == false)
                 return false;
 
             // Menus follow the viewer and can open before the arena has a shared origin.
@@ -1502,7 +1505,7 @@ namespace PicoArena
             if (focused)
             {
                 if (!isDesktop)
-                    lanSync?.NotifyApplicationResumed();
+                    ResumeLanTracking();
                 return;
             }
             if (isDesktop)
@@ -1514,16 +1517,17 @@ namespace PicoArena
         private void OnApplicationPause(bool paused)
         {
             systemPaused = paused;
+            if (paused && !isDesktop)
+                PauseForSystem();
             wifiLock?.SetPaused(paused);
-            if (paused)
-            {
-                if (!isDesktop)
-                    PauseForSystem();
-            }
-            else
-            {
-                lanSync?.NotifyApplicationResumed();
-            }
+            if (!paused)
+                ResumeLanTracking();
+        }
+
+        private void ResumeLanTracking()
+        {
+            picoHeadsetWorn = null;
+            lanSync?.NotifyApplicationResumed();
         }
 
         private void OnApplicationQuit()
@@ -1533,6 +1537,7 @@ namespace PicoArena
 
         private void PauseForSystem()
         {
+            ReportRoomTracking(Time.unscaledTime, forceUnavailable: true);
             trackingReadySince = -1f;
             triggerHeld = true;
             resetHeld = true;
@@ -1548,6 +1553,9 @@ namespace PicoArena
 
         private void OnDestroy()
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            Unity.XR.PXR.PXR_Plugin.System.UserPresenceChangedAction -= OnHeadsetPresenceChanged;
+#endif
             if (probe)
                 probe.OnDomainAligned -= HandleDomainAligned;
             if (isDesktop)
