@@ -6352,7 +6352,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT, help=f"HTTP console port (default: {DEFAULT_HTTP_PORT})")
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT, help=f"UDP game port (default: {DEFAULT_UDP_PORT})")
     parser.add_argument("--discovery-port", type=int, default=DEFAULT_DISCOVERY_PORT, help=f"UDP LAN discovery port (default: {DEFAULT_DISCOVERY_PORT})")
-    parser.add_argument("--default-room", default="4829", help="Initial 4-digit room code (empty to skip)")
+    parser.add_argument("--default-room", default="4829", help="Initial four-corner room code (empty to skip)")
     parser.add_argument("--no-default-room", action="store_true", help="Do not create a default room on startup")
     parser.add_argument("--no-port-fallback", action="store_true", help="Fail instead of falling back to another port when UDP/HTTP port is busy")
     parser.add_argument("--no-mediamtx", action="store_true", help="Disable embedded MediaMTX zero-transcoding WebRTC router")
@@ -6368,13 +6368,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             http_port=args.http_port,
             udp_port=args.udp_port,
             discovery_port=args.discovery_port,
-            default_room=default_room,
+            default_room=None,
             quiet=args.quiet,
             allow_port_fallback=not args.no_port_fallback,
             enable_mediamtx=not args.no_mediamtx,
             mediamtx_bin=args.mediamtx_bin or None,
             build_hash_file=args.build_hash_file,
         )
+        if default_room:
+            server.create_room(code=default_room, manual_court=True)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

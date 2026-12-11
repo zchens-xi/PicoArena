@@ -260,6 +260,19 @@ class UdpTestClient:
                 continue
 
 
+class TestStartupRoom(unittest.TestCase):
+    def test_cli_starts_with_four_corner_room(self) -> None:
+        def check_room(server):
+            room = server.rooms["4829"]
+            self.assertTrue(room.anchor_id.startswith("manual:"))
+            self.assertFalse(room.ready_to_play(time.monotonic()))
+
+        with patch.object(srv.ArenaServer, "serve_forever", autospec=True, side_effect=check_room) as serve:
+            with patch.object(srv.signal, "signal"):
+                self.assertEqual(srv.main(["--quiet", "--no-mediamtx"]), 0)
+            serve.assert_called_once()
+
+
 class TestMatchSpawn(unittest.TestCase):
     def test_both_teams_spawn_in_mirrored_lanes_facing_each_other(self) -> None:
         for lane, expected_x in enumerate((0.0, -1.45, 1.45)):
