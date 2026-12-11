@@ -111,8 +111,8 @@
   .output-actions #sidelineOutput { border-color: #F4F6FA; color: var(--accent); background: #10131A; }
   .output-actions #sidelineOutput:hover { background: #282B32; }
   .output-external { color: inherit; }
-  .hud-controls { padding: 6px; border-top: 1px solid var(--hairline); background: #10131A; }
-  .camera-bank { display: grid; width: 100%; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+  .hud-controls { padding: 6px; border-top: 1px solid var(--hairline); background: #10131A; container-type: inline-size; }
+  .camera-bank { display: grid; width: 100%; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
   .cam-toggle-group { flex-wrap: wrap; gap: 4px; }
   .cam-btn {
     min-height: 37px; min-width: 78px; padding: 4px 11px;
@@ -137,11 +137,17 @@
     content: ""; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px;
     background: var(--accent);
   }
-  .camera-bank { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .camera-bank .cam-btn { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 4px; padding: 3px; text-align: left; }
-  .cam-btn canvas { width: 100%; max-height: 61px; aspect-ratio: 16 / 9; object-fit: contain; display: block; background: #10131A; }
+  .camera-bank .cam-btn { display: grid; grid-template-rows: auto 1fr; gap: 4px; padding: 3px; min-width: 0; text-align: left; }
+  .cam-btn canvas { width: 100%; max-width: 172px; height: auto; aspect-ratio: 16 / 9; justify-self: center; display: block; background: #10131A; }
+  @container (max-width: 650px) {
+    .camera-bank { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @container (max-width: 420px) {
+    .camera-bank { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   .cam-label { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0 4px; padding: 1px 3px 3px; }
   .cam-label small { font-size: 9px; color: var(--accent); }
+  .cam-label small:empty { display: none; }
   .cam-btn[data-program] .cam-label small { color: #FF4A26; }
   .cam-btn[data-program] { border-color: #FF4A26; }
   .camera-bank .cam-btn.active::after { display: none; }
@@ -618,7 +624,6 @@
     .brand-label { padding-left: 7px; }
     .stage-heading h1 { font-size: 14px; gap: 6px; }
     .output-actions .btn { padding-inline: 6px; font-size: 11px; }
-    .camera-bank .cam-btn { gap: 2px; padding-inline: 2px; font-size: 10px; }
     #captureControls .cam-btn { padding-inline: 6px; }
     .hud-feed { max-width: 82%; }
   }
@@ -881,14 +886,14 @@
       <div class="stage-footer">
         <div class="studio-actions">
           <button class="btn btn-xs btn-primary" id="takeShot" type="button" disabled>切到节目</button>
-          <button class="btn btn-xs" id="configureSideline" type="button" hidden>摄像头设置</button>
+          <button class="btn btn-xs" id="configureSideline" type="button">场边摄像头设置</button>
         </div>
         <div class="hud-pov-badge" id="hudPovBadge">
           <span class="pov-title" id="povTitleText">虚拟全场机位</span>
           <span id="povSubText">V 选择预监机位</span>
         </div>
-        <div class="pov-strip" id="povStrip" aria-label="切换选手第一视角" hidden></div>
-        <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集" hidden>
+        <div class="pov-strip" id="povStrip" aria-label="选择预监的选手第一视角"></div>
+        <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集">
           <span id="fpvSignal" role="status"></span>
           <a class="cam-btn btn" id="openPicoCast" target="_blank" rel="noopener" hidden>打开 PICO 投屏 ↗</a>
           <button class="cam-btn" id="btnStartCapture" type="button">采集头显投屏</button>
@@ -1504,6 +1509,7 @@
       $("offsetVideo").append(layer);
       mainFpvState.retryAfter = 0;
       syncMainFpvStream();
+      syncWallTiles();
       updateCaptureButtons();
     }
   }
@@ -1515,6 +1521,7 @@
     if (displayCaptureDeviceId) stopDisplayCapture(true);
     mainFpvState.retryAfter = 0;
     syncMainFpvStream();
+    syncWallTiles();
     updateCaptureButtons();
   });
   $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
@@ -4303,8 +4310,9 @@
         stopDisplayCapture(true);
         notify("投屏采集已结束，可重新选择窗口");
       }, { once: true });
-      if (target) syncMainFpvStream();
-      else selectShot("first");
+      syncMainFpvStream();
+      syncWallTiles();
+      updateHUD();
       notify("已接入头显投屏");
     } catch (err) {
       const msg = (err && err.name === "NotAllowedError") ? "已取消选择投屏窗口" : "投屏采集失败，请确认投屏窗口已打开";
@@ -4315,49 +4323,40 @@
     }
   }
 
-  function wantsFirstPerson() {
-    return camMode === "first" || (!broadcastOnly && pendingShot === "first");
-  }
-
   function fpvSelection() {
     const calibration = offsetPreviewActive();
     const id = calibration ? offsetClientId : watchPlayerId;
     const capture = !calibration || displayCaptureDeviceId === id ? displayCaptureStream : null;
-    return { calibration, id, capture, first: calibration || wantsFirstPerson() };
+    return { calibration, id, capture, first: calibration || !broadcastOnly || camMode === "first" };
   }
 
-  function syncFpvWatchDemand(force = false) {
+  function syncFpvWatchDemand() {
     if (broadcastOnly && !fpvOutput) return;
-    const ids = [];
-    let level = 0;
+    const wallIds = broadcastOnly ? [] : getWallFeedItems()
+      .filter((it) => !it.isBot && (it.player?.online !== false || it.hasFpv))
+      .slice(0, 6).map((it) => it.id);
     const selection = fpvSelection();
+    let firstId = null;
     if (selection.first && !selection.capture && selection.id) {
       const p = roomState?.players?.find((player) => player.id === selection.id);
       const dev = getDeviceInfo(selection.id);
-      const isReal = selection.calibration || fpvOutput || (p && !p.isBot) || Boolean(dev && dev.role !== "director");
-      if (isReal) {
-        ids.push(selection.id);
-        level = 2;
-      }
+      if (fpvOutput || (p && !p.isBot && p.online !== false) || (dev && dev.role !== "director")) firstId = selection.id;
     }
-    if (!selection.calibration && camMode === "wall") {
-      for (const it of getWallFeedItems()) {
-        if (!it.isBot && it.id && ids.length < 6 && !ids.includes(it.id)) ids.push(it.id);
-      }
-      if (ids.length > 0) level = 1;
-    }
-    const key = `${level}:${ids.join(",")}`;
+    const key = `${firstId || ""}:${wallIds.join(",")}`;
     const now = performance.now();
-    if (!force && key === lastFpvWatchKey && (level === 0 || now - lastFpvWatchSentAt < 2500)) {
-      return;
-    }
+    if (key === lastFpvWatchKey && now - lastFpvWatchSentAt < 2500) return;
     lastFpvWatchKey = key;
     lastFpvWatchSentAt = now;
-    fetch("/api/fpv-watch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids, level, exclusive: !fpvOutput }),
-    }).catch(() => {});
+    const watch = (ids, level) => {
+      if (!ids.length) return;
+      fetch("/api/fpv-watch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, level }),
+      }).catch(() => {});
+    };
+    if (firstId) watch([firstId], 2);
+    watch(wallIds.filter((id) => id !== firstId), 1);
   }
 
   function syncMainFpvStream() {
@@ -4592,14 +4591,7 @@
     const wall = $("fpvWall");
     if (!wall) return;
 
-    if (camMode !== "wall") {
-      for (const tile of wallTiles.values()) {
-        destroyWallTile(tile);
-      }
-      wallTiles.clear();
-      clearWallEmptyPlaceholder(wall);
-      return;
-    }
+    if (broadcastOnly) return;
 
     const items = getWallFeedItems();
     const keepIds = new Set(items.map((it) => it.id));
@@ -4621,10 +4613,12 @@
     }
     clearWallEmptyPlaceholder(wall);
 
-    let mjpegBudget = MAX_CONCURRENT_MJPEG - (wantsFirstPerson() ? 1 : 0);
+    let mjpegBudget = MAX_CONCURRENT_MJPEG - 1; // Leave one connection available for the selected headcam.
     for (const it of items) {
       let desiredMode = "2d";
-      if (it.whepUrl) {
+      if (mainFpvState.id === it.id && ["webrtc", "mjpeg"].includes(mainFpvState.mode)) {
+        desiredMode = "shared";
+      } else if (it.whepUrl) {
         // WebRTC WHEP uses UDP media via MediaMTX: ALL 6 headsets can stream smoothly at once!
         desiredMode = "webrtc";
       } else if (it.hasFpv) {
@@ -4677,6 +4671,7 @@
           video: tileVideo,
           whep: null,
           whepRetryAfter: 0,
+          mjpegRetryAfter: 0,
           titleEl,
           metaEl,
           footLeftEl,
@@ -4694,7 +4689,11 @@
 
       const slotTag = it.slot >= 0 ? `${playerSeatLabel(it)} ` : "PRE-ROOM ";
       tile.titleEl.textContent = `${slotTag}${it.name}`;
-      if (desiredMode === "webrtc") {
+      if (desiredMode === "shared") {
+        const live = mainFpvState.live;
+        tile.metaEl.className = live ? "chip ok" : "chip";
+        tile.metaEl.textContent = live ? "LIVE FPV" : "连接中";
+      } else if (desiredMode === "webrtc") {
         tile.metaEl.className = "chip ok";
         tile.metaEl.textContent = "WebRTC MR";
       } else if (desiredMode === "mjpeg") {
@@ -4712,7 +4711,9 @@
       tile.footLeftEl.textContent = `${it.device} · HP:${it.petals}/${it.maxPetals}${shTxt}`;
       tile.footRightEl.textContent = `${it.player ? `${it.ko} K.O.` : "STANDBY"}${fpsTxt}`;
 
-      if (tile.mode !== desiredMode || (desiredMode === "webrtc" && !tile.whep && performance.now() >= tile.whepRetryAfter)) {
+      if (tile.mode !== desiredMode
+          || (desiredMode === "webrtc" && !tile.whep && performance.now() >= tile.whepRetryAfter)
+          || (desiredMode === "mjpeg" && !tile.img.dataset.streamUrl && performance.now() >= tile.mjpegRetryAfter)) {
         if (tile.whep) {
           tile.whep.stop();
           tile.whep = null;
@@ -4745,6 +4746,7 @@
           };
           tile.img.onerror = () => {
             closeMjpegImg(tile.img);
+            tile.mjpegRetryAfter = performance.now() + 2000;
           };
           tile.img.src = url;
         } else if (desiredMode === "jpg") {
@@ -8107,11 +8109,8 @@ void main() {
   let programStream = null;
 
   function updateShotButtons() {
-    $("captureControls").hidden = !wantsFirstPerson();
-    $("povStrip").hidden = !wantsFirstPerson();
     $("programLabel").textContent = shotLabels[camMode];
     $("takeShot").disabled = pendingShot === camMode;
-    $("configureSideline").hidden = pendingShot !== "sideline" && camMode !== "sideline";
     for (const button of shotButtons) {
       const mode = button.dataset.shot;
       button.classList.toggle("active", mode === pendingShot);
@@ -8150,11 +8149,25 @@ void main() {
     c.fillText(label, width / 2, height / 2, width * .92);
   }
 
-  function currentFirstSource() {
-    if (!wantsFirstPerson() || !mainFpvState.live) return null;
-    const id = { webrtc: "fpvWhepVideo", mjpeg: "fpvMainImg", capture: "fpvCaptureVideo" }[mainFpvState.mode];
-    const source = id ? $(id) : null;
+  function mainFpvSource() {
+    if (!mainFpvState.live) return null;
+    const elementId = { webrtc: "fpvWhepVideo", mjpeg: "fpvMainImg", capture: "fpvCaptureVideo" }[mainFpvState.mode];
+    const source = elementId ? $(elementId) : null;
     return source?.tagName === "VIDEO" && source.readyState < 2 ? null : source;
+  }
+
+  function wallFpvSource(tile) {
+    if (tile.mode === "shared") return tile.id === mainFpvState.id ? mainFpvSource() : null;
+    if (tile.video?.classList.contains("live")) return tile.video;
+    return tile.img?.classList.contains("live") ? tile.img : null;
+  }
+
+  function currentFirstSource() {
+    const targetMatches = mainFpvState.mode === "capture"
+      ? !displayCaptureDeviceId || displayCaptureDeviceId === watchPlayerId
+      : mainFpvState.id === watchPlayerId;
+    const tile = wallTiles.get(watchPlayerId);
+    return (targetMatches && mainFpvSource()) || (tile ? wallFpvSource(tile) : null);
   }
 
   function firstPersonSlate() {
@@ -8165,17 +8178,18 @@ void main() {
   }
 
   function updateFpvSignal() {
-    if (!wantsFirstPerson()) return;
     const device = getDeviceInfo(watchPlayerId);
     const player = roomState?.players?.find((p) => p.id === watchPlayerId);
     const name = device?.name || player?.name;
     const castUrl = getDeviceCastUrl(watchPlayerId);
     const castLink = $("openPicoCast");
-    castLink.hidden = !castUrl || Boolean(displayCaptureStream) || Boolean(currentFirstSource());
+    const source = currentFirstSource();
+    const software = source?.tagName === "IMG" && device?.fpvSource !== "cast";
+    castLink.hidden = !castUrl || Boolean(displayCaptureStream) || Boolean(source && !software);
     if (castUrl && castLink.getAttribute("href") !== castUrl) castLink.href = castUrl;
     let signal;
-    if (currentFirstSource()) {
-      signal = mainFpvState.mode === "mjpeg" && device?.fpvSource !== "cast" ? "软件画面" : "头显投屏已接入";
+    if (source) {
+      signal = software ? "软件画面" : "头显投屏已接入";
     } else if (castUrl && !getDeviceWhepUrl(watchPlayerId)) {
       signal = "打开投屏页面，再采集到节目";
     } else {
@@ -8199,8 +8213,7 @@ void main() {
     const w = W / columns, h = (H - top) / rows;
     for (const [index, tile] of feeds.entries()) {
       const x = index % columns * w, y = top + Math.floor(index / columns) * h;
-      const source = tile.video?.classList.contains("live") ? tile.video
-        : tile.img?.classList.contains("live") ? tile.img : null;
+      const source = wallFpvSource(tile);
       c.save();
       c.translate(x + 2, y + 2);
       c.beginPath();
@@ -8309,7 +8322,7 @@ void main() {
     }
     if (camMode === "first") {
       const source = currentFirstSource();
-      const softwareFeed = source && mainFpvState.mode === "mjpeg" && getDeviceInfo(watchPlayerId)?.fpvSource !== "cast";
+      const softwareFeed = source?.tagName === "IMG" && getDeviceInfo(watchPlayerId)?.fpvSource !== "cast";
       if (softwareFeed || (!source && !firstPersonSlate())) {
         c.fillStyle = "#F4F6FA";
         c.fillText(softwareFeed ? "软件渲染画面" : "游戏重建视角", 640, 700);
@@ -8686,7 +8699,7 @@ void main() {
       if (!activeIds.has(id)) smoothPoses.delete(id);
     }
 
-    const showingHeadset = camMode === "first" && mainFpvState.live;
+    const showingHeadset = camMode === "first" && mainFpvState.live && !offsetPreviewActive();
     const firstSlate = camMode === "first" && firstPersonSlate();
     const useWebGLNow = Boolean(glArena && !cameraOutput && camMode !== "sideline" && camMode !== "wall" && !showingHeadset && !firstSlate);
     if (webglCanvas) {
@@ -8706,6 +8719,11 @@ void main() {
           tile.canvas.height = th;
         }
         tile.ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const source = wallFpvSource(tile);
+        if (source) {
+          tile.ctx2d.clearRect(0, 0, rect.width, rect.height);
+          if (drawContained(tile.ctx2d, source, 0, 0, rect.width, rect.height)) continue;
+        }
         const cam = tile.item.player
           ? buildFirstPersonCamForPlayer(rect.width, rect.height, tile.item.player)
           : buildCamera(rect.width, rect.height, nowSec);
@@ -8821,11 +8839,9 @@ void main() {
     }, 1500);
     window.addEventListener("pagehide", () => {
       closeMainWhep();
+      closeMjpegImg($("fpvMainImg"));
       for (const tile of wallTiles.values()) destroyWallTile(tile);
       wallTiles.clear();
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon("/api/fpv-watch", new Blob([JSON.stringify({ ids: [], level: 0, exclusive: true })], { type: "application/json" }));
-      }
     });
   }
   requestAnimationFrame(renderFrame);
