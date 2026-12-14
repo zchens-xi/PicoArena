@@ -916,6 +916,7 @@
               <p>等待这台 PICO 的实景投屏</p>
             </div>
             <div class="offset-capture">
+              <button class="btn btn-xs" id="offsetNativeCast" type="button" hidden>连接 PICO 系统投屏</button>
               <button class="btn btn-xs" id="offsetCapture" type="button">采集此头显投屏窗口</button>
               <button class="btn btn-xs" id="offsetStopCapture" type="button" hidden>停止采集</button>
             </div>
@@ -1451,6 +1452,7 @@
   let offsetRoomCode = "", offsetAnchorId = "";
   let offsetBusy = false;
   let offsetFpvPlaceholder = null;
+  let offsetNativeCast = null;
 
   function offsetPlayer(snap) {
     if (snap?.code !== offsetRoomCode || snap.anchorId !== offsetAnchorId) return null;
@@ -1516,6 +1518,7 @@
 
   $("offsetDialog").addEventListener("close", () => {
     if (!offsetFpvPlaceholder || $("offsetDialog").open) return;
+    offsetNativeCast = null;
     offsetFpvPlaceholder.replaceWith($("fpvLayer"));
     offsetFpvPlaceholder = null;
     if (displayCaptureDeviceId) stopDisplayCapture(true);
@@ -1523,6 +1526,12 @@
     syncMainFpvStream();
     syncWallTiles();
     updateCaptureButtons();
+  });
+  $("offsetNativeCast").addEventListener("click", () => {
+    const device = getDeviceInfo(offsetClientId);
+    if (!offsetPreviewActive() || !device?.ip) return;
+    offsetNativeCast = { id: device.id, ip: device.ip, nextAt: 0 };
+    syncOffsetNativeCast();
   });
   $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
   $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(true));
@@ -4330,6 +4339,41 @@
     return { calibration, id, capture, first: calibration || !broadcastOnly || camMode === "first" };
   }
 
+  async function syncOffsetNativeCast() {
+    const selected = offsetNativeCast;
+    const device = selected && getDeviceInfo(selected.id);
+    if (!selected || !offsetPreviewActive() || selected.id !== offsetClientId ||
+        device?.ip !== selected.ip || performance.now() < selected.nextAt) return;
+
+    // PICO's LAN screencast shows its authorization dialog on the headset.
+    const castUrl = `http://${selected.ip}:3342/cast`;
+    const rtmpUrl = `rtmp://${selected.ip}:3343/live/cast?hport=3342&hhost=http.flv`;
+    if ((device.rtmpUrl && device.rtmpUrl !== rtmpUrl) ||
+        (device.castUrl && device.castUrl !== castUrl)) return;
+
+    const button = $("offsetNativeCast");
+    const feedback = $("offsetCaptureFeedback");
+    button.disabled = true;
+    selected.nextAt = performance.now() + 25000;
+    try {
+      const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/cast`, { castUrl, rtmpUrl });
+      if (offsetNativeCast !== selected) return;
+      if (!mainFpvState.live) {
+        feedback.textContent = data.whepUrl || data.castBridgeActive
+          ? "如头显弹出投屏确认，请在头显内允许，然后返回游戏。"
+          : "请保持头显唤醒，并在头显的「投屏」里开启浏览器投屏。";
+      }
+      await refreshDevices();
+    } catch (_) {
+      if (offsetNativeCast === selected) {
+        offsetNativeCast = null;
+        feedback.textContent = "接入系统投屏失败，请重试。";
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function syncFpvWatchDemand() {
     if (broadcastOnly && !fpvOutput) return;
     const wallIds = broadcastOnly ? [] : getWallFeedItems()
@@ -4395,6 +4439,9 @@
     const dev = getDeviceInfo(targetId);
     const whepUrl = getDeviceWhepUrl(targetId);
     const castUrl = getDeviceCastUrl(targetId);
+    if (calibration) {
+      $("offsetNativeCast").hidden = !dev?.ip || Boolean(whepUrl || castUrl || (dev.hasFpv && dev.fpvSource === "cast"));
+    }
 
     // 1) Preferred for PICO 4 Ultra Enterprise: Zero-transcoding MediaMTX WebRTC WHEP
     const useWhep = Boolean(first && targetId && whepUrl && whepVideo && now >= mainFpvState.retryAfter);
@@ -8832,6 +8879,7 @@ void main() {
     refreshRooms();
     setInterval(() => refreshRooms(), 4000);
     setInterval(() => syncFpvWatchDemand(), 2500);
+    setInterval(syncOffsetNativeCast, 5000);
     setInterval(() => {
       if (!eventSource || !activeCode || (performance.now() - lastDevicesPushMs > 1200)) {
         refreshDevices();
