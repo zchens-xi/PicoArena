@@ -896,6 +896,7 @@
         <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集">
           <span id="fpvSignal" role="status"></span>
           <a class="cam-btn btn" id="openPicoCast" target="_blank" rel="noopener" hidden>打开 PICO 投屏 ↗</a>
+          <button class="cam-btn" id="mainNativeCast" type="button" hidden>连接所选头显实景</button>
           <button class="cam-btn" id="btnStartCapture" type="button">采集头显投屏</button>
           <button class="cam-btn" id="btnStopCapture" type="button" hidden>停止采集</button>
         </div>
@@ -910,17 +911,32 @@
           <form method="dialog"><button class="btn" type="submit">关闭</button></form>
         </header>
         <div class="offset-layout">
-          <section id="offsetPreview" aria-label="所选头显的实景第一视角" hidden>
-            <h3>实景第一视角</h3>
+          <section id="offsetPreview" aria-label="微调实景" hidden>
+            <label>查看基准 <select id="offsetSource"><option value="first">头显第一视角</option><option value="sideline">场边实景 · 右手柄</option></select></label>
+            <div id="offsetFirst">
             <div class="offset-video" id="offsetVideo" data-camera-mode="first">
               <p>等待这台 PICO 的实景投屏</p>
             </div>
             <div class="offset-capture">
+              <button class="btn btn-xs" id="offsetNativeCast" type="button" hidden>连接 PICO 系统投屏</button>
               <button class="btn btn-xs" id="offsetCapture" type="button">采集此头显投屏窗口</button>
               <button class="btn btn-xs" id="offsetStopCapture" type="button" hidden>停止采集</button>
             </div>
             <p id="offsetCaptureFeedback" class="offset-help" role="status"></p>
             <p class="offset-help">让佩戴者看向地贴。画面应同时看到实体地贴和虚拟十字。投屏不可用时，由佩戴者直接在头显内核对。</p>
+            </div>
+            <div id="offsetSide" hidden>
+              <canvas id="offsetSideCanvas" width="720" height="405" aria-label="场边实景与所选头显的右手柄接触点" style="width:100%;background:#10131a;margin-top:8px"></canvas>
+              <button class="btn btn-xs" type="button" id="offsetCameraSetup">场边摄像头设置</button>
+              <label>放大地贴 <select id="offsetZoom"><option value="">全景</option><option value="0">蓝左</option><option value="1">蓝右</option><option value="2">红右</option><option value="3">红左</option></select></label>
+              <p class="offset-help" id="offsetSideStatus" role="status"></p>
+              <details id="offsetTipSetup"><summary>校准右手柄接触点</summary>
+                <p class="offset-help">在右手柄上选一个能反复碰到地贴的固定点。让它始终抵住同一处，手柄直立、往左倾、往前倾、再换一个方向。每次停稳后记录一次。</p>
+                <button class="btn btn-xs" type="button" id="offsetTipSample">记录姿态</button>
+                <button class="btn btn-xs" type="button" id="offsetTipReset">重新采样</button>
+                <p class="offset-help" id="offsetTipStatus" role="status"></p>
+              </details>
+            </div>
           </section>
           <section class="offset-controls" aria-label="场地位置与朝向">
             <h3>整场平移和旋转</h3>
@@ -1451,6 +1467,8 @@
   let offsetRoomCode = "", offsetAnchorId = "";
   let offsetBusy = false;
   let offsetFpvPlaceholder = null;
+  let offsetNativeCast = null;
+  let captureFromOffset = false;
 
   function offsetPlayer(snap) {
     if (snap?.code !== offsetRoomCode || snap.anchorId !== offsetAnchorId) return null;
@@ -1460,6 +1478,167 @@
 
   function offsetPreviewActive() {
     return $("offsetDialog").open && offsetAnchorId.startsWith("manual:");
+  }
+
+  let offsetSnapshotAt = -Infinity;
+  let contactOffset = null;
+  let tipSamples = [];
+  let tipSampleRevision = null;
+  let sideVideoFrame = -1, sideVideoAt = -Infinity;
+  let sideCanConfirm = false;
+
+  function tipStorageKey() { return "pico-right-contact-v1:" + offsetClientId; }
+
+  function validContact(v) {
+    return Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) && Math.hypot(...v) <= .35;
+  }
+
+  function initOffsetSide() {
+    contactOffset = null;
+    try {
+      const saved = JSON.parse(localStorage.getItem(tipStorageKey()));
+      if (validContact(saved)) contactOffset = saved;
+    } catch (_) {}
+    tipSamples = [];
+    tipSampleRevision = null;
+    sideCanConfirm = false;
+    sideVideoFrame = -1;
+    sideVideoAt = -Infinity;
+    $("offsetTipStatus").textContent = contactOffset ? "已载入这台头显的右手柄接触点。" : "请记录四个不同朝向。";
+    $("offsetTipSetup").open = !contactOffset;
+    $("offsetZoom").value = "";
+    $("offsetSource").value = offsetSideCameraReady() ? "sideline" : "first";
+    switchOffsetSource();
+  }
+
+  function switchOffsetSource() {
+    const side = $("offsetSource").value === "sideline";
+    $("offsetFirst").hidden = side;
+    $("offsetSide").hidden = !side;
+    $("offsetGuide").textContent = side
+      ? "保持手柄接触点压在地贴中心，平移对准近角，再到对角微转，最后复查四角。"
+      : "面向红方。先看近端，把十字中心移到地贴中心。再看远端微转，最后复核其余角点。";
+    if (!side && offsetPreviewActive()) updateOffsetValues(roomState);
+  }
+  $("offsetSource").addEventListener("change", switchOffsetSource);
+  $("offsetCameraSetup").addEventListener("click", () => $("configureSideline").click());
+
+  function offsetSideCameraReady() {
+    return Boolean(sidelineKey && !sidelinePhotoRoom && !sidelinePhotoMatrix && !sidelineEightDraft &&
+      sidelineKey === sidelineGeometry() && sidelineEightSaved?.matrix === sidelineCalibration &&
+      isSidelineCalibrationCompatible(sidelineEightSaved) && sidelineEightSaved.measurement?.bottomUV?.length === 4);
+  }
+
+  function usableOffsetHand(p, now) {
+    if (!p || p.isBot || p.device !== "PICO" || !p.online || !p.located || !p.courtSampleId ||
+        p.headsetWorn === false || !p.rightHandTracked) return false;
+    // The server's located flag expires when poses cease, even if heartbeats continue.
+    return Number.isFinite(p.lastSeenMs) && p.lastSeenMs + now - offsetSnapshotAt < 650;
+  }
+
+  // The local contact point t stays on one physical spot: position + rotation * t = constant.
+  function fitHandContact(samples) {
+    const axes = [[1,0,0], [0,1,0], [0,0,1]];
+    const rows = [], values = [];
+    const first = samples[0];
+    const base = axes.map(axis => quatRotate(first.rotation, axis));
+    for (const pose of samples.slice(1)) {
+      const rotated = axes.map(axis => quatRotate(pose.rotation, axis));
+      for (let i = 0; i < 3; i++) {
+        rows.push(rotated.map((axis, j) => axis[i] - base[j][i]));
+        values.push(first.position[i] - pose.position[i]);
+      }
+    }
+    const tip = solveCalibration(rows, values, .28);
+    if (!validContact(tip)) return null;
+    const points = samples.map(p => vecAdd(p.position, quatRotate(p.rotation, tip)));
+    const mean = axes.map((_, i) => points.reduce((s, p) => s + p[i], 0) / points.length);
+    return points.every(p => Math.hypot(...vecSub(p, mean)) <= .015) ? tip : null;
+  }
+
+  $("offsetTipReset").addEventListener("click", () => {
+    tipSamples = [];
+    $("offsetTipStatus").textContent = "请抵住同一处，依次记录四个朝向。";
+  });
+
+  $("offsetTipSample").addEventListener("click", () => {
+    const p = offsetPlayer(roomState);
+    if (!usableOffsetHand(p, performance.now()) || offsetBusy) return;
+    const revision = JSON.stringify([p.offsetRevision, p.courtSampleId]);
+    if (revision !== tipSampleRevision) tipSamples = [];
+    tipSampleRevision = revision;
+    const status = $("offsetTipStatus");
+    if (tipSamples.some(s => Math.abs(s.rotation.reduce((n, q, i) => n + q * p.rightHandRot[i], 0)) > .98)) {
+      status.textContent = "这个朝向与已记录的太接近。保持接触点不动，换方向倾斜。";
+      return;
+    }
+    tipSamples.push({position: [...p.rightHandPos], rotation: [...p.rightHandRot]});
+    if (tipSamples.length < 4) {
+      status.textContent = "已记录 " + tipSamples.length + "/4，换一个朝向后再记录。";
+      return;
+    }
+    const fitted = fitHandContact(tipSamples);
+    tipSamples = [];
+    if (!fitted) {
+      status.textContent = "接触点移动过或倾斜方向不足，请抵住同一处重新记录四次。";
+      return;
+    }
+    contactOffset = fitted;
+    try { localStorage.setItem(tipStorageKey(), JSON.stringify(fitted)); } catch (_) {}
+    status.textContent = "接触点已校准。请移到地贴中心检查。";
+  });
+
+  function drawOffsetSide(now) {
+    const canvas = $("offsetSideCanvas"), ctx = canvas.getContext("2d");
+    const w = canvas.width, h = canvas.height;
+    ctx.fillStyle = "#10131a";
+    ctx.fillRect(0, 0, w, h);
+    const p = offsetPlayer(roomState);
+    const handReady = usableOffsetHand(p, now);
+    $("offsetTipSample").disabled = offsetBusy || !handReady;
+    let hint = "";
+    if (!sidelineKey || sidelinePhotoRoom || sidelinePhotoMatrix) hint = "请在导播台的摄像头设置中开启现场机位。";
+    else if (!offsetSideCameraReady()) hint = "请先为当前房间和现场机位完成八点标定。";
+    else {
+      const frame = sidelineVideo.getVideoPlaybackQuality?.().totalVideoFrames ?? sidelineVideo.currentTime;
+      if (sideVideoFrame !== frame) { sideVideoFrame = frame; sideVideoAt = now; }
+      if (now - sideVideoAt > 850) hint = "场边视频已停顿，等待新画面。";
+      else {
+        const zoom = $("offsetZoom").value;
+        const uv = zoom === "" ? [.5, .5] : sidelineEightSaved.measurement.bottomUV[Number(zoom)];
+        const fraction = zoom === "" ? 1 : .45;
+        const x = clamp(uv[0] - fraction / 2, 0, 1 - fraction);
+        const y = clamp(uv[1] - fraction / 2, 0, 1 - fraction);
+        const rect = sidelineVideoRect(w, h);
+        const vw = sidelineVideo.videoWidth, vh = sidelineVideo.videoHeight;
+        ctx.drawImage(sidelineVideo, x*vw, y*vh, fraction*vw, fraction*vh, rect.x, rect.y, rect.w, rect.h);
+        const delayed = offsetPlayer(sidelineFrame(now / 1000).snap);
+        if (!handReady || !usableOffsetHand(delayed, now) || delayed.courtSampleId !== p.courtSampleId ||
+            delayed.offsetRevision !== p.offsetRevision) hint = "等待所选头显定位并上报右手柄。";
+        else if (!contactOffset || tipSamples.length) hint = "请先校准手柄上用于碰地贴的接触点。";
+        else {
+          const point = vecAdd(delayed.rightHandPos, quatRotate(delayed.rightHandRot, contactOffset));
+          const [a, b, depth] = cameraCoordinates(sidelineCalibration, point);
+          const u = (.5 + a / depth - x) / fraction, v = (.5 + b / depth - y) / fraction;
+          if (!(depth > 0 && u >= 0 && u <= 1 && v >= 0 && v <= 1)) hint = "接触点在当前画面外，请移到所选地贴或切回全景。";
+          else {
+            const px = rect.x + u*rect.w, py = rect.y + v*rect.h;
+            ctx.beginPath();
+            for (const [dx, dy] of [[1,0], [-1,0], [0,1], [0,-1]]) {
+              ctx.moveTo(px + 4*dx, py + 4*dy);
+              ctx.lineTo(px + 15*dx, py + 15*dy);
+            }
+            ctx.lineWidth = 5; ctx.strokeStyle = "#10131a"; ctx.stroke();
+            ctx.lineWidth = 2.5; ctx.strokeStyle = "#5affd7"; ctx.stroke();
+          }
+        }
+      }
+    }
+    const status = $("offsetSideStatus");
+    const label = hint || "绿色空心十字显示这台 PICO 上报的右手柄接触点。";
+    if (status.textContent !== label) status.textContent = label;
+    sideCanConfirm = !hint;
+    $("offsetConfirm").disabled = !sideCanConfirm || offsetBusy || !p?.courtSampleId || p.alignmentConfirmed;
   }
 
   function updateOffsetValues(snap) {
@@ -1482,7 +1661,8 @@
     $("offsetApprovalStatus").textContent = !p.online || !p.located ? headsetWaitMessage(p)
       : !ready ? "等待头显应用当前偏移"
       : p.alignmentConfirmed ? "已确认对齐" : "头显已应用 · 请核对四角后确认";
-    $("offsetConfirm").disabled = offsetBusy || !ready || p.alignmentConfirmed;
+    $("offsetConfirm").disabled = offsetBusy || !ready || p.alignmentConfirmed ||
+      ($("offsetSource").value === "sideline" && !sideCanConfirm);
   }
 
   function openOffsetDialog(player) {
@@ -1500,6 +1680,7 @@
       const buttons = $("offsetDialog").querySelectorAll(`[data-offset-axis="${axis}"]:not([data-offset-corner])`);
       buttons.forEach((button, index) => { button.textContent = `${directions[index]} ${steps[axis === "yaw" ? 1 : 0]}`; });
     }
+    initOffsetSide();
     updateOffsetValues(roomState);
     $("offsetDialog").showModal();
     if (manual) {
@@ -1516,14 +1697,23 @@
 
   $("offsetDialog").addEventListener("close", () => {
     if (!offsetFpvPlaceholder || $("offsetDialog").open) return;
+    if (offsetNativeCast?.panel) offsetNativeCast = null;
     offsetFpvPlaceholder.replaceWith($("fpvLayer"));
     offsetFpvPlaceholder = null;
-    if (displayCaptureDeviceId) stopDisplayCapture(true);
+    if (captureFromOffset) stopDisplayCapture(true);
     mainFpvState.retryAfter = 0;
     syncMainFpvStream();
     syncWallTiles();
     updateCaptureButtons();
   });
+  function connectNativeCast(panel) {
+    const device = getDeviceInfo(panel ? offsetClientId : watchPlayerId);
+    if (!device?.ip) return;
+    offsetNativeCast = { id: device.id, ip: device.ip, panel, nextAt: 0 };
+    syncOffsetNativeCast();
+  }
+  $("offsetNativeCast").addEventListener("click", () => connectNativeCast(true));
+  $("mainNativeCast").addEventListener("click", () => connectNativeCast(false));
   $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
   $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(true));
   $("offsetCorner").addEventListener("change", () => updateOffsetValues(roomState));
@@ -1857,7 +2047,7 @@
   }
 
   // Least squares via modified Gram-Schmidt. Reject rank-deficient marker layouts.
-  function solveCalibration(rows, values) {
+  function solveCalibration(rows, values, minDiagonal = 1e-7) {
     const n = rows[0].length;
     const basis = [];
     const upper = Array.from({ length: n }, () => Array(n).fill(0));
@@ -1869,7 +2059,7 @@
         for (let k = 0; k < rows.length; k++) column[k] -= upper[i][j] * basis[i][k];
       }
       upper[j][j] = Math.hypot(...column);
-      if (upper[j][j] < 1e-7) return null;
+      if (upper[j][j] < minDiagonal) return null;
       basis.push(column.map((value) => value / upper[j][j]));
     }
     const answer = basis.map((column) => dot(column, values));
@@ -2410,6 +2600,7 @@
         if ((!sidelineCalibration || saved?.method === "8-point-shared-height") && saved?.matrix?.length === 3 && isSidelineCalibrationCompatible(saved)
             && saved.matrix.every((row) => row.length === 4 && row.every(Number.isFinite))) {
           sidelineCalibration = saved.matrix;
+          if (saved.method === "8-point-shared-height") sidelineEightSaved = saved;
           if (saved.width > 0 && saved.height > 0) sidelineCalibDims = [saved.width, saved.height];
           savedMethod = saved.method;
           savedError = Number.isFinite(saved.rms) ? saved.rms : (Number.isFinite(saved.rmsPx) ? saved.rmsPx : 0);
@@ -3992,6 +4183,7 @@
     const previouslyLbe = previousAnchor === "lbe:origin";
     const previousPhase = roomState?.state;
     roomState = snap;
+    offsetSnapshotAt = arrived * 1000;
     if (previousPhase !== snap.state || previousAnchor !== snap.anchorId) syncYoloStartButton();
     $("sidelineFieldPhoto").hidden = !readFieldCalibration()?.photo;
     if (pendingCalibratedBackdrop) {
@@ -4266,10 +4458,11 @@
 
   async function startDisplayCapture(forOffset = false) {
     if (displayCapturePending) return;
-    const target = forOffset === true && offsetPreviewActive() ? offsetClientId : "";
+    const panel = forOffset === true && offsetPreviewActive();
+    const target = panel ? offsetClientId : watchPlayerId || "";
     const room = offsetRoomCode;
     const notify = (message) => {
-      if (target) $("offsetCaptureFeedback").textContent = message;
+      if (panel) $("offsetCaptureFeedback").textContent = message;
       else showToast(message);
     };
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -4283,7 +4476,7 @@
         video: true,
         audio: false,
       });
-      if (target && (!offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode)) {
+      if (panel ? !offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode : target !== (watchPlayerId || "")) {
         for (const item of stream.getTracks()) item.stop();
         return;
       }
@@ -4300,6 +4493,7 @@
       }
       displayCaptureStream = stream;
       displayCaptureDeviceId = target;
+      captureFromOffset = panel;
       const video = $("fpvCaptureVideo");
       if (video) {
         video.srcObject = stream;
@@ -4326,8 +4520,50 @@
   function fpvSelection() {
     const calibration = offsetPreviewActive();
     const id = calibration ? offsetClientId : watchPlayerId;
-    const capture = !calibration || displayCaptureDeviceId === id ? displayCaptureStream : null;
+    const capture = displayCaptureDeviceId === id || (!id && !calibration && !displayCaptureDeviceId) ? displayCaptureStream : null;
     return { calibration, id, capture, first: calibration || !broadcastOnly || camMode === "first" };
+  }
+
+  async function syncOffsetNativeCast() {
+    const selected = offsetNativeCast;
+    const device = selected && getDeviceInfo(selected.id);
+    if (!selected || device?.ip !== selected.ip || performance.now() < selected.nextAt) return;
+    if (selected.panel ? !offsetPreviewActive() || selected.id !== offsetClientId : selected.id !== watchPlayerId) return;
+
+    // PICO's LAN screencast shows its authorization dialog on the headset.
+    const endpoint = new URL("/cast", window.location.href);
+    endpoint.protocol = "http:";
+    endpoint.host = `${selected.ip}:3342`;
+    const castUrl = endpoint.href;
+    const rtmpUrl = `rtmp://${selected.ip}:3343/live/cast?hport=3342&hhost=http.flv`;
+    if ((device.rtmpUrl && device.rtmpUrl !== rtmpUrl) ||
+        (device.castUrl && device.castUrl !== castUrl)) return;
+
+    const button = $(selected.panel ? "offsetNativeCast" : "mainNativeCast");
+    const feedback = message => {
+      if (selected.panel) $("offsetCaptureFeedback").textContent = message;
+      else showToast(message);
+    };
+    button.disabled = true;
+    selected.nextAt = performance.now() + 25000;
+    try {
+      const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/cast`, { castUrl, rtmpUrl });
+      if (offsetNativeCast !== selected) return;
+      if (selected.panel ? !mainFpvState.live : !selected.notified) {
+        selected.notified = true;
+        feedback(data.whepUrl || data.castBridgeActive
+          ? "如头显弹出投屏确认，请在头显内允许，然后返回游戏。"
+          : "请保持头显唤醒，并在头显的「投屏」里开启浏览器投屏。");
+      }
+      await refreshDevices();
+    } catch (_) {
+      if (offsetNativeCast === selected) {
+        offsetNativeCast = null;
+        feedback("接入系统投屏失败，请重试。");
+      }
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function syncFpvWatchDemand() {
@@ -4369,6 +4605,8 @@
     const now = performance.now();
 
     const { calibration, id: targetId, capture, first } = fpvSelection();
+    const selectedDevice = getDeviceInfo(watchPlayerId);
+    $("mainNativeCast").hidden = broadcastOnly || !selectedDevice?.ip || selectedDevice.device !== "PICO";
 
     if (first && capture) {
       closeMainWhep();
@@ -4381,7 +4619,7 @@
       }
       capVideo.classList.add("live");
       layer.classList.add("active");
-      mainFpvState.id = null;
+      mainFpvState.id = targetId;
       mainFpvState.mode = "capture";
       mainFpvState.castUrl = "";
       mainFpvState.whepUrl = "";
@@ -4395,6 +4633,9 @@
     const dev = getDeviceInfo(targetId);
     const whepUrl = getDeviceWhepUrl(targetId);
     const castUrl = getDeviceCastUrl(targetId);
+    if (calibration) {
+      $("offsetNativeCast").hidden = !dev?.ip || Boolean(whepUrl || castUrl || (dev.hasFpv && dev.fpvSource === "cast"));
+    }
 
     // 1) Preferred for PICO 4 Ultra Enterprise: Zero-transcoding MediaMTX WebRTC WHEP
     const useWhep = Boolean(first && targetId && whepUrl && whepVideo && now >= mainFpvState.retryAfter);
@@ -4616,7 +4857,7 @@
     let mjpegBudget = MAX_CONCURRENT_MJPEG - 1; // Leave one connection available for the selected headcam.
     for (const it of items) {
       let desiredMode = "2d";
-      if (mainFpvState.id === it.id && ["webrtc", "mjpeg"].includes(mainFpvState.mode)) {
+      if (mainFpvState.id === it.id && ["webrtc", "mjpeg", "capture"].includes(mainFpvState.mode)) {
         desiredMode = "shared";
       } else if (it.whepUrl) {
         // WebRTC WHEP uses UDP media via MediaMTX: ALL 6 headsets can stream smoothly at once!
@@ -8664,6 +8905,7 @@ void main() {
     const replay = replayFrame(nowSec);
     const sideline = cameraOutput || camMode === "sideline";
     if (sideline || (!broadcastOnly && sidelineVideo.srcObject)) refreshSidelineCalibration();
+    if (offsetPreviewActive() && $("offsetSource").value === "sideline") drawOffsetSide(ts);
     const frame = sideline ? sidelineFrame(nowSec) : replay || {snap: roomState, time: nowSec};
     const {snap: frameState, time: visualTime} = frame;
     presentMatch(frameState);
@@ -8832,6 +9074,7 @@ void main() {
     refreshRooms();
     setInterval(() => refreshRooms(), 4000);
     setInterval(() => syncFpvWatchDemand(), 2500);
+    setInterval(syncOffsetNativeCast, 5000);
     setInterval(() => {
       if (!eventSource || !activeCode || (performance.now() - lastDevicesPushMs > 1200)) {
         refreshDevices();

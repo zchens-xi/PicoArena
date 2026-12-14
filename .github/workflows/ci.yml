@@ -53,7 +53,7 @@ jobs:
       - name: Verify server/ and PicoArena/Server/ parity
         run: |
           set -euo pipefail
-          for f in arena_server.py dashboard.html test_server.py; do
+          for f in arena_server.py dashboard.html test_server.py test_hand_contact_ui.js 运行与部署.md; do
             diff -u "server/$f" "PicoArena/Server/$f"
           done
 
@@ -468,7 +468,7 @@ jobs:
           from pathlib import Path
 
           pxr = Path("PicoArena/Assets/Resources/PXR_ProjectSetting.asset").read_text(encoding="utf-8", errors="replace")
-          assert "mrSafeguard: 0" in pxr, "PXR_ProjectSetting.asset must have mrSafeguard: 0"
+          assert any(line.strip() == "mrSafeguard: 1" for line in pxr.splitlines()), "PXR_ProjectSetting.asset must have mrSafeguard: 1"
 
           apk = Path("PicoArena/Builds/PicoArena-MR.apk")
           assert apk.is_file(), f"Missing {apk}"
