@@ -12,6 +12,19 @@ namespace PicoArena
         internal static Pose ApplyLocalAdjustment(Pose anchor, Vector3 translation, float yaw) =>
             new Pose(anchor.position + anchor.rotation * translation, anchor.rotation * Quaternion.Euler(0f, yaw, 0f));
 
+        internal enum DragAxis { Undecided, Floor, Height }
+
+        internal static DragAxis ResolveCornerDrag(Vector3 delta, DragAxis locked)
+        {
+            if (locked != DragAxis.Undecided) return locked;
+            float horizontal = new Vector2(delta.x, delta.z).magnitude;
+            float vertical = Mathf.Abs(delta.y);
+            if (Mathf.Max(horizontal, vertical) < .025f) return DragAxis.Undecided;
+            if (horizontal > vertical * 1.25f) return DragAxis.Floor;
+            if (vertical > horizontal * 1.25f) return DragAxis.Height;
+            return DragAxis.Undecided;
+        }
+
         internal const float CourtSizeTolerance = 0.30f;
 
         internal static bool TryFitCourt(Vector3[] corners, out Pose pose, out Vector2 size)

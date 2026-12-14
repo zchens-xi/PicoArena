@@ -98,7 +98,7 @@ namespace PicoArena
     }
 
     [DefaultExecutionOrder(-50)]
-    public sealed class ArenaProbe : MonoBehaviour
+    public sealed partial class ArenaProbe : MonoBehaviour
     {
         private const float PreviewDistance = 2.2f;
         private const float AlignDuration = 0.40f;
@@ -201,6 +201,9 @@ namespace PicoArena
         private void InvalidateManualTrackingOrigin()
         {
             savedManualAnchor = null;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            ResetManualRuntime();
+#endif
             if (!IsManualRoomAlignment)
                 return;
             ResetManualCapture();
@@ -213,8 +216,11 @@ namespace PicoArena
             UnityEngine.Pose pose = ArenaSpace.ApplyCourtCornerOffsets(savedManualPose, savedManualSize, manualCornerOffsets);
             SetTrackedArenaPose(pose.position, pose.rotation);
             MeasuredCourtSize = savedManualSize;
+            manualCornerCount = 4;
+            manualFloorHeight = savedManualPose.position.y;
+            System.Array.Copy(savedManualPoints, manualCorners, 4);
             SharedAnchorLocated = true;
-            SharedAnchorStatus = $"四角已采集 · {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 短按右手 A 重测地面和四角";
+            SharedAnchorStatus = $"四角已采集 · {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 右手握键拖角，短按 A 重测";
         }
 
         internal void SetManualCourtOffsets(float[] offsets)
@@ -230,9 +236,14 @@ namespace PicoArena
         {
             savedManualAnchor = currentRoomAnchor;
             savedManualPose = court;
+            System.Array.Copy(manualCorners, savedManualPoints, 4);
             savedManualSize = size;
             savedManualSampleId = Guid.NewGuid().ToString("N");
             RestoreManualCourt();
+#if UNITY_ANDROID && !UNITY_EDITOR
+            manualSaveNeeded = true;
+            manualRetryAt = 0f;
+#endif
         }
 
         internal void SetRoomAnchor(string anchorId)
@@ -244,6 +255,9 @@ namespace PicoArena
             currentRoomAnchor = anchorId ?? "";
             if ((wasManual || IsManualRoomAlignment) && previousAnchor != currentRoomAnchor)
             {
+#if UNITY_ANDROID && !UNITY_EDITOR
+                ResetManualRuntime();
+#endif
                 ResetManualCapture();
                 manualCornerOffsets = null;
                 SharedAnchorLocated = false;
@@ -792,7 +806,11 @@ namespace PicoArena
         private void OnApplicationPause(bool paused)
         {
             if (paused)
+            {
+                PauseManualInteraction();
                 return;
+            }
+            RecheckManualAnchor();
             ApplyPassthrough();
             reapplyPassthroughAt = Time.unscaledTime + 0.25f;
         }
@@ -800,7 +818,10 @@ namespace PicoArena
         private void OnApplicationFocus(bool focused)
         {
             if (!focused)
+            {
+                PauseManualInteraction();
                 return;
+            }
             if (lbeStatusRead)
             {
                 lbeStatusRequest = null;
@@ -1017,12 +1038,25 @@ namespace PicoArena
 
         private void PollManualRoomAlignment()
         {
+            UpdateManualStorage();
             InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            if ((SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
+            if (IsCombatActive || (SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
                 !Application.isFocused || !mainCam || !mainCam.transform.parent ||
-                !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed))
+                !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed) ||
+                !right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked ||
+                !right.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position) ||
+                !right.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
             {
-                manualButtonHeld = true;
+                PauseManualInteraction();
+                return;
+            }
+            Transform space = mainCam.transform.parent;
+            Vector3 controllerPosition = space.TransformPoint(position);
+            var ray = new Ray(controllerPosition, space.TransformDirection(rotation * Vector3.forward));
+            bool grip = right.TryGetFeatureValue(CommonUsages.gripButton, out bool held) && held;
+            if (UpdateManualInteraction(controllerPosition, ray, grip))
+            {
+                manualButtonHeld = pressed;
                 manualButtonPressedAt = null;
                 return;
             }
@@ -1042,15 +1076,9 @@ namespace PicoArena
             if (longPress)
                 return;
 
-            if (!right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked
-                || !right.TryGetFeatureValue(CommonUsages.devicePosition, out Vector3 position)
-                || !right.TryGetFeatureValue(CommonUsages.deviceRotation, out Quaternion rotation))
-                return;
-
-            Transform trackingSpace = mainCam.transform.parent;
-            Vector3 controllerPosition = trackingSpace.TransformPoint(position);
             if (SharedAnchorLocated)
             {
+                ForgetManualRecord();
                 savedManualAnchor = null;
                 ResetManualCapture();
                 SharedAnchorLocated = false;
@@ -1060,13 +1088,15 @@ namespace PicoArena
 
             if (!manualFloorHeight.HasValue)
             {
+                // A deliberate first sample takes priority over an outstanding relocalization.
+                ForgetManualRecord();
                 manualFloorHeight = controllerPosition.y - ControllerRestHeight;
+                floorPreviewCenter = controllerPosition;
                 SharedAnchorStatus = "地面高度已记录 · 站在蓝方朝向红方，指向蓝左角（1/4），短按右手 A";
                 Debug.Log($"[PicoArena] Manual floor height recorded: {manualFloorHeight.Value:F3} m.");
                 return;
             }
 
-            var ray = new Ray(controllerPosition, trackingSpace.TransformDirection(rotation * Vector3.forward));
             var floor = new Plane(Vector3.up, Vector3.up * manualFloorHeight.Value);
             if (ray.direction.y >= -0.1f || !floor.Raycast(ray, out float distance) || distance > 12f)
             {
@@ -1083,8 +1113,8 @@ namespace PicoArena
 
             if (!ArenaSpace.TryFitCourt(manualCorners, out var court, out Vector2 size))
             {
-                manualCornerCount = 0;
-                SharedAnchorStatus = "四角未组成有效矩形 · 面向红方，从蓝左角重新短按右手 A";
+                manualCornerCount = 3;
+                SharedAnchorStatus = "四角未组成有效矩形 · 可握住前三角调整，再指向红左按 A";
                 return;
             }
 
@@ -1911,6 +1941,7 @@ namespace PicoArena
 
         private void OnDisable()
         {
+            DisposeManualVisuals();
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
             PXR_Plugin.System.RecenterSuccess -= InvalidateManualTrackingOrigin;
             PassthroughActive = false;

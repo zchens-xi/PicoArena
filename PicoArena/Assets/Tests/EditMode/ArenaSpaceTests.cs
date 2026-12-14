@@ -7,6 +7,20 @@ namespace PicoArena.Tests.EditMode
     public sealed class ArenaSpaceTests
     {
         [Test]
+        public void GripDragIgnoresJitterAndLocksOneAxisUntilRelease()
+        {
+            var free = ArenaSpace.DragAxis.Undecided;
+            Assert.AreEqual(free, ArenaSpace.ResolveCornerDrag(new Vector3(.01f, .01f, 0), free));
+            Assert.AreEqual(free, ArenaSpace.ResolveCornerDrag(new Vector3(.04f, .04f, 0), free));
+            var floor = ArenaSpace.ResolveCornerDrag(new Vector3(.05f, .01f, -.02f), free);
+            var height = ArenaSpace.ResolveCornerDrag(new Vector3(.01f, -.05f, .01f), free);
+            Assert.AreEqual(ArenaSpace.DragAxis.Floor, floor);
+            Assert.AreEqual(ArenaSpace.DragAxis.Height, height);
+            Assert.AreEqual(floor, ArenaSpace.ResolveCornerDrag(Vector3.up, floor));
+            Assert.AreEqual(height, ArenaSpace.ResolveCornerDrag(Vector3.right, height));
+        }
+
+        [Test]
         public void FourCornersFitMeasuredCourtWithBlueToRedHeading()
         {
             Vector3 center = new Vector3(2f, -0.82f, 3f);

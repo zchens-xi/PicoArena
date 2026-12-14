@@ -896,6 +896,7 @@
         <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集">
           <span id="fpvSignal" role="status"></span>
           <a class="cam-btn btn" id="openPicoCast" target="_blank" rel="noopener" hidden>打开 PICO 投屏 ↗</a>
+          <button class="cam-btn" id="mainNativeCast" type="button" hidden>连接所选头显实景</button>
           <button class="cam-btn" id="btnStartCapture" type="button">采集头显投屏</button>
           <button class="cam-btn" id="btnStopCapture" type="button" hidden>停止采集</button>
         </div>
@@ -1467,6 +1468,7 @@
   let offsetBusy = false;
   let offsetFpvPlaceholder = null;
   let offsetNativeCast = null;
+  let captureFromOffset = false;
 
   function offsetPlayer(snap) {
     if (snap?.code !== offsetRoomCode || snap.anchorId !== offsetAnchorId) return null;
@@ -1695,21 +1697,23 @@
 
   $("offsetDialog").addEventListener("close", () => {
     if (!offsetFpvPlaceholder || $("offsetDialog").open) return;
-    offsetNativeCast = null;
+    if (offsetNativeCast?.panel) offsetNativeCast = null;
     offsetFpvPlaceholder.replaceWith($("fpvLayer"));
     offsetFpvPlaceholder = null;
-    if (displayCaptureDeviceId) stopDisplayCapture(true);
+    if (captureFromOffset) stopDisplayCapture(true);
     mainFpvState.retryAfter = 0;
     syncMainFpvStream();
     syncWallTiles();
     updateCaptureButtons();
   });
-  $("offsetNativeCast").addEventListener("click", () => {
-    const device = getDeviceInfo(offsetClientId);
-    if (!offsetPreviewActive() || !device?.ip) return;
-    offsetNativeCast = { id: device.id, ip: device.ip, nextAt: 0 };
+  function connectNativeCast(panel) {
+    const device = getDeviceInfo(panel ? offsetClientId : watchPlayerId);
+    if (!device?.ip) return;
+    offsetNativeCast = { id: device.id, ip: device.ip, panel, nextAt: 0 };
     syncOffsetNativeCast();
-  });
+  }
+  $("offsetNativeCast").addEventListener("click", () => connectNativeCast(true));
+  $("mainNativeCast").addEventListener("click", () => connectNativeCast(false));
   $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
   $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(true));
   $("offsetCorner").addEventListener("change", () => updateOffsetValues(roomState));
@@ -4454,10 +4458,11 @@
 
   async function startDisplayCapture(forOffset = false) {
     if (displayCapturePending) return;
-    const target = forOffset === true && offsetPreviewActive() ? offsetClientId : "";
+    const panel = forOffset === true && offsetPreviewActive();
+    const target = panel ? offsetClientId : watchPlayerId || "";
     const room = offsetRoomCode;
     const notify = (message) => {
-      if (target) $("offsetCaptureFeedback").textContent = message;
+      if (panel) $("offsetCaptureFeedback").textContent = message;
       else showToast(message);
     };
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -4471,7 +4476,7 @@
         video: true,
         audio: false,
       });
-      if (target && (!offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode)) {
+      if (panel ? !offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode : target !== (watchPlayerId || "")) {
         for (const item of stream.getTracks()) item.stop();
         return;
       }
@@ -4488,6 +4493,7 @@
       }
       displayCaptureStream = stream;
       displayCaptureDeviceId = target;
+      captureFromOffset = panel;
       const video = $("fpvCaptureVideo");
       if (video) {
         video.srcObject = stream;
@@ -4514,15 +4520,15 @@
   function fpvSelection() {
     const calibration = offsetPreviewActive();
     const id = calibration ? offsetClientId : watchPlayerId;
-    const capture = !calibration || displayCaptureDeviceId === id ? displayCaptureStream : null;
+    const capture = displayCaptureDeviceId === id || (!id && !calibration && !displayCaptureDeviceId) ? displayCaptureStream : null;
     return { calibration, id, capture, first: calibration || !broadcastOnly || camMode === "first" };
   }
 
   async function syncOffsetNativeCast() {
     const selected = offsetNativeCast;
     const device = selected && getDeviceInfo(selected.id);
-    if (!selected || !offsetPreviewActive() || selected.id !== offsetClientId ||
-        device?.ip !== selected.ip || performance.now() < selected.nextAt) return;
+    if (!selected || device?.ip !== selected.ip || performance.now() < selected.nextAt) return;
+    if (selected.panel ? !offsetPreviewActive() || selected.id !== offsetClientId : selected.id !== watchPlayerId) return;
 
     // PICO's LAN screencast shows its authorization dialog on the headset.
     const endpoint = new URL("/cast", window.location.href);
@@ -4533,23 +4539,27 @@
     if ((device.rtmpUrl && device.rtmpUrl !== rtmpUrl) ||
         (device.castUrl && device.castUrl !== castUrl)) return;
 
-    const button = $("offsetNativeCast");
-    const feedback = $("offsetCaptureFeedback");
+    const button = $(selected.panel ? "offsetNativeCast" : "mainNativeCast");
+    const feedback = message => {
+      if (selected.panel) $("offsetCaptureFeedback").textContent = message;
+      else showToast(message);
+    };
     button.disabled = true;
     selected.nextAt = performance.now() + 25000;
     try {
       const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/cast`, { castUrl, rtmpUrl });
       if (offsetNativeCast !== selected) return;
-      if (!mainFpvState.live) {
-        feedback.textContent = data.whepUrl || data.castBridgeActive
+      if (selected.panel ? !mainFpvState.live : !selected.notified) {
+        selected.notified = true;
+        feedback(data.whepUrl || data.castBridgeActive
           ? "如头显弹出投屏确认，请在头显内允许，然后返回游戏。"
-          : "请保持头显唤醒，并在头显的「投屏」里开启浏览器投屏。";
+          : "请保持头显唤醒，并在头显的「投屏」里开启浏览器投屏。");
       }
       await refreshDevices();
     } catch (_) {
       if (offsetNativeCast === selected) {
         offsetNativeCast = null;
-        feedback.textContent = "接入系统投屏失败，请重试。";
+        feedback("接入系统投屏失败，请重试。");
       }
     } finally {
       button.disabled = false;
@@ -4595,6 +4605,8 @@
     const now = performance.now();
 
     const { calibration, id: targetId, capture, first } = fpvSelection();
+    const selectedDevice = getDeviceInfo(watchPlayerId);
+    $("mainNativeCast").hidden = broadcastOnly || !selectedDevice?.ip || selectedDevice.device !== "PICO";
 
     if (first && capture) {
       closeMainWhep();
@@ -4607,7 +4619,7 @@
       }
       capVideo.classList.add("live");
       layer.classList.add("active");
-      mainFpvState.id = null;
+      mainFpvState.id = targetId;
       mainFpvState.mode = "capture";
       mainFpvState.castUrl = "";
       mainFpvState.whepUrl = "";
@@ -4845,7 +4857,7 @@
     let mjpegBudget = MAX_CONCURRENT_MJPEG - 1; // Leave one connection available for the selected headcam.
     for (const it of items) {
       let desiredMode = "2d";
-      if (mainFpvState.id === it.id && ["webrtc", "mjpeg"].includes(mainFpvState.mode)) {
+      if (mainFpvState.id === it.id && ["webrtc", "mjpeg", "capture"].includes(mainFpvState.mode)) {
         desiredMode = "shared";
       } else if (it.whepUrl) {
         // WebRTC WHEP uses UDP media via MediaMTX: ALL 6 headsets can stream smoothly at once!
