@@ -1304,9 +1304,7 @@ namespace PicoArena
                     (Mathf.Abs(measured.x - r.courtWidth) > ArenaSpace.CourtSizeTolerance
                     || Mathf.Abs(measured.y - r.courtLength) > ArenaSpace.CourtSizeTolerance);
                 anchorStatus = mismatch ? "四角尺寸与房间不符 · 短按右手 A 重新测量同一组角标"
-                    : self != null && self.located && probe.SharedAnchorLocated
-                        ? $"四点定位完成 · {r.courtWidth:F2} × {r.courtLength:F2} 米 · 等待开赛"
-                        : probe.SharedAnchorStatus;
+                    : probe.SharedAnchorStatus;
                 rulesColor = self != null && self.located && !mismatch ? PracticeStage.Cyan : PracticeStage.Gold;
             }
             else if (probe.SharedAnchorLocated)

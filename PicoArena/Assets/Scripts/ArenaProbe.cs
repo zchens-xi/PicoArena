@@ -125,7 +125,7 @@ namespace PicoArena
         private const float ControllerRestHeight = 0.04f;
         private float? manualFloorHeight;
         private int manualCornerCount;
-        // A manual room ID identifies one physical layout for this XR session.
+        // Only valid while the current tracking origin is continuous.
         private string savedManualAnchor;
         private UnityEngine.Pose savedManualPose;
         private Vector2 savedManualSize;
@@ -198,7 +198,7 @@ namespace PicoArena
             MeasuredCourtSize = Vector2.zero;
         }
 
-        private void InvalidateManualTrackingOrigin()
+        internal void InvalidateManualTrackingOrigin()
         {
             savedManualAnchor = null;
 #if UNITY_ANDROID && !UNITY_EDITOR
@@ -208,7 +208,8 @@ namespace PicoArena
                 return;
             ResetManualCapture();
             SharedAnchorLocated = false;
-            SharedAnchorStatus = "追踪原点已变更 · " + ManualFloorPrompt;
+            hasTrackedPose = false;
+            SharedAnchorStatus = ManualFloorPrompt;
         }
 
         private void RestoreManualCourt()
@@ -241,8 +242,7 @@ namespace PicoArena
             savedManualSampleId = Guid.NewGuid().ToString("N");
             RestoreManualCourt();
 #if UNITY_ANDROID && !UNITY_EDITOR
-            manualSaveNeeded = true;
-            manualRetryAt = 0f;
+            StoreSurvey();
 #endif
         }
 
@@ -257,6 +257,8 @@ namespace PicoArena
             {
 #if UNITY_ANDROID && !UNITY_EDITOR
                 ResetManualRuntime();
+                // A room disconnect may span a tracking reset without a Unity pause event.
+                savedManualAnchor = null;
 #endif
                 ResetManualCapture();
                 manualCornerOffsets = null;
@@ -658,11 +660,19 @@ namespace PicoArena
             SharingAnchor = false;
         }
 
+        private readonly List<XRInputSubsystem> manualInputs = new List<XRInputSubsystem>();
+
         private void OnEnable()
         {
+            using (var build = new AndroidJavaClass("android.os.Build"))
+                PXR_Plugin.System.ProductName = CourtRecovery.AnchorProduct(
+                    build.GetStatic<string>("MODEL"), PXR_Plugin.System.ProductName);
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
             PXR_Plugin.System.RecenterSuccess += InvalidateManualTrackingOrigin;
+            PXR_Plugin.System.UserPresenceChangedAction += ManualPresenceChanged;
+            SubsystemManager.GetSubsystems(manualInputs);
+            foreach (var input in manualInputs) input.trackingOriginUpdated += ManualOriginChanged;
             AcquireEnterpriseMarkerService();
         }
 
@@ -805,23 +815,19 @@ namespace PicoArena
 
         private void OnApplicationPause(bool paused)
         {
-            if (paused)
-            {
-                PauseManualInteraction();
-                return;
-            }
-            RecheckManualAnchor();
+            manualPaused = paused;
+            InvalidateManualTrackingOrigin();
+            if (paused) return;
+            manualRemoved = false;
             ApplyPassthrough();
             reapplyPassthroughAt = Time.unscaledTime + 0.25f;
         }
 
         private void OnApplicationFocus(bool focused)
         {
-            if (!focused)
-            {
-                PauseManualInteraction();
-                return;
-            }
+            InvalidateManualTrackingOrigin();
+            if (!focused) return;
+            manualRemoved = false;
             if (lbeStatusRead)
             {
                 lbeStatusRequest = null;
@@ -1040,7 +1046,7 @@ namespace PicoArena
         {
             UpdateManualStorage();
             InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            if (IsCombatActive || (SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
+            if (!manualTracking || IsCombatActive || (SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
                 !Application.isFocused || !mainCam || !mainCam.transform.parent ||
                 !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed) ||
                 !right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked ||
@@ -1078,10 +1084,7 @@ namespace PicoArena
 
             if (SharedAnchorLocated)
             {
-                ForgetManualRecord();
-                savedManualAnchor = null;
-                ResetManualCapture();
-                SharedAnchorLocated = false;
+                BeginManualSurvey();
                 SharedAnchorStatus = ManualFloorPrompt;
                 return;
             }
@@ -1089,7 +1092,7 @@ namespace PicoArena
             if (!manualFloorHeight.HasValue)
             {
                 // A deliberate first sample takes priority over an outstanding relocalization.
-                ForgetManualRecord();
+                BeginManualSurvey();
                 manualFloorHeight = controllerPosition.y - ControllerRestHeight;
                 floorPreviewCenter = controllerPosition;
                 SharedAnchorStatus = "地面高度已记录 · 站在蓝方朝向红方，指向蓝左角（1/4），短按右手 A";
@@ -1944,6 +1947,9 @@ namespace PicoArena
             DisposeManualVisuals();
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
             PXR_Plugin.System.RecenterSuccess -= InvalidateManualTrackingOrigin;
+            PXR_Plugin.System.UserPresenceChangedAction -= ManualPresenceChanged;
+            foreach (var input in manualInputs) input.trackingOriginUpdated -= ManualOriginChanged;
+            manualInputs.Clear();
             PassthroughActive = false;
             if (enterpriseMarkerAcquired)
             {

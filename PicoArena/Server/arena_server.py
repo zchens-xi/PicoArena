@@ -1893,6 +1893,8 @@ class ArenaRoom:
         self.anchor_id = ""
         self.court_size: Optional[Tuple[float, float]] = None
         self.manual_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
+        # A client ID lasts one process. Only a recovered survey can identify its corrections after restart.
+        self.sample_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
         self.manual_confirmations: Dict[str, Tuple[int, str]] = {}
         self.sideline_scan: Optional[SidelineRoomScan] = None
         self.paused_from = STATE_WAITING
@@ -1968,7 +1970,7 @@ class ArenaRoom:
                    for value, reference in zip((width, length), self.court_size))
 
     def ready_to_play(self, now: float) -> bool:
-        if self.anchor_id.startswith("manual:") and self.court_size is None:
+        if self.anchor_id.startswith("manual:") and (self.court_size is None or not self.players):
             return False
         if self.bot_training and self.has_pico_players() and not self.anchor_id:
             return False
@@ -2585,7 +2587,9 @@ class ArenaServer:
         mediamtx_bin: Optional[str] = None,
         mediamtx_ephemeral_ports: bool = False,
         build_hash_file: Optional[Path] = None,
+        court_directory: Optional[Path] = None,
     ) -> None:
+        self.court_directory = court_directory
         self.build_hash = load_build_hash(build_hash_file)
         self._lan_header = packet_header(self.build_hash)
         self.host = host
@@ -3641,6 +3645,54 @@ class ArenaServer:
                 return code
         raise RuntimeError("No available 4-digit room codes")
 
+    def _load_court(self, room: ArenaRoom) -> None:
+        if self.court_directory is None:
+            return
+        path = self.court_directory / f"court-{room.code}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            anchor = data["anchor"]
+            if not isinstance(anchor, str) or not re.fullmatch(r"manual:[0-9a-f]{32}", anchor):
+                raise ValueError("invalid anchor")
+            offsets = {}
+            entries = data["offsets"]
+            if not isinstance(entries, dict):
+                raise ValueError("invalid offsets")
+            for sample, (pose, revision, corners) in entries.items():
+                if (not re.fullmatch(r"[0-9a-f]{32}", sample) or type(revision) is not int
+                        or not 0 < revision <= 0xffffffff or not isinstance(pose, list) or len(pose) != 3
+                        or not isinstance(corners, list) or len(corners) not in (0, 8)
+                        or not all(type(v) in (float, int) and abs(v) <= limit
+                                   for v, limit in zip(pose + corners, [.5, .5, 20] + [.2] * 8))):
+                    raise ValueError("invalid correction")
+                offsets[sample] = (tuple(pose), revision, tuple(corners))
+            size = data["size"]
+            if size is not None and (not isinstance(size, list) or len(size) != 2 or not
+                    room.accept_court_measurement({"courtWidth": size[0], "courtLength": size[1]})):
+                raise ValueError("invalid court size")
+            room.anchor_id = anchor
+            room.sample_offsets = offsets
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.log(f"Cannot restore court {room.code}: {exc}")
+
+    def _save_court(self, room: ArenaRoom) -> None:
+        if self.court_directory is None:
+            return
+        path = self.court_directory / f"court-{room.code}.json"
+        try:
+            if not room.anchor_id.startswith("manual:"):
+                path.unlink(missing_ok=True)
+                return
+            self.court_directory.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"anchor": room.anchor_id, "size": room.court_size,
+                                       "offsets": room.sample_offsets}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            self.log(f"Cannot save court {room.code}: {exc}")
+
     def create_room(
         self,
         code: Optional[str] = None,
@@ -3668,6 +3720,10 @@ class ArenaServer:
             room = ArenaRoom(room_code, rules)
             if manual_court:
                 room.anchor_id = f"manual:{uuid.uuid4().hex}"
+                # Randomly allocated codes must never inherit an unrelated court.
+                if clean_in:
+                    self._load_court(room)
+                self._save_court(room)
             room.push_event(f"Room {room_code} created", "info")
             self.rooms[room_code] = room
             self.log(f"Created room {room_code} (rules={rules.to_dict()})")
@@ -3681,6 +3737,8 @@ class ArenaServer:
             room = self.rooms.pop(clean, None)
             if room is None:
                 return False
+            room.anchor_id = ""
+            self._save_court(room)
             for cid, p in list(room.players.items()):
                 self.client_room.pop(cid, None)
                 self._clear_player_addr(clean, p)
@@ -4346,16 +4404,30 @@ class ArenaServer:
                     player.tracking = False
             player.anchor_id = anchor_id
             court_was_set = room.court_size is not None
+            restored_offset = False
             if room.anchor_id.startswith("manual:") and player.device == "PICO":
+                sample = body.get("courtSampleId")
+                valid_sample = isinstance(sample, str) and re.fullmatch(r"[0-9a-f]{32}", sample)
+                if (player.tracking and anchor_id == room.anchor_id and valid_sample
+                        and not player.calibration_revision and sample in room.sample_offsets):
+                    saved = room.sample_offsets[sample]
+                    player.calibration, player.calibration_revision, player.court_corner_offsets = saved
+                    room.manual_offsets[player.client_id] = saved
+                    player.pose_history.clear()
+                    restored_offset = True
                 revision = body.get("offsetRevision", 0)
                 player.tracking = (player.tracking and anchor_id == room.anchor_id
                                    and type(revision) is int and revision == player.calibration_revision
                                    and room.accept_court_measurement(body))
-                sample = body.get("courtSampleId")
                 if anchor_id == room.anchor_id and sample == "":
                     player.court_sample_id = ""
-                elif player.tracking and isinstance(sample, str) and re.fullmatch(r"[0-9a-f]{32}", sample):
+                elif player.tracking and valid_sample:
                     player.court_sample_id = sample
+                    if player.calibration_revision and sample not in room.sample_offsets:
+                        room.sample_offsets[sample] = room.manual_offsets[player.client_id]
+                        self._save_court(room)
+                if not court_was_set and room.court_size is not None:
+                    self._save_court(room)
 
             published = False
             first_pico = next(
@@ -4381,7 +4453,7 @@ class ArenaServer:
                     room.push_event("场地锚点已发布，等待头显定位", "info")
                 published = True
 
-            if published or court_was_set != (room.court_size is not None) or player.is_located(room.anchor_id, now) != prev_located:
+            if published or restored_offset or court_was_set != (room.court_size is not None) or player.is_located(room.anchor_id, now) != prev_located:
                 outbox.extend(self._collect_room_state_packets(room))
         self._dispatch_udp(outbox)
 
@@ -6359,6 +6431,9 @@ class ArenaServer:
                                         player.tracking = False
                                         room.manual_offsets[player.client_id] = (
                                             adjustment, player.calibration_revision, corner_offsets)
+                                        if player.court_sample_id:
+                                            room.sample_offsets[player.court_sample_id] = room.manual_offsets[player.client_id]
+                                            server_ref._save_court(room)
                                     outbox.extend(server_ref._collect_room_state_packets(room))
                                 snap = room.to_spectator_state(now, fpv_meta_fn=None)
                         elif action == "anchor":
@@ -6393,6 +6468,7 @@ class ArenaServer:
                                         if room.anchor_id != norm_anchor:
                                             room.court_size = None
                                             room.manual_offsets.clear()
+                                            room.sample_offsets.clear()
                                             room.manual_confirmations.clear()
                                             manual_changed = (room.anchor_id.startswith("manual:")
                                                               or norm_anchor.startswith("manual:"))
@@ -6404,6 +6480,7 @@ class ArenaServer:
                                                     participant.court_corner_offsets = ()
                                                     participant.court_sample_id = ""
                                         room.anchor_id = norm_anchor
+                                        server_ref._save_court(room)
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
                                         elif norm_anchor.startswith("manual:"):
@@ -6990,6 +7067,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             enable_mediamtx=not args.no_mediamtx,
             mediamtx_bin=args.mediamtx_bin or None,
             build_hash_file=args.build_hash_file,
+            court_directory=Path(__file__).resolve().parent / "courts",
         )
         if default_room:
             server.create_room(code=default_room, manual_court=True)

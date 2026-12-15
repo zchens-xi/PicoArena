@@ -3756,7 +3756,9 @@
         ? missing.map(p => `${p.name || p.id} · ${headsetWaitMessage(p)}`).join("；")
         : snap.players.some(p => !p.online && !p.isBot)
           ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
-          : "请先设置场地校准方式，等待设备就绪";
+          : snap.anchorId?.startsWith("manual:") && !snap.players.length
+            ? (snap.courtWidth > 0 ? "已保存场地尺寸，等待选手入房定位" : "等待选手入房完成四点校准")
+            : "请先设置场地校准方式，等待设备就绪";
     }
     const manual = snap?.anchorId?.startsWith("manual:");
     const enable = $("btnSetManualAlignment");

@@ -267,7 +267,9 @@ class TestStartupRoom(unittest.TestCase):
             self.assertTrue(room.anchor_id.startswith("manual:"))
             self.assertFalse(room.ready_to_play(time.monotonic()))
 
-        with patch.object(srv.ArenaServer, "serve_forever", autospec=True, side_effect=check_room) as serve:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with patch.object(srv, "__file__", str(Path(temp.name) / "arena_server.py")), patch.object(srv.ArenaServer, "serve_forever", autospec=True, side_effect=check_room) as serve:
             with patch.object(srv.signal, "signal"):
                 self.assertEqual(srv.main(["--quiet", "--no-mediamtx"]), 0)
             serve.assert_called_once()
@@ -3299,6 +3301,53 @@ class TestArenaServerV2(unittest.TestCase):
         device.tracking(anchor, False, headsetWorn=True, courtSampleId="")
         cleared = self.wait_state(code, lambda s: not s["canStart"])
         self.assertEqual(cleared["players"][0]["courtSampleId"], "")
+
+    def test_court_survives_process_restart_but_not_explicit_reset(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.server.court_directory = Path(tmp.name)
+        code = "7611"
+        base = f"/api/rooms/{code}"
+        room = self.server.create_room(code, manual_court=True)
+        anchor = room.anchor_id
+        device = self.make_client("old", "PICO")
+        device.join(code, team=0, requires_arena_alignment=True)
+        device.recv_json(srv.MSG_ROOM_STATE)
+        measured = {"courtWidth": 4.2, "courtLength": 6.1, "courtSampleId": "c" * 32}
+        device.tracking(anchor, True, **measured)
+        self.wait_state(code, lambda snap: snap["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/offset", {
+            "id": "old", "expectedAnchorId": anchor, "axis": "yaw", "step": 1,
+        })[0], 200)
+
+        def restart():
+            server = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(tmp.name))
+            return server, server.create_room(code, manual_court=True)
+
+        fresh, restored = restart()
+        self.assertEqual(restored.anchor_id, anchor)
+        self.assertEqual(restored.court_size, (4.2, 6.1))
+        self.assertFalse(restored.players)
+        self.assertFalse(restored.ready_to_play(time.monotonic()))
+        addr = ("127.0.0.1", 3333)
+        player = restored.add_or_update_player("new", "PICO", "PICO", 0, addr, time.monotonic())
+        fresh.addr_room[addr] = (code, "new")
+        with patch.object(fresh, "_dispatch_udp"):
+            report = dict(measured, id="new", anchorId=anchor, located=True)
+            fresh._handle_tracking(report, addr, time.monotonic())
+            self.assertFalse(player.tracking)
+            self.assertEqual(player.calibration, (0, 0, .5))
+            fresh._handle_tracking(dict(report, offsetRevision=1), addr, time.monotonic())
+            self.assertTrue(player.tracking)
+        self.assertEqual(self.http_req("POST", base + "/anchor",
+            {"mode": "restartManual", "expectedAnchorId": anchor})[0], 200)
+        _, reset = restart()
+        self.assertNotEqual(reset.anchor_id, anchor)
+        self.assertEqual(reset.anchor_id, room.anchor_id)
+        self.assertIsNone(reset.court_size)
+        self.assertFalse(reset.sample_offsets)
+        self.server.delete_room(code)
+        self.assertNotEqual(restart()[1].anchor_id, reset.anchor_id)
 
     def test_manual_alignment_confirmation_follows_sample_and_revision(self) -> None:
         code = "7623"
