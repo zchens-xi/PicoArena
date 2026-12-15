@@ -899,7 +899,7 @@
         <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集">
           <span id="fpvSignal" role="status"></span>
           <a class="cam-btn btn" id="openPicoCast" target="_blank" rel="noopener" hidden>打开 PICO 投屏 ↗</a>
-          <button class="cam-btn" id="mainNativeCast" type="button" hidden>尝试直连投屏</button>
+          <button class="cam-btn" id="mainNativeCast" type="button" hidden>接入头显系统投屏</button>
           <button class="cam-btn" id="btnStartCapture" type="button">采集头显投屏</button>
           <button class="cam-btn" id="btnStopCapture" type="button" hidden>停止此路</button>
           <button class="cam-btn" id="btnStopAllCaptures" type="button" hidden>停止全部</button>
@@ -909,9 +909,10 @@
       <dialog class="studio-dialog" id="castHelp" aria-labelledby="castHelpHeading">
         <header><h2 id="castHelpHeading">PICO 4 · 接入系统投屏</h2><form method="dialog"><button class="btn" type="submit">关闭</button></form></header>
         <ol>
-          <li>电脑与头显接入同一局域网。在头显开启浏览器投屏，按提示在电脑打开投屏页面并在头显内允许。也可使用 PICO 开发者中心投屏。</li>
-          <li>回到游戏，先在投屏窗口确认同时看得到真实场地和游戏特效。若只有黑底和特效，导播台无法补回实景。</li>
-          <li>在「设备」中选择对应头显，点「采集头显投屏」，只共享这台头显的投屏标签页或窗口。每台重复一次。</li>
+          <li>电脑与头显接入同一局域网，头显保持唤醒。在头显的「投屏」里开启「投至浏览器」，看到「正在投屏到浏览器」即可。</li>
+          <li>在「设备」中选择这台头显，点「接入头显系统投屏」。头显会弹一次允许，佩戴者点「允许」后导播台自动取画面（裁判服务直接拉取头显的 FLV，无需共享窗口）。</li>
+          <li>如未自动出画，可退回旧方式：点「采集头显投屏」，只共享这台头显的投屏标签页或窗口。每台重复一次。</li>
+          <li>先在预监里确认同时看得到真实场地和游戏特效。若只有黑底和特效，说明头显内的投屏本身缺透视层，导播台无法补回实景。</li>
           <li>核对「第一视角」或「多机位」预监，点「切到节目」。OBS 请采集「节目输出」窗口。</li>
         </ol>
         <p>请在裁判电脑用 Chrome 或 Edge 打开 localhost 控制台。切换选手会保留已授权的投屏。结束后停止采集并关闭头显投屏。</p>
@@ -933,7 +934,7 @@
               <p>等待这台 PICO 的实景投屏</p>
             </div>
             <div class="offset-capture">
-              <button class="btn btn-xs" id="offsetNativeCast" type="button" hidden>连接 PICO 系统投屏</button>
+              <button class="btn btn-xs" id="offsetNativeCast" type="button" hidden>接入头显系统投屏</button>
               <button class="btn btn-xs" id="offsetCapture" type="button">采集此头显投屏窗口</button>
               <button class="btn btn-xs" id="offsetStopCapture" type="button" hidden>停止采集</button>
             </div>
@@ -4547,14 +4548,6 @@
     if (selected.panel ? !offsetPreviewActive() || selected.id !== offsetClientId : selected.id !== watchPlayerId) return;
 
     if (displayCaptures.has(selected.id) || (selected.panel && displayCaptures.has(alignmentCapture))) return;
-    // Some firmware exposes LAN cast endpoints. Registration alone does not prove video is available.
-    const endpoint = new URL("/cast", window.location.href);
-    endpoint.protocol = "http:";
-    endpoint.host = `${selected.ip}:3342`;
-    const castUrl = endpoint.href;
-    const rtmpUrl = `rtmp://${selected.ip}:3343/live/cast?hport=3342&hhost=http.flv`;
-    if ((device.rtmpUrl && device.rtmpUrl !== rtmpUrl) ||
-        (device.castUrl && device.castUrl !== castUrl)) return;
 
     const button = $(selected.panel ? "offsetNativeCast" : "mainNativeCast");
     const feedback = message => {
@@ -4564,19 +4557,27 @@
     button.disabled = true;
     selected.nextAt = performance.now() + 25000;
     try {
-      const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/cast`, { castUrl, rtmpUrl });
+      // The headset serves its own cast page and an HTTP-FLV stream on port 3342;
+      // the server asks the wearer once and pulls the FLV on demand, so the
+      // director PC never needs a screen-share picker.
+      const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/systemcast`, { ip: selected.ip });
       if (offsetNativeCast !== selected) return;
-      if (selected.panel ? !mainFpvState.live : !selected.notified) {
-        selected.notified = true;
-        feedback(data.whepUrl || data.castBridgeActive
-          ? "如头显弹出投屏确认，请在头显内允许，然后返回游戏。"
-          : "请保持头显唤醒，并在头显的「投屏」里开启浏览器投屏。");
+      if (data.consentFailed) {
+        feedback(data.consentError || "头显未允许投屏。请佩戴者在头显里重新开启「投屏 · 投至浏览器」。");
+        await refreshDevices();
+        return;
       }
+      selected.notified = true;
+      feedback(data.castBridgeActive
+        ? "系统投屏已接入，画面来自头显自身投屏。"
+        : "已在头显请求投屏，请佩戴者在头显内点「允许」，随后导播台会自动收到画面。");
       await refreshDevices();
-    } catch (_) {
+    } catch (error) {
       if (offsetNativeCast === selected) {
         offsetNativeCast = null;
-        feedback("接入系统投屏失败，请重试。");
+        feedback(error?.status === 502
+          ? "未发现头显的系统投屏服务：请先在头显里打开「投屏 · 投至浏览器」。"
+          : "接入系统投屏失败，请重试。");
       }
     } finally {
       button.disabled = false;

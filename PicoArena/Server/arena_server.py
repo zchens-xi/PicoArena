@@ -249,6 +249,15 @@ MAX_FPV_BYTES = 256 * 1024
 FPV_TTL_SEC = 60.0
 FPV_DEMAND_TTL_SEC = 5.0
 FPV_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# PICO 4 consumer headsets ship a cast web service on this port (page at /cast,
+# HTTP-FLV video at /test.flv).  The page drives the same control API we use here.
+PICO_SYSTEM_CAST_PORT = 3342
+PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC = 2.0
+PICO_SYSTEM_CAST_CONSENT_TIMEOUT_SEC = 75.0
+PICO_SYSTEM_CAST_HEARTBEAT_SEC = 8.0
+PICO_SYSTEM_CAST_SESSION_IDLE_SEC = 45.0
+PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC = 15.0
+CAST_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,64}$")
 MARKER_ANCHOR_RE = re.compile(r"^marker:([0-9]{1,4})$", re.IGNORECASE)
 MEDIAMTX_PATH_RE = re.compile(r"^(sideline|fpv_[A-Za-z0-9_-]{1,32})$")
 MEDIAMTX_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -1089,8 +1098,154 @@ class FpvSlot:
     cast_updated_at: float = 0.0
 
 
+class _PicoSystemCastClient:
+    """Talks to the cast web service that PICO 4 consumer headsets expose on port 3342.
+
+    The headset serves a browser page at /cast and an HTTP-FLV stream at /test.flv.
+    That page drives a tiny control API (cast_status / cast_initiative / cast_track /
+    cast_termination) which we call directly, so no browser window and no
+    screen-share picker is needed on the referee PC.
+    """
+
+    def __init__(self, host: str, port: int = PICO_SYSTEM_CAST_PORT) -> None:
+        self.host = host
+        self.port = int(port)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    @property
+    def cast_url(self) -> str:
+        return f"{self.base_url}/cast"
+
+    @property
+    def stream_url(self) -> str:
+        return f"{self.base_url}/test.flv"
+
+    def _post(self, path: str, timeout: float) -> Optional[Dict[str, Any]]:
+        payload = json.dumps({}).encode("utf-8")
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read(65536)
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    @staticmethod
+    def _ok(body: Optional[Dict[str, Any]]) -> bool:
+        if not body:
+            return False
+        return str(body.get("code", 0)).strip() == "0"
+
+    def status(self) -> Optional[Dict[str, Any]]:
+        """Probe the cast service; returns reported device info or None when unavailable."""
+        body = self._post("/api/cast_status", PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC)
+        if body is None or not self._ok(body):
+            return None
+        data = body.get("data")
+        return data if isinstance(data, dict) else {}
+
+    def initiate(self) -> Tuple[bool, str]:
+        """Ask the headset to start casting; blocks until the wearer allows it."""
+        body = self._post("/api/cast_initiative", PICO_SYSTEM_CAST_CONSENT_TIMEOUT_SEC)
+        if body is None:
+            return False, "头显无响应，请确认头显已唤醒并已开启「投至浏览器」"
+        if self._ok(body):
+            return True, ""
+        reason = str(body.get("message", "")).strip()
+        if reason == "somebody playing":
+            return False, "头显里上一路投屏还没结束，请在头显内点「结束投屏」后重试"
+        return False, (f"头显拒绝投屏：{reason}" if reason else "头显拒绝投屏")
+
+    def heartbeat(self) -> bool:
+        return self._ok(self._post("/api/cast_track", 4.0))
+
+    def terminate(self) -> None:
+        self._post("/api/cast_termination", 4.0)
+
+
+class _PicoSystemCastSession:
+    """Keeps one consumer-headset cast alive: asks once, then sends track heartbeats."""
+
+    def __init__(self, server: "ArenaServer", cid: str, client: _PicoSystemCastClient) -> None:
+        self._server = server
+        self.cid = cid
+        self.client = client
+        self.consent_ok = False
+        self.failed = False
+        self.error = ""
+        self.created_at = time.monotonic()
+        self.last_touch = self.created_at
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=f"picocast-session-{cid}", daemon=True)
+        self._thread.start()
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def touch(self) -> None:
+        self.last_touch = time.monotonic()
+
+    def stop(self, terminate: bool = True) -> None:
+        already_stopped = self._stop.is_set()
+        self._stop.set()
+        if terminate and not already_stopped:
+            try:
+                self.client.terminate()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        try:
+            confirmed, reason = self.client.initiate()
+            if not confirmed:
+                self.failed = True
+                self.error = reason
+                self._server.log(
+                    f"[PICO-CAST] {self.cid}: cast request rejected ({self.client.base_url}): {reason}"
+                )
+                self._server._drop_system_cast(self.cid, self, reason)
+                return
+            self.consent_ok = True
+            self._server.log(f"[PICO-CAST] {self.cid}: headset confirmed cast from {self.client.base_url}")
+            misses = 0
+            while not self._stop.wait(PICO_SYSTEM_CAST_HEARTBEAT_SEC):
+                if time.monotonic() - self.last_touch > PICO_SYSTEM_CAST_SESSION_IDLE_SEC:
+                    self._server.log(f"[PICO-CAST] {self.cid}: no viewer refresh, releasing headset cast")
+                    break
+                if self.client.heartbeat():
+                    misses = 0
+                    continue
+                misses += 1
+                if misses >= 3:
+                    self.failed = True
+                    self.error = "头显已停止投屏"
+                    self._server.log(f"[PICO-CAST] {self.cid}: headset stopped answering, casting ended")
+                    self._server._drop_system_cast(self.cid, self, self.error)
+                    break
+        finally:
+            if not self._stop.is_set():
+                self._stop.set()
+            try:
+                self.client.terminate()
+            except Exception:
+                pass
+
+
 class _PicoCastBridgeWorker:
-    """Pulls a PICO Cast RTMP/RTSP stream via ffmpeg and feeds JPEG frames into ArenaServer."""
+    """Pulls a PICO Cast RTMP/RTSP/HTTP-FLV stream via ffmpeg and feeds JPEG frames into ArenaServer."""
 
     def __init__(self, server: "ArenaServer", cid: str, stream_url: str) -> None:
         self._server = server
@@ -1128,6 +1283,9 @@ class _PicoCastBridgeWorker:
         if not ffmpeg_bin:
             return
         while not self._stop.is_set():
+            # `-avioflags direct` unblocks RTMP/RTSP reads but makes the FLV demuxer
+            # mis-parse HTTP-FLV (PICO 4 consumer headsets serve /test.flv this way).
+            pull_http = self.stream_url.lower().startswith(("http://", "https://"))
             cmd = [
                 ffmpeg_bin,
                 "-nostdin",
@@ -1137,8 +1295,10 @@ class _PicoCastBridgeWorker:
                 "nobuffer",
                 "-flags",
                 "low_delay",
-                "-avioflags",
-                "direct",
+            ]
+            if not pull_http:
+                cmd += ["-avioflags", "direct"]
+            cmd += [
                 "-probesize",
                 "32768",
                 "-analyzeduration",
@@ -2342,6 +2502,8 @@ class ArenaServer:
         self._cast_lock = threading.Lock()
         self._cast_info: Dict[str, Dict[str, Any]] = {}
         self._cast_workers: Dict[str, _PicoCastBridgeWorker] = {}
+        self._system_casts: Dict[str, _PicoSystemCastSession] = {}
+        self._system_cast_failure: Dict[str, Tuple[float, str]] = {}
         self._mediamtx: Optional[_MediaMtxManager] = None
 
         # Shared SSE serialization cache (builds JSON once per 30Hz interval outside self.lock)
@@ -2703,14 +2865,16 @@ class ArenaServer:
         bridge_live = False
         with self._cast_lock:
             info = self._cast_info.get(norm_cid)
-            clean_rtmp = ""
+            pull_url = ""
             if info and (ts - float(info.get("updatedAt", 0.0))) <= FPV_TTL_SEC:
-                clean_rtmp = str(info.get("rtmpUrl", ""))
+                # A consumer headset's HTTP-FLV endpoint is pulled by ffmpeg directly;
+                # an enterprise headset's RTMP stream is normally served by MediaMTX.
+                pull_url = str(info.get("streamUrl", "")) or str(info.get("rtmpUrl", ""))
             existing = self._cast_workers.get(norm_cid)
-            if want_ffmpeg and clean_rtmp:
-                if existing is None or existing.stream_url != clean_rtmp:
+            if want_ffmpeg and pull_url:
+                if existing is None or existing.stream_url != pull_url:
                     old_worker = existing
-                    existing = _PicoCastBridgeWorker(self, norm_cid, clean_rtmp)
+                    existing = _PicoCastBridgeWorker(self, norm_cid, pull_url)
                     self._cast_workers[norm_cid] = existing
                 bridge_live = existing.is_live(ts)
             elif existing is not None:
@@ -2720,10 +2884,13 @@ class ArenaServer:
             old_worker.stop()
         return bridge_live
 
-    def _register_cast_urls(self, cid: str, cast_url: str, rtmp_url: str) -> Tuple[str, str, bool, bool]:
+    def _register_cast_urls(
+        self, cid: str, cast_url: str, rtmp_url: str, stream_url: str = ""
+    ) -> Tuple[str, str, bool, bool]:
         norm_cid = normalize_client_id(cid)
         clean_cast = self._sanitize_cast_url(cast_url, ("http", "https"))
         clean_rtmp = self._sanitize_cast_url(rtmp_url, ("rtmp", "rtmps", "rtsp", "rtsps", "srt"))
+        clean_stream = self._sanitize_cast_url(stream_url, ("http", "https"))
         now = time.monotonic()
         mtx_registered = False
 
@@ -2739,6 +2906,7 @@ class ArenaServer:
             self._cast_info[norm_cid] = {
                 "castUrl": clean_cast,
                 "rtmpUrl": clean_rtmp,
+                "streamUrl": clean_stream,
                 "updatedAt": now,
             }
 
@@ -2763,6 +2931,122 @@ class ArenaServer:
                 whep_url = f"/api/whep/{norm_cid}"
                 bridge_active = True
         return cast_url, rtmp_url, bridge_active, whep_url
+
+    def _drop_system_cast(
+        self, cid: str, session: "_PicoSystemCastSession", error: str = ""
+    ) -> None:
+        """Forget a cast session that ended on its own (consent refused or headset went away)."""
+        norm_cid = normalize_client_id(cid)
+        with self._cast_lock:
+            if self._system_casts.get(norm_cid) is session:
+                self._system_casts.pop(norm_cid, None)
+                self._cast_info.pop(norm_cid, None)
+                if error:
+                    self._system_cast_failure[norm_cid] = (time.monotonic(), error)
+        self._sync_fallback_cast_worker(norm_cid)
+
+    def start_system_cast(
+        self, cid: str, host: str, port: int = PICO_SYSTEM_CAST_PORT
+    ) -> Dict[str, Any]:
+        """Attach to the built-in cast service of a PICO 4 consumer headset.
+
+        Probes the headset (PICO OS 5.x serves /cast and /test.flv on port 3342),
+        asks it once for casting consent, and registers the HTTP-FLV stream so the
+        on-demand ffmpeg bridge can feed /api/fpv/<id>.mjpg.
+        """
+        norm_cid = normalize_client_id(cid)
+        host = (host or "").strip()
+        if not norm_cid or not CAST_HOST_RE.match(host) or host.startswith("-"):
+            return {"ok": False, "error": "无效的头显地址", "status": HTTPStatus.BAD_REQUEST}
+        try:
+            port_num = int(port)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "无效的投屏端口", "status": HTTPStatus.BAD_REQUEST}
+        if not 1 <= port_num <= 65535:
+            return {"ok": False, "error": "无效的投屏端口", "status": HTTPStatus.BAD_REQUEST}
+
+        client = _PicoSystemCastClient(host, port_num)
+        device_info = client.status()
+        if device_info is None:
+            return {
+                "ok": False,
+                "error": "未发现该头显的系统投屏服务，请在头显内开启「投至浏览器」",
+                "castUrl": client.cast_url,
+                "status": HTTPStatus.BAD_GATEWAY,
+            }
+
+        now = time.monotonic()
+        with self._cast_lock:
+            failure = self._system_cast_failure.get(norm_cid)
+        if failure is not None and (now - failure[0]) < PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC:
+            # Do not spam the headset with prompts while a recent rejection is cooling down.
+            return {
+                "ok": True,
+                "castUrl": client.cast_url,
+                "streamUrl": client.stream_url,
+                "consentPending": False,
+                "consentFailed": True,
+                "consentError": failure[1],
+                "castBridgeActive": False,
+                "mediaMtxReady": False,
+            }
+
+        session: Optional[_PicoSystemCastSession] = None
+        stale: Optional[_PicoSystemCastSession] = None
+        with self._cast_lock:
+            current = self._system_casts.get(norm_cid)
+            if current is not None and current.alive and not current.failed and current.client.base_url == client.base_url:
+                session = current
+                session.touch()
+            elif current is not None:
+                stale = current
+        if stale is not None:
+            stale.stop()
+            with self._cast_lock:
+                if self._system_casts.get(norm_cid) is stale:
+                    self._system_casts.pop(norm_cid, None)
+        if session is None:
+            session = _PicoSystemCastSession(self, norm_cid, client)
+            with self._cast_lock:
+                self._system_casts[norm_cid] = session
+
+        clean_cast, _clean_rtmp, bridge_active, mtx_ready = self._register_cast_urls(
+            norm_cid, client.cast_url, "", client.stream_url
+        )
+        if session.consent_ok:
+            with self._cast_lock:
+                self._system_cast_failure.pop(norm_cid, None)
+        return {
+            "ok": True,
+            "castUrl": clean_cast,
+            "streamUrl": client.stream_url,
+            "deviceName": str(device_info.get("device_name", ""))[:64],
+            "sn": str(device_info.get("sn", ""))[:64],
+            "consentPending": not session.consent_ok,
+            "consentFailed": session.failed,
+            "castBridgeActive": bridge_active,
+            "mediaMtxReady": mtx_ready,
+        }
+
+    def stop_system_cast(self, cid: str) -> None:
+        norm_cid = normalize_client_id(cid)
+        with self._cast_lock:
+            session = self._system_casts.pop(norm_cid, None)
+        if session is not None:
+            session.stop()
+        self._sync_fallback_cast_worker(norm_cid)
+
+    def _prune_system_cast_sessions(self, now: float, stale_ids: List[str]) -> None:
+        dead: List[_PicoSystemCastSession] = []
+        with self._cast_lock:
+            for cid in stale_ids:
+                session = self._system_casts.get(cid)
+                if session is not None and (not session.alive or session.failed):
+                    dead.append(session)
+                    self._system_casts.pop(cid, None)
+        for session in dead:
+            session.stop(terminate=False)
+
 
     def _get_fpv_source(self, cid: str, now: float) -> str:
         with self._fpv_lock:
@@ -2970,6 +3254,8 @@ class ArenaServer:
         if mtx is not None and expired_cast:
             for ccid in expired_cast:
                 mtx.remove_path(self._mtx_path_for_client(ccid))
+        if expired_cast:
+            self._prune_system_cast_sessions(now, expired_cast)
 
     def get_devices_snapshot(self, now: float, prune: bool = True) -> List[Dict[str, Any]]:
         if prune:
@@ -5608,6 +5894,7 @@ class ArenaServer:
                         cid,
                         body.get("castUrl", ""),
                         body.get("rtmpUrl", ""),
+                        body.get("streamUrl", ""),
                     )
                     norm_cid = normalize_client_id(cid)
                     self._send_json(
@@ -5621,6 +5908,22 @@ class ArenaServer:
                             "whepUrl": f"/api/whep/{norm_cid}" if mtx_ready else "",
                         }
                     )
+                    return
+
+                # POST /api/fpv/<client_id>/systemcast
+                # Attach to a PICO 4 consumer headset's built-in cast service (port 3342).
+                if len(parts) == 4 and parts[:2] == ["api", "fpv"] and parts[3] == "systemcast":
+                    cid = urllib.parse.unquote(parts[2])
+                    if not FPV_CLIENT_ID_RE.match(cid):
+                        self._send_json({"error": "Invalid client_id"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    result = server_ref.start_system_cast(
+                        cid,
+                        str(body.get("ip", "")),
+                        body.get("port", PICO_SYSTEM_CAST_PORT),
+                    )
+                    status = int(result.pop("status", HTTPStatus.OK))
+                    self._send_json(result, status)
                     return
 
                 # POST /api/rooms
@@ -6328,8 +6631,12 @@ class ArenaServer:
         with self._cast_lock:
             cast_workers = list(self._cast_workers.values())
             self._cast_workers.clear()
+            cast_sessions = list(self._system_casts.values())
+            self._system_casts.clear()
         for w in cast_workers:
             w.stop()
+        for session in cast_sessions:
+            session.stop()
         with self._fpv_lock:
             self._fpv_created_cond.notify_all()
             slots = list(self._fpv_slots.values())

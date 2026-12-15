@@ -108,3 +108,62 @@ test("temporary calibration share is isolated from the program, even for the sam
   assert.equal(d.fpvSelection().capture, a);
   assert.equal(a.track.readyState, "live");
 });
+
+function systemCastHarness() {
+  const src = section("  async function syncOffsetNativeCast() {", "  function syncFpvWatchDemand(");
+  const posted = [];
+  const toasts = [];
+  const state = {
+    response: {ok: true, consentPending: true, consentFailed: false},
+    error: null,
+  };
+  const context = vm.createContext({
+    performance: {now: () => 0},
+    offsetNativeCast: {id: "A", ip: "10.0.0.9", panel: false, nextAt: 0, notified: false},
+    watchPlayerId: "A",
+    offsetClientId: "A",
+    displayCaptures: new Map(),
+    offsetPreviewActive: () => false,
+    getDeviceInfo: () => ({id: "A", ip: "10.0.0.9", device: "PICO"}),
+    $: () => ({disabled: false}),
+    showToast: message => toasts.push(message),
+    refreshDevices: async () => {},
+    api: async (method, url, body) => {
+      posted.push({method, url, body});
+      if (state.error) throw state.error;
+      return state.response;
+    },
+    posted,
+    toasts,
+    state,
+  });
+  vm.runInContext(src + "\nthis.runSync = async () => { await syncOffsetNativeCast(); };", context);
+  return context;
+}
+
+test("direct cast asks the server to attach the headset's own cast service", async () => {
+  const h = systemCastHarness();
+  await h.runSync();
+  assert.equal(h.posted.length, 1);
+  assert.equal(h.posted[0].method, "POST");
+  assert.equal(h.posted[0].url, "/api/fpv/A/systemcast");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.posted[0].body)), {ip: "10.0.0.9"});
+  assert.ok(h.toasts[0].includes("允许"), "the wearer must be told to allow the cast on the headset");
+
+  h.offsetNativeCast.nextAt = 0;
+  h.state.response = {ok: true, consentFailed: true, consentError: "头显里上一路投屏还没结束"};
+  await h.runSync();
+  assert.ok(h.toasts[1].includes("还没结束"), "a rejected request must surface the headset's own reason");
+
+  h.offsetNativeCast.nextAt = 0;
+  h.state.error = Object.assign(new Error("未发现该头显的系统投屏服务"), {status: 502});
+  await h.runSync();
+  assert.ok(h.toasts[2].includes("投至浏览器"), "an unreachable cast service must point at the headset setting");
+});
+
+test("direct cast is skipped while a browser share is already bound", async () => {
+  const h = systemCastHarness();
+  h.displayCaptures.set("A", {});
+  await h.runSync();
+  assert.equal(h.posted.length, 0);
+});
