@@ -1168,6 +1168,16 @@ class _PicoSystemCastClient:
             return False, "头显里上一路投屏还没结束，请在头显内点「结束投屏」后重试"
         return False, (f"头显拒绝投屏：{reason}" if reason else "头显拒绝投屏")
 
+    def stream_live(self) -> bool:
+        """True when the headset is already casting (the wearer started it from the headset)."""
+        request = urllib.request.Request(self.stream_url, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC) as response:
+                head = response.read(64)
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+        return head[:3] == b"FLV"
+
     def heartbeat(self) -> bool:
         return self._ok(self._post("/api/cast_track", 4.0))
 
@@ -1178,11 +1188,18 @@ class _PicoSystemCastClient:
 class _PicoSystemCastSession:
     """Keeps one consumer-headset cast alive: asks once, then sends track heartbeats."""
 
-    def __init__(self, server: "ArenaServer", cid: str, client: _PicoSystemCastClient) -> None:
+    def __init__(
+        self,
+        server: "ArenaServer",
+        cid: str,
+        client: _PicoSystemCastClient,
+        already_casting: bool = False,
+    ) -> None:
         self._server = server
         self.cid = cid
         self.client = client
-        self.consent_ok = False
+        self.consent_ok = already_casting
+        self.attached = already_casting
         self.failed = False
         self.error = ""
         self.created_at = time.monotonic()
@@ -1201,7 +1218,8 @@ class _PicoSystemCastSession:
     def stop(self, terminate: bool = True) -> None:
         already_stopped = self._stop.is_set()
         self._stop.set()
-        if terminate and not already_stopped:
+        # A cast the wearer started themselves keeps running: we only borrowed it.
+        if terminate and not already_stopped and not self.attached:
             try:
                 self.client.terminate()
             except Exception:
@@ -1209,7 +1227,15 @@ class _PicoSystemCastSession:
 
     def _run(self) -> None:
         try:
-            confirmed, reason = self.client.initiate()
+            if self.attached:
+                # The wearer already started casting from the headset: attach instead of
+                # asking again (PICO OS answers "somebody playing" to a second request).
+                confirmed, reason = True, ""
+                self._server.log(
+                    f"[PICO-CAST] {self.cid}: attached to running headset cast {self.client.base_url}"
+                )
+            else:
+                confirmed, reason = self.client.initiate()
             if not confirmed:
                 self.failed = True
                 self.error = reason
@@ -1238,10 +1264,11 @@ class _PicoSystemCastSession:
         finally:
             if not self._stop.is_set():
                 self._stop.set()
-            try:
-                self.client.terminate()
-            except Exception:
-                pass
+            if not self.attached:
+                try:
+                    self.client.terminate()
+                except Exception:
+                    pass
 
 
 class _PicoCastBridgeWorker:
@@ -3006,7 +3033,9 @@ class ArenaServer:
                 if self._system_casts.get(norm_cid) is stale:
                     self._system_casts.pop(norm_cid, None)
         if session is None:
-            session = _PicoSystemCastSession(self, norm_cid, client)
+            session = _PicoSystemCastSession(
+                self, norm_cid, client, already_casting=client.stream_live()
+            )
             with self._cast_lock:
                 self._system_casts[norm_cid] = session
 
@@ -3024,6 +3053,7 @@ class ArenaServer:
             "sn": str(device_info.get("sn", ""))[:64],
             "consentPending": not session.consent_ok,
             "consentFailed": session.failed,
+            "alreadyCasting": session.attached,
             "castBridgeActive": bridge_active,
             "mediaMtxReady": mtx_ready,
         }

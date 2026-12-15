@@ -4570,7 +4570,9 @@
       selected.notified = true;
       feedback(data.castBridgeActive
         ? "系统投屏已接入，画面来自头显自身投屏。"
-        : "已在头显请求投屏，请佩戴者在头显内点「允许」，随后导播台会自动收到画面。");
+        : data.alreadyCasting
+          ? "已接上头显正在进行的投屏，正在取画面…"
+          : "已在头显请求投屏，请佩戴者在头显内点「允许」，随后导播台会自动收到画面。");
       await refreshDevices();
     } catch (error) {
       if (offsetNativeCast === selected) {
