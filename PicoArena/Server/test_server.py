@@ -3914,6 +3914,10 @@ class TestArenaServerV2(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(body.get("consentFailed"), "rejection reason was never surfaced")
         self.assertIn("结束投屏", body["consentError"])
+        self.assertGreater(body["retryAfterSec"], 0)
+        status = json.loads(self.http_req("GET", f"/api/fpv/{cid}/systemcast")[2])
+        self.assertGreater(status["retryAfterSec"], 0)
+        self.assertTrue(status["sessionId"])
         # The wearer must not be prompted again while the recent rejection cools down,
         # but the session keeps watching in case the wearer starts casting on the device.
         self.assertEqual(calls.count("/api/cast_initiative"), 1)
@@ -4264,8 +4268,16 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertGreaterEqual(status["decodedFrames"], 3)
         self.assertEqual(calls.count("/test.flv"), 1)
         self.assertNotIn("/api/cast_initiative", calls)
-        self.server.stop_system_cast(cid)
-        self.assertTrue(json.loads(self.http_req("GET", url + "/systemcast")[2])["ended"])
+        path = url + "/systemcast"
+        headers = {"If-Match": f'"{status["sessionId"]}"'}
+        self.assertEqual(self.http_req_raw("DELETE", path, headers={"If-Match": '"stale"'})[0], 412)
+        self.assertEqual(self.http_req_raw("DELETE", path, headers={**headers, "Origin": "https://other.test"})[0], 403)
+        self.assertEqual(self.http_req("DELETE", "/api/fpv/.preview/systemcast")[0], 400)
+        self.assertFalse(json.loads(self.http_req("GET", path)[2])["ended"])
+        self.assertEqual(self.http_req_raw("DELETE", path, headers=headers)[0], 200)
+        self.assertTrue(json.loads(self.http_req("GET", path)[2])["ended"])
+        self.assertEqual(self.http_req_raw("DELETE", path, headers=headers)[0], 200)
+        self.assertNotIn("/api/cast_termination", calls)
         self.assertEqual(self.http_req("GET", url + ".jpg")[0], 404)
         self.assertEqual(calls.count("/test.flv"), 1)
 

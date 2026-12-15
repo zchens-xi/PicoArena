@@ -1226,6 +1226,7 @@ class _PicoSystemCastSession:
         self._server = server
         self.cid = cid
         self.client = client
+        self.session_id = uuid.uuid4().hex
         self.attached = self.consent_ok = stream is not None
         self.failed = False
         self.error = ""
@@ -3162,6 +3163,7 @@ class ArenaServer:
                 "streamUrl": client.stream_url,
                 "consentPending": False,
                 "consentFailed": True,
+                "retryAfterSec": math.ceil(PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC - (now - failure[0])),
                 "consentError": failure[1],
                 "castBridgeActive": False,
                 "mediaMtxReady": False,
@@ -3202,6 +3204,7 @@ class ArenaServer:
             "streamUrl": client.stream_url,
             "deviceName": str(device_info.get("device_name", ""))[:64],
             "sn": str(device_info.get("sn", ""))[:64],
+            "sessionId": session.session_id,
             "consentPending": not session.consent_ok,
             "consentFailed": bool(session.error) and not session.consent_ok,
             "consentError": "" if session.consent_ok else session.error,
@@ -3221,6 +3224,10 @@ class ArenaServer:
             error = session.error if session else (failure[1] if failure else "")
             return {
                 "ok": True,
+                "sessionId": session.session_id if session else "",
+                "retryAfterSec": max(0, math.ceil(
+                    failure[0] + PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC - time.monotonic()
+                )) if failure else 0,
                 "consentPending": bool(session and not session.consent_ok and not error),
                 "consentFailed": bool(error),
                 "consentError": error,
@@ -6622,6 +6629,27 @@ class ArenaServer:
                     with server_ref._cast_start_lock:
                         server_ref.stop_system_cast(CAST_PREVIEW_ID)
                     self._send_json({"ok": True})
+                    return
+
+                if len(parts) == 4 and parts[:2] == ["api", "fpv"] and parts[3] == "systemcast":
+                    cid = urllib.parse.unquote(parts[2])
+                    origin, host = self.headers.get("Origin"), self.headers.get("Host")
+                    if origin and origin not in {f"http://{host}", f"https://{host}"}:
+                        self._send_json({"error": "请从当前导播台断开投屏"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if not FPV_CLIENT_ID_RE.fullmatch(cid):
+                        self._send_json({"error": "无效的设备编号"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    # A delayed click from a different tab must never stop a replacement session.
+                    with server_ref._cast_start_lock:
+                        current = server_ref.system_cast_status(cid)["sessionId"]
+                        mismatch = current and self.headers.get("If-Match") != f'"{current}"'
+                        if current and not mismatch:
+                            server_ref.stop_system_cast(cid)
+                    if mismatch:
+                        self._send_json({"error": "投屏连接已更新，请重新确认"}, HTTPStatus.PRECONDITION_FAILED)
+                    else:
+                        self._send_json({"ok": True})
                     return
 
                 # DELETE /api/whep-session/<mtx_path>/<session_id> (WebRTC session teardown)
