@@ -165,6 +165,9 @@
   .studio-dialog::backdrop { background: #10131Ad6; }
   .studio-dialog header, .record-row, .studio-dialog form { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
   .studio-dialog h2 { font-size: 16px; }
+  #castHelp { max-width: 550px; line-height: 1.7; }
+  #castHelp ol { padding-left: 1.6em; margin-block: 12px; }
+  #castHelp p { color: var(--text-soft); }
   #recordPlayer[hidden] { display: none; }
   #recordPlayer { display: block; width: 100%; max-height: 47dvh; aspect-ratio: 16 / 9; margin: 10px 0; background: #10131A; }
   #recordList { list-style: none; display: grid; gap: 4px; margin-top: 10px; }
@@ -896,11 +899,23 @@
         <div class="cam-toggle-group" id="captureControls" role="group" aria-label="头显投屏采集">
           <span id="fpvSignal" role="status"></span>
           <a class="cam-btn btn" id="openPicoCast" target="_blank" rel="noopener" hidden>打开 PICO 投屏 ↗</a>
-          <button class="cam-btn" id="mainNativeCast" type="button" hidden>连接所选头显实景</button>
+          <button class="cam-btn" id="mainNativeCast" type="button" hidden>尝试直连投屏</button>
           <button class="cam-btn" id="btnStartCapture" type="button">采集头显投屏</button>
-          <button class="cam-btn" id="btnStopCapture" type="button" hidden>停止采集</button>
+          <button class="cam-btn" id="btnStopCapture" type="button" hidden>停止此路</button>
+          <button class="cam-btn" id="btnStopAllCaptures" type="button" hidden>停止全部</button>
+          <button class="cam-btn" id="btnCastHelp" type="button">PICO 4 接入说明</button>
         </div>
       </div>
+      <dialog class="studio-dialog" id="castHelp" aria-labelledby="castHelpHeading">
+        <header><h2 id="castHelpHeading">PICO 4 · 接入系统投屏</h2><form method="dialog"><button class="btn" type="submit">关闭</button></form></header>
+        <ol>
+          <li>电脑与头显接入同一局域网。在头显开启浏览器投屏，按提示在电脑打开投屏页面并在头显内允许。也可使用 PICO 开发者中心投屏。</li>
+          <li>回到游戏，先在投屏窗口确认同时看得到真实场地和游戏特效。若只有黑底和特效，导播台无法补回实景。</li>
+          <li>在「设备」中选择对应头显，点「采集头显投屏」，只共享这台头显的投屏标签页或窗口。每台重复一次。</li>
+          <li>核对「第一视角」或「多机位」预监，点「切到节目」。OBS 请采集「节目输出」窗口。</li>
+        </ol>
+        <p>请在裁判电脑用 Chrome 或 Edge 打开 localhost 控制台。切换选手会保留已授权的投屏。结束后停止采集并关闭头显投屏。</p>
+      </dialog>
       <dialog class="studio-dialog" id="sidelineDialog" aria-labelledby="sidelineSetupHeading">
         <header><h2 id="sidelineSetupHeading">场边机位预监</h2><form method="dialog"><button class="btn" type="submit" id="sidelineSetupClose">完成</button></form></header>
         <canvas id="sidelineSetupCanvas" width="960" height="540" aria-label="场地标定画面"></canvas>
@@ -1221,8 +1236,9 @@
   const wallTiles = new Map(); // id -> tile state
   let lastFpvWatchKey = "";
   let lastFpvWatchSentAt = 0;
-  let displayCaptureStream = null;
-  let displayCaptureDeviceId = "";
+  // Window sharing stays in this tab. A temporary alignment share must never replace a program feed.
+  const displayCaptures = new Map();
+  const alignmentCapture = Symbol("alignment");
   let displayCapturePending = false;
   let pinnedFpvPlayer = null;
 
@@ -1468,7 +1484,6 @@
   let offsetBusy = false;
   let offsetFpvPlaceholder = null;
   let offsetNativeCast = null;
-  let captureFromOffset = false;
 
   function offsetPlayer(snap) {
     if (snap?.code !== offsetRoomCode || snap.anchorId !== offsetAnchorId) return null;
@@ -1700,7 +1715,7 @@
     if (offsetNativeCast?.panel) offsetNativeCast = null;
     offsetFpvPlaceholder.replaceWith($("fpvLayer"));
     offsetFpvPlaceholder = null;
-    if (captureFromOffset) stopDisplayCapture(true);
+    releaseCapture(alignmentCapture);
     mainFpvState.retryAfter = 0;
     syncMainFpvStream();
     syncWallTiles();
@@ -1715,7 +1730,7 @@
   $("offsetNativeCast").addEventListener("click", () => connectNativeCast(true));
   $("mainNativeCast").addEventListener("click", () => connectNativeCast(false));
   $("offsetCapture").addEventListener("click", () => startDisplayCapture(true));
-  $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(true));
+  $("offsetStopCapture").addEventListener("click", () => stopDisplayCapture(alignmentCapture));
   $("offsetCorner").addEventListener("change", () => updateOffsetValues(roomState));
   $("offsetDialog").addEventListener("click", async (event) => {
     const button = event.target.closest("[data-offset-axis], #offsetConfirm");
@@ -3723,7 +3738,7 @@
 
   function hasDeviceFpv(id) {
     if (!id) return false;
-    if (getDeviceWhepUrl(id)) return true;
+    if (displayCaptures.has(id) || getDeviceWhepUrl(id)) return true;
     const d = getDeviceInfo(id);
     if (d && (d.hasFpv || (d.castUrl && d.castUrl.startsWith("http")))) return true;
     const p = (roomState && roomState.players) ? roomState.players.find((pl) => pl.id === id) : null;
@@ -3890,7 +3905,7 @@
         $("activeRoomCode").textContent = "----";
         disconnectStream();
         roomState = null;
-        if (watchPlayerId && !hasDeviceFpv(watchPlayerId)) {
+        if (watchPlayerId && !getDeviceInfo(watchPlayerId) && !hasDeviceFpv(watchPlayerId)) {
           watchPlayerId = null;
         }
         syncControlsEnabled(false);
@@ -3983,7 +3998,7 @@
               broadcastLinkStatus = "房间不可用";
               updateHUD();
             } else {
-              if (!watchPlayerId || !hasDeviceFpv(watchPlayerId)) {
+              if (!watchPlayerId || (!getDeviceInfo(watchPlayerId) && !hasDeviceFpv(watchPlayerId))) {
                 const preRoomFpv = pickPreferredFpvDevice();
                 watchPlayerId = preRoomFpv ? preRoomFpv.id : null;
               }
@@ -4113,7 +4128,7 @@
 
   function hasHeadsetCast(id) {
     const device = getDeviceInfo(id);
-    return Boolean(getDeviceWhepUrl(id) || getDeviceCastUrl(id) || (device?.fpvSource === "cast" && device.hasFpv));
+    return Boolean(displayCaptures.has(id) || getDeviceWhepUrl(id) || getDeviceCastUrl(id) || (device?.fpvSource === "cast" && device.hasFpv));
   }
 
   function syncFpvPlayer() {
@@ -4258,7 +4273,7 @@
     }
 
     const devKey = JSON.stringify([activeCode, lanDevices.map((d) => [
-      d.id, d.ip, d.name, d.device, d.appState, d.mode, d.role,
+      d.id, d.ip, d.name, d.device, d.appState, d.mode, d.role, displayCaptures.has(d.id),
       d.roomCode, d.petals, d.maxPetals, d.shieldHp, d.maxShieldHp,
       Boolean(d.anchorLocated), Boolean(d.hasFpv), d.fpvSource || "", d.castUrl || "",
       d.whepUrl || "", d.castMode || "", d.wifiBand || "", d.wifiStdLabel || "",
@@ -4359,16 +4374,21 @@
 
       const hasWhep = Boolean(d.whepUrl && d.whepUrl.startsWith("/api/whep/"));
       const hasCast = Boolean(d.castUrl && d.castUrl.startsWith("http"));
-      if (hasWhep) {
-        const whepBtn = el("button", "chip ok fpv-btn", "⚡ WebRTC MR");
+      if (displayCaptures.has(d.id)) {
+        const localBtn = el("button", "chip ok fpv-btn", "窗口投屏");
+        localBtn.type = "button";
+        localBtn.onclick = () => selectPov(d.id);
+        row2.appendChild(localBtn);
+      } else if (hasWhep) {
+        const whepBtn = el("button", "chip ok fpv-btn", "⚡ WebRTC");
         whepBtn.type = "button";
-        whepBtn.title = "通过 MediaMTX WebRTC 零转码观看该头显真实 MR 第一视角";
+        whepBtn.title = "通过 MediaMTX WebRTC 观看头显投屏";
         whepBtn.onclick = () => selectPov(d.id);
         row2.appendChild(whepBtn);
       } else if (d.fpvSource === "cast" || hasCast) {
-        const castBtn = el("button", "chip ok fpv-btn", "📡 VR相机");
+        const castBtn = el("button", "chip ok fpv-btn", "📡 系统投屏");
         castBtn.type = "button";
-        castBtn.title = "切入该头显真实 VR 相机/MR 透视画面";
+        castBtn.title = "查看头显投屏并核对实景背景";
         castBtn.onclick = () => selectPov(d.id);
         row2.appendChild(castBtn);
       } else if (d.hasFpv) {
@@ -4386,7 +4406,7 @@
         row2.appendChild(el("span", "chip", "NO FPV"));
       }
 
-      if (hasWhep || hasCast || d.hasFpv) {
+      if (!displayCaptures.has(d.id) && (hasWhep || hasCast || d.hasFpv)) {
         const obsLink = el("a", "chip fpv-btn", "OBS↗");
         obsLink.href = `?view=fpv&player=${encodeURIComponent(d.id)}${activeCode ? `&code=${encodeURIComponent(activeCode)}` : ""}`;
         obsLink.target = "_blank";
@@ -4428,89 +4448,85 @@
     const startBtn = $("btnStartCapture");
     const stopBtn = $("btnStopCapture");
     if (!startBtn || !stopBtn) return;
-    const active = Boolean(displayCaptureStream);
+    const active = displayCaptures.has(watchPlayerId);
     startBtn.disabled = displayCapturePending;
     startBtn.classList.toggle("capture-on", active);
-    startBtn.textContent = active ? "更换投屏来源" : "采集头显投屏";
+    const label = active ? "更换投屏来源" : "采集头显投屏";
+    if (startBtn.textContent !== label) startBtn.textContent = label;
     stopBtn.hidden = !active;
+    const count = displayCaptures.size;
+    $("btnStopAllCaptures").hidden = count <= (active ? 1 : 0);
+    const allLabel = `停止全部 (${count})`;
+    if ($("btnStopAllCaptures").textContent !== allLabel) $("btnStopAllCaptures").textContent = allLabel;
     $("offsetCapture").disabled = displayCapturePending;
-    $("offsetStopCapture").hidden = !active || displayCaptureDeviceId !== offsetClientId;
+    $("offsetStopCapture").hidden = !displayCaptures.has(alignmentCapture);
   }
 
-  function stopDisplayCapture(silent = false) {
-    const video = $("fpvCaptureVideo");
-    if (displayCaptureStream) {
-      for (const track of displayCaptureStream.getTracks()) {
-        try { track.stop(); } catch (_) {}
-      }
-      displayCaptureStream = null;
-    }
-    displayCaptureDeviceId = "";
-    if (video) {
-      video.srcObject = null;
-      video.classList.remove("live");
-    }
-    updateCaptureButtons();
+  function releaseCapture(key) {
+    const stream = displayCaptures.get(key);
+    if (!stream) return;
+    displayCaptures.delete(key);
+    for (const track of stream.getTracks()) track.stop();
+  }
+
+  function refreshCaptures() {
     syncMainFpvStream();
+    syncWallTiles();
+    renderDevicesPanel();
     updateHUD();
-    if (!silent) showToast("已停止浏览器投屏采集");
+  }
+
+  function stopDisplayCapture(key) {
+    releaseCapture(key);
+    refreshCaptures();
+    if (key === alignmentCapture) $("offsetCaptureFeedback").textContent = "";
+    else showToast("已停止此路窗口采集");
+  }
+
+  function releaseAllCaptures() {
+    for (const key of displayCaptures.keys()) releaseCapture(key);
   }
 
   async function startDisplayCapture(forOffset = false) {
     if (displayCapturePending) return;
     const panel = forOffset === true && offsetPreviewActive();
-    const target = panel ? offsetClientId : watchPlayerId || "";
+    const target = panel ? offsetClientId : watchPlayerId;
+    const key = panel ? alignmentCapture : target;
     const room = offsetRoomCode;
     const notify = (message) => {
       if (panel) $("offsetCaptureFeedback").textContent = message;
       else showToast(message);
     };
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      notify("当前浏览器无法采集投屏，请使用电脑端 Chrome 或 Edge");
+    if (!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia) {
+      notify("请在裁判电脑用 Chrome 或 Edge 打开 localhost 控制台，或使用 HTTPS");
       return;
     }
     displayCapturePending = true;
     updateCaptureButtons();
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: false,
+        video: true, audio: false, selfBrowserSurface: "exclude",
       });
-      if (panel ? !offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode : target !== (watchPlayerId || "")) {
-        for (const item of stream.getTracks()) item.stop();
-        return;
-      }
       const track = stream.getVideoTracks()[0];
-      if (!track) {
+      const changed = panel ? !offsetPreviewActive() || target !== offsetClientId || room !== offsetRoomCode
+                            : target !== watchPlayerId;
+      if (changed || !track || track.readyState === "ended") {
         for (const item of stream.getTracks()) item.stop();
-        notify("未获取到视频轨道，请重新选择 PICO 投屏窗口");
+        if (!changed) notify("未获取到视频轨道，请重新选择 PICO 投屏窗口");
         return;
       }
-      if (displayCaptureStream) {
-        for (const oldTrack of displayCaptureStream.getTracks()) {
-          try { oldTrack.stop(); } catch (_) {}
-        }
-      }
-      displayCaptureStream = stream;
-      displayCaptureDeviceId = target;
-      captureFromOffset = panel;
-      const video = $("fpvCaptureVideo");
-      if (video) {
-        video.srcObject = stream;
-        video.play().catch(() => {});
-      }
+      releaseCapture(key);
+      displayCaptures.set(key, stream);
       track.addEventListener("ended", () => {
-        if (displayCaptureStream !== stream) return;
-        stopDisplayCapture(true);
-        notify("投屏采集已结束，可重新选择窗口");
+        if (displayCaptures.get(key) !== stream) return;
+        releaseCapture(key);
+        refreshCaptures();
+        notify(`${getDeviceInfo(target)?.name || target || "当前窗口"} 的投屏已结束，可重新选择窗口`);
       }, { once: true });
-      syncMainFpvStream();
-      syncWallTiles();
-      updateHUD();
-      notify("已接入头显投屏");
+      refreshCaptures();
+      notify("已选择投屏窗口，请核对真实场地和游戏特效");
     } catch (err) {
-      const msg = (err && err.name === "NotAllowedError") ? "已取消选择投屏窗口" : "投屏采集失败，请确认投屏窗口已打开";
-      notify(msg);
+      notify(err?.name === "NotAllowedError" ? "已取消选择投屏窗口" : "投屏采集失败，请确认投屏窗口已打开");
     } finally {
       displayCapturePending = false;
       updateCaptureButtons();
@@ -4520,7 +4536,7 @@
   function fpvSelection() {
     const calibration = offsetPreviewActive();
     const id = calibration ? offsetClientId : watchPlayerId;
-    const capture = displayCaptureDeviceId === id || (!id && !calibration && !displayCaptureDeviceId) ? displayCaptureStream : null;
+    const capture = (calibration && displayCaptures.get(alignmentCapture)) || displayCaptures.get(id);
     return { calibration, id, capture, first: calibration || !broadcastOnly || camMode === "first" };
   }
 
@@ -4530,7 +4546,8 @@
     if (!selected || device?.ip !== selected.ip || performance.now() < selected.nextAt) return;
     if (selected.panel ? !offsetPreviewActive() || selected.id !== offsetClientId : selected.id !== watchPlayerId) return;
 
-    // PICO's LAN screencast shows its authorization dialog on the headset.
+    if (displayCaptures.has(selected.id) || (selected.panel && displayCaptures.has(alignmentCapture))) return;
+    // Some firmware exposes LAN cast endpoints. Registration alone does not prove video is available.
     const endpoint = new URL("/cast", window.location.href);
     endpoint.protocol = "http:";
     endpoint.host = `${selected.ip}:3342`;
@@ -4569,7 +4586,7 @@
   function syncFpvWatchDemand() {
     if (broadcastOnly && !fpvOutput) return;
     const wallIds = broadcastOnly ? [] : getWallFeedItems()
-      .filter((it) => !it.isBot && (it.player?.online !== false || it.hasFpv))
+      .filter((it) => !displayCaptures.has(it.id) && !it.isBot && (it.player?.online !== false || it.hasFpv))
       .slice(0, 6).map((it) => it.id);
     const selection = fpvSelection();
     let firstId = null;
@@ -4596,6 +4613,7 @@
   }
 
   function syncMainFpvStream() {
+    updateCaptureButtons();
     syncFpvWatchDemand();
     const whepVideo = $("fpvWhepVideo");
     const img = $("fpvMainImg");
@@ -4606,7 +4624,9 @@
 
     const { calibration, id: targetId, capture, first } = fpvSelection();
     const selectedDevice = getDeviceInfo(watchPlayerId);
-    $("mainNativeCast").hidden = broadcastOnly || !selectedDevice?.ip || selectedDevice.device !== "PICO";
+    $("mainNativeCast").hidden = broadcastOnly || !selectedDevice?.ip || selectedDevice.device !== "PICO"
+      || displayCaptures.has(watchPlayerId);
+    if (calibration) $("offsetNativeCast").hidden = Boolean(capture) || !getDeviceInfo(targetId)?.ip || hasHeadsetCast(targetId);
 
     if (first && capture) {
       closeMainWhep();
@@ -4626,16 +4646,12 @@
       mainFpvState.live = true;
       return;
     }
-    if (capVideo) {
-      capVideo.classList.remove("live");
-    }
+    capVideo.classList.remove("live");
+    if (capVideo.srcObject) capVideo.srcObject = null;
 
     const dev = getDeviceInfo(targetId);
     const whepUrl = getDeviceWhepUrl(targetId);
     const castUrl = getDeviceCastUrl(targetId);
-    if (calibration) {
-      $("offsetNativeCast").hidden = !dev?.ip || Boolean(whepUrl || castUrl || (dev.hasFpv && dev.fpvSource === "cast"));
-    }
 
     // 1) Preferred for PICO 4 Ultra Enterprise: Zero-transcoding MediaMTX WebRTC WHEP
     const useWhep = Boolean(first && targetId && whepUrl && whepVideo && now >= mainFpvState.retryAfter);
@@ -4691,7 +4707,8 @@
       mainFpvState.mode = "cast";
       mainFpvState.castUrl = castUrl;
       mainFpvState.whepUrl = "";
-      mainFpvState.live = true;
+      // A cross-origin cast page can show a permission prompt, or fail to load.
+      mainFpvState.live = false;
       castFrame.dataset.castUrl = castUrl;
       castFrame.src = castUrl;
       castFrame.classList.add("live");
@@ -4775,7 +4792,7 @@
         ko: p.ko,
         alive: p.alive,
         isBot: p.isBot,
-        hasFpv: Boolean(whepUrl || p.hasFpv || (dev && dev.hasFpv)),
+        hasFpv: Boolean(displayCaptures.has(p.id) || whepUrl || p.hasFpv || (dev && dev.hasFpv)),
         whepUrl,
         fps: dev ? dev.fps : null,
         shieldHp: dev ? dev.shieldHp : null,
@@ -4785,7 +4802,7 @@
     }
     for (const d of lanDevices) {
       const whepUrl = d.whepUrl || "";
-      if (seen.has(d.id) || d.role === "director" || (!d.hasFpv && !whepUrl)) continue;
+      if (seen.has(d.id) || d.role === "director" || (!displayCaptures.has(d.id) && !d.hasFpv && !whepUrl)) continue;
       items.push({
         id: d.id,
         name: d.name || d.id,
@@ -4813,7 +4830,14 @@
     if (ph) ph.remove();
   }
 
+  function clearWallCapture(tile) {
+    if (tile.mode !== "capture") return;
+    tile.video.classList.remove("live");
+    tile.video.srcObject = null;
+  }
+
   function destroyWallTile(tile) {
+    clearWallCapture(tile);
     if (tile.whep) {
       tile.whep.stop();
       tile.whep = null;
@@ -4857,7 +4881,10 @@
     let mjpegBudget = MAX_CONCURRENT_MJPEG - 1; // Leave one connection available for the selected headcam.
     for (const it of items) {
       let desiredMode = "2d";
-      if (mainFpvState.id === it.id && ["webrtc", "mjpeg", "capture"].includes(mainFpvState.mode)) {
+      const capture = displayCaptures.get(it.id);
+      if (capture) {
+        desiredMode = "capture";
+      } else if (mainFpvState.id === it.id && ["webrtc", "mjpeg"].includes(mainFpvState.mode)) {
         desiredMode = "shared";
       } else if (it.whepUrl) {
         // WebRTC WHEP uses UDP media via MediaMTX: ALL 6 headsets can stream smoothly at once!
@@ -4930,7 +4957,10 @@
 
       const slotTag = it.slot >= 0 ? `${playerSeatLabel(it)} ` : "PRE-ROOM ";
       tile.titleEl.textContent = `${slotTag}${it.name}`;
-      if (desiredMode === "shared") {
+      if (desiredMode === "capture") {
+        tile.metaEl.className = "chip ok";
+        tile.metaEl.textContent = "窗口投屏";
+      } else if (desiredMode === "shared") {
         const live = mainFpvState.live;
         tile.metaEl.className = live ? "chip ok" : "chip";
         tile.metaEl.textContent = live ? "LIVE FPV" : "连接中";
@@ -4953,6 +4983,7 @@
       tile.footRightEl.textContent = `${it.player ? `${it.ko} K.O.` : "STANDBY"}${fpsTxt}`;
 
       if (tile.mode !== desiredMode
+          || (desiredMode === "capture" && tile.video.srcObject !== capture)
           || (desiredMode === "webrtc" && !tile.whep && performance.now() >= tile.whepRetryAfter)
           || (desiredMode === "mjpeg" && !tile.img.dataset.streamUrl && performance.now() >= tile.mjpegRetryAfter)) {
         if (tile.whep) {
@@ -4965,9 +4996,14 @@
           tile.jpgTimer = null;
         }
         tile.jpgPending = false;
+        clearWallCapture(tile);
         tile.mode = desiredMode;
 
-        if (desiredMode === "webrtc") {
+        if (desiredMode === "capture") {
+          tile.video.srcObject = capture;
+          tile.video.classList.add("live");
+          tile.video.play().catch(() => {});
+        } else if (desiredMode === "webrtc") {
           const tileRef = tile;
           tile.whep = createWhepPlayer(`${it.whepUrl}?wall=1`, tile.video, {
             onLive: () => {
@@ -5326,13 +5362,13 @@
       $("povTitleText").textContent = `多机位 · ${items.length} 路`;
       $("povSubText").textContent = `${fpvCount} 路实时投屏。点击画面预选第一视角。`;
     } else if (camMode === "first" && mainFpvState.mode === "capture" && mainFpvState.live) {
-      $("povTitleText").textContent = "头显投屏";
-      $("povSubText").textContent = "正在采集 PICO Cast 窗口。";
+      $("povTitleText").textContent = `${watchedDev?.name || watched?.name || watchPlayerId || "未绑定设备"} · 窗口投屏`;
+      $("povSubText").textContent = "请核对场地背景和游戏特效。";
     } else if (camMode === "first" && watched) {
       const isWebrtcMr = mainFpvState.mode === "webrtc";
       const isRealMr = isWebrtcMr || mainFpvState.mode === "cast" || (watchedDev && watchedDev.fpvSource === "cast");
       const fpvTag = mainFpvState.live
-        ? (isWebrtcMr ? "[WebRTC MR 零转码]" : (isRealMr ? "[VR 相机 MR 实景]" : "[软件渲染 FPV]"))
+        ? (isWebrtcMr ? "[WebRTC 投屏]" : (isRealMr ? "[系统投屏]" : "[软件渲染 FPV]"))
         : (firstPersonSlate() ? "[等待头显投屏]" : "[游戏重建画面]");
       $("povTitleText").textContent = `${watched.name} · ${playerSeatLabel(watched)} ${fpvTag}`;
       const [hx, hy, hz] = watched.headPos;
@@ -6002,9 +6038,14 @@
     $("sidelineDialog").showModal();
   });
   if ($("btnStartCapture")) $("btnStartCapture").addEventListener("click", () => startDisplayCapture());
-  if ($("btnStopCapture")) $("btnStopCapture").addEventListener("click", () => stopDisplayCapture(false));
+  $("btnCastHelp").addEventListener("click", () => $("castHelp").showModal());
+  $("btnStopCapture").addEventListener("click", () => stopDisplayCapture(watchPlayerId));
+  $("btnStopAllCaptures").addEventListener("click", () => {
+    releaseAllCaptures();
+    refreshCaptures();
+  });
   $("fpvCaptureVideo").addEventListener("loadeddata", updateFpvSignal);
-  window.addEventListener("pagehide", () => stopDisplayCapture(true));
+  window.addEventListener("pagehide", releaseAllCaptures);
 
   const dockTabs = [...document.querySelectorAll("[data-dock-tab]")];
   function selectDockTab(tab) {
@@ -8399,14 +8440,12 @@ void main() {
 
   function wallFpvSource(tile) {
     if (tile.mode === "shared") return tile.id === mainFpvState.id ? mainFpvSource() : null;
-    if (tile.video?.classList.contains("live")) return tile.video;
+    if (tile.video?.classList.contains("live")) return tile.video.readyState >= 2 ? tile.video : null;
     return tile.img?.classList.contains("live") ? tile.img : null;
   }
 
   function currentFirstSource() {
-    const targetMatches = mainFpvState.mode === "capture"
-      ? !displayCaptureDeviceId || displayCaptureDeviceId === watchPlayerId
-      : mainFpvState.id === watchPlayerId;
+    const targetMatches = mainFpvState.id === watchPlayerId && !(offsetPreviewActive() && displayCaptures.has(alignmentCapture));
     const tile = wallTiles.get(watchPlayerId);
     return (targetMatches && mainFpvSource()) || (tile ? wallFpvSource(tile) : null);
   }
@@ -8426,17 +8465,19 @@ void main() {
     const castLink = $("openPicoCast");
     const source = currentFirstSource();
     const software = source?.tagName === "IMG" && device?.fpvSource !== "cast";
-    castLink.hidden = !castUrl || Boolean(displayCaptureStream) || Boolean(source && !software);
+    castLink.hidden = !castUrl || displayCaptures.has(watchPlayerId) || Boolean(source && !software);
     if (castUrl && castLink.getAttribute("href") !== castUrl) castLink.href = castUrl;
     let signal;
     if (source) {
       signal = software ? "软件画面" : "头显投屏已接入";
+    } else if (displayCaptures.has(watchPlayerId)) {
+      signal = "等待投屏首帧";
     } else if (castUrl && !getDeviceWhepUrl(watchPlayerId)) {
       signal = "打开投屏页面，再采集到节目";
     } else {
       signal = name ? firstPersonSlate() || "游戏重建画面" : "暂无在线头显";
     }
-    const label = name && mainFpvState.mode !== "capture" ? `${name} · ${signal}` : signal;
+    const label = name ? `${name} · ${signal}` : signal;
     if ($("fpvSignal").textContent !== label) $("fpvSignal").textContent = label;
   }
 
