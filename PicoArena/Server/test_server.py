@@ -3794,11 +3794,26 @@ class TestArenaServerV2(unittest.TestCase):
         self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
         time.sleep(0.3)
         self.assertEqual(calls.count("/api/cast_initiative"), 1)
-        live = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})[2]
-        self.assertFalse(json.loads(live.decode("utf-8"))["consentPending"])
+        deadline = time.monotonic() + 5.0
+        pending = True
+        while time.monotonic() < deadline:
+            live = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})[2]
+            pending = bool(json.loads(live.decode("utf-8"))["consentPending"])
+            if not pending:
+                break
+            time.sleep(0.2)
+        self.assertFalse(pending, "consent was never picked up from the headset")
 
-        # Nobody is watching yet: the headset FLV endpoint must stay untouched.
-        self.assertNotIn("GET /test.flv", calls)
+        # Once the headset authorizes the cast it keeps the FLV open for only a few
+        # seconds, so the pull starts immediately instead of waiting for a viewer.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.server._cast_lock:
+                if cid in self.server._cast_workers:
+                    break
+            time.sleep(0.1)
+        with self.server._cast_lock:
+            self.assertIn(cid, self.server._cast_workers, "the authorized cast must be pulled right away")
 
         # A viewer polling the first-person JPEG wakes the bridge and real frames arrive.
         frame = b""
@@ -3820,17 +3835,16 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertIn("/api/cast_track", calls)
         self.assertIn("/api/cast_termination", calls)
 
-        # Dropping the viewer stops pulling frames from the headset.
+        # Dropping the viewer clears the demand; the authorized cast keeps its own pull
+        # until the headset ends it (a wearer-started cast must never be killed by us).
         self.http_req("POST", "/api/fpv-watch", {"ids": [], "exclusive": True, "level": 0})
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            with self.server._cast_lock:
-                busy = cid in self.server._cast_workers
-            if not busy:
-                break
-            time.sleep(0.1)
+        time.sleep(0.5)
+        norm_cid = srv.normalize_client_id(cid)
         with self.server._cast_lock:
-            self.assertNotIn(cid, self.server._cast_workers)
+            session = self.server._system_casts.get(norm_cid)
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertTrue(session.consent_ok)
 
     # 58. A rejected cast request surfaces the headset's own reason instead of retrying silently
     def test_pico4_systemcast_consent_rejection_is_reported_and_rate_limited(self) -> None:
@@ -3878,10 +3892,16 @@ class TestArenaServerV2(unittest.TestCase):
         time.sleep(0.4)
         self.assertEqual(calls.count("/api/cast_initiative"), 1)
 
-        st2, _, raw2 = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
-        self.assertEqual(st2, 200)
-        body = json.loads(raw2.decode("utf-8"))
-        self.assertTrue(body["consentFailed"])
+        body: Dict[str, Any] = {}
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            st2, _, raw2 = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+            self.assertEqual(st2, 200)
+            body = json.loads(raw2.decode("utf-8"))
+            if body.get("consentFailed"):
+                break
+            time.sleep(0.2)
+        self.assertTrue(body.get("consentFailed"), "rejection reason was never surfaced")
         self.assertIn("结束投屏", body["consentError"])
         # The wearer must not be prompted again while the recent rejection cools down,
         # but the session keeps watching in case the wearer starts casting on the device.
