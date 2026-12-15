@@ -738,8 +738,6 @@
             头显投屏
           </button>
           <button class="btn" id="programOutput" type="button">节目输出 ↗</button>
-          <button class="btn" id="scanMapOutput" type="button">扫场地图 ↗</button>
-          <a class="btn" id="scanDemoOutput" href="/scan-demo" target="_blank" rel="noopener" hidden>实扫演示 ↗</a>
           <div class="record-indicator" id="recordIndicator">
             <span id="recordStatus" role="status">自动录制 · 等待开赛</span>
             <span id="recordClock" aria-hidden="true"></span>
@@ -3907,7 +3905,6 @@
     try {
       const info = await api("GET", "/api/info");
       directorJoinEnabled = info.directorJoinEnabled === true;
-      $("scanDemoOutput").hidden = info.scanDemoReady !== true;
       $("sidelineDemoPhoto").hidden = info.scanDemoReady !== true;
       renderWaitingRoster();
       renderDevicesPanel();
@@ -9210,10 +9207,6 @@ void main() {
 
   function bindRecordingControls() {
     $("programOutput").addEventListener("click", openProgramWindow);
-    $("scanMapOutput").addEventListener("click", () => {
-      const code = roomState?.code || $("roomSelect").value;
-      if (code) window.open(`/scan-map?code=${encodeURIComponent(code)}`, "_blank", "noopener");
-    });
     $("recordLibrary").addEventListener("click", () => {
       replayDialog.showModal();
       refreshRecordingLibrary();
