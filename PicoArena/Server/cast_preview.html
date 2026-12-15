@@ -71,10 +71,13 @@ async function poll(id) {
         image.src = "/api/cast-preview.mjpg?t=" + Date.now();
         image.hidden = false;
       }
-      statusLine.textContent = "已收到视频 · 请确认画面随头部移动";
+      statusLine.textContent = `已解码 ${state.decodedFrames} 帧 · 收到 ${Math.round(state.flvBytes / 1024)} KB · 请核对实景和游戏画面`;
     } else {
       statusLine.textContent = state.consentError || (state.consentPending
-        ? "等待头显允许投屏…" : "正在等待视频帧…");
+        ? "等待头显允许投屏…"
+        : state.decodedFrames ? "画面暂时中断，正在等待恢复…"
+        : state.flvBytes ? `收到 ${state.flvBytes} 字节，正在解码首帧…`
+        : "正在等待头显发送视频…");
     }
     timer = setTimeout(() => poll(id), 850);
   } catch (error) {

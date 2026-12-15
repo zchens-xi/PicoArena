@@ -4159,6 +4159,37 @@ class TestArenaServerV2(unittest.TestCase):
             start.assert_called_once_with(srv.CAST_PREVIEW_ID, "192.168.1.8")
             self.assertEqual(self.http_req("DELETE", "/api/cast-preview")[0], 200)
 
+    def test_pico4_slow_flv_body_survives_probe_deadline(self) -> None:
+        """An authorized HTTP/1.0 viewer may stall beyond the initial probe timeout."""
+        class PausedHeadset(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"FLV")
+                time.sleep(0.7)
+                self.wfile.write(b"payload")
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), PausedHeadset)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        client = srv._PicoSystemCastClient("127.0.0.1", fake.server_port)
+        self.addCleanup(client.close_stream)
+        with patch.object(srv, "PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC", 0.25):
+            response = client.open_stream()
+            self.assertIsNotNone(response)
+            with response:
+                self.assertEqual(response.read(7), b"payload")
+
+    def test_retire_cast_preserves_unity_fallback(self) -> None:
+        cid = "headset1"
+        self.server._store_fpv_frame(cid, b"unity")
+        self.server._retire_cast_frame(cid)
+        self.assertEqual(self.server._get_fpv_slot(cid).frame, b"unity")
+
     def test_pico4_systemcast_single_get_h264_mjpeg(self) -> None:
         """Sole IDR at the beginning. Keep HTTP open so EOF cannot flush a broken bridge."""
         ffmpeg = shutil.which("ffmpeg")
@@ -4227,11 +4258,15 @@ class TestArenaServerV2(unittest.TestCase):
                     frames.add(frame)
                     res.readline()
                 self.assertEqual(len(frames), 3)
-        self.assertTrue(json.loads(self.http_req("GET", url + "/systemcast")[2])["castBridgeActive"])
+        status = json.loads(self.http_req("GET", url + "/systemcast")[2])
+        self.assertTrue(status["castBridgeActive"])
+        self.assertGreater(status["flvBytes"], 3)
+        self.assertGreaterEqual(status["decodedFrames"], 3)
         self.assertEqual(calls.count("/test.flv"), 1)
         self.assertNotIn("/api/cast_initiative", calls)
         self.server.stop_system_cast(cid)
         self.assertTrue(json.loads(self.http_req("GET", url + "/systemcast")[2])["ended"])
+        self.assertEqual(self.http_req("GET", url + ".jpg")[0], 404)
         self.assertEqual(calls.count("/test.flv"), 1)
 
 

@@ -257,6 +257,7 @@ FPV_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 CAST_PREVIEW_ID = ".preview"
 PICO_SYSTEM_CAST_PORT = 3342
 PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC = 2.0
+PICO_SYSTEM_CAST_STALL_SEC = 8.0
 PICO_SYSTEM_CAST_CONSENT_TIMEOUT_SEC = 75.0
 PICO_SYSTEM_CAST_SESSION_IDLE_SEC = 45.0
 PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC = 15.0
@@ -1186,8 +1187,13 @@ class _PicoSystemCastClient:
         response = None
         try:
             conn.request("GET", "/test.flv", headers={"Referer": self.cast_url, "Connection": "close"})
+            # HTTP/1.0 and Connection: close detach the socket in getresponse().
+            # Keep the short timeout only for the probe, not for the whole match.
+            stream_socket = conn.sock
             response = conn.getresponse()
             if response.status == 200 and response.read(3) == b"FLV":
+                if stream_socket is not None:
+                    stream_socket.settimeout(PICO_SYSTEM_CAST_STALL_SEC)
                 self._stream_connection = conn
                 stream, response = response, None
                 return stream
@@ -1285,8 +1291,10 @@ class _PicoSystemCastSession:
                     reported = True
                     server.log(f"[PICO-CAST] {self.cid}: first JPEG in {now - started:.2f}s")
                     self.client.succeeded()
-                if not worker.alive or now - (worker.last_frame_at or started) > 8:
-                    self.error = "头显视频流中断" if reported else "收到 FLV 但未解出首帧，请检查 FFmpeg"
+                if not worker.alive or now - (worker.last_frame_at or started) > PICO_SYSTEM_CAST_STALL_SEC:
+                    self.error = worker.input_error or ("头显视频流中断" if reported else "收到 FLV 但未解出首帧，请检查 FFmpeg")
+                    server.log(f"[PICO-CAST] {self.cid}: {self.error} "
+                               f"(FLV bytes={worker.input_bytes}, JPEG frames={worker.frame_count})")
                     break
                 if now - self.last_touch > PICO_SYSTEM_CAST_SESSION_IDLE_SEC:
                     if server._get_fpv_demand(self.cid, now)[0] == 0:
@@ -1322,6 +1330,9 @@ class _PicoCastBridgeWorker:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._proc_lock = threading.Lock()
         self.last_frame_at: float = 0.0
+        self.frame_count = 0
+        self.input_bytes = 0
+        self.input_error = ""
         self._thread = threading.Thread(
             target=self._run, name=f"picocast-bridge-{cid}", daemon=True
         )
@@ -1336,10 +1347,20 @@ class _PicoCastBridgeWorker:
         try:
             with self._stream, proc.stdin as pipe:
                 pipe.write(b"FLV")  # signature consumed by open_stream
+                self.input_bytes = 3
                 while not self._stop.is_set():
-                    data = self._stream.read1(65536)
-                    if not data:
+                    try:
+                        data = self._stream.read1(65536)
+                    except TimeoutError:
+                        self.input_error = "头显视频读取超时"
                         break
+                    except (OSError, http.client.HTTPException) as exc:
+                        self.input_error = f"头显视频读取中断 ({type(exc).__name__})"
+                        break
+                    if not data:
+                        self.input_error = "头显已关闭视频流"
+                        break
+                    self.input_bytes += len(data)
                     pipe.write(data)
                     pipe.flush()
         except (OSError, ValueError, http.client.HTTPException):
@@ -1456,6 +1477,7 @@ class _PicoCastBridgeWorker:
                         jpg = bytes(buf[: eoi + 2])
                         del buf[: eoi + 2]
                         if not self._stop.is_set() and 4 <= len(jpg) <= MAX_FPV_BYTES:
+                            self.frame_count += 1
                             self.last_frame_at = time.monotonic()
                             self._server._store_fpv_frame(self.cid, jpg, source="cast")
             except (OSError, ValueError) as exc:
@@ -3064,10 +3086,12 @@ class ArenaServer:
         with self._cast_lock:
             self._system_cast_failure.pop(norm_cid, None)
 
-    def _retire_preview(self) -> None:
+    def _retire_cast_frame(self, cid: str) -> None:
+        # Keep a newer Unity fallback, but never advertise the last cast JPEG for 60s.
         with self._fpv_lock:
-            slot = self._fpv_slots.pop(CAST_PREVIEW_ID, None)
-            if slot:
+            slot = self._fpv_slots.get(cid)
+            if slot and slot.source == "cast":
+                self._fpv_slots.pop(cid)
                 with slot.cond:
                     slot.retired = True
                     slot.frame = None
@@ -3082,8 +3106,7 @@ class ArenaServer:
             if self._system_casts.get(norm_cid) is session:
                 self._system_casts.pop(norm_cid, None)
                 self._cast_info.pop(norm_cid, None)
-                if norm_cid == CAST_PREVIEW_ID:
-                    self._retire_preview()
+                self._retire_cast_frame(norm_cid)
                 if error:
                     self._system_cast_failure.setdefault(norm_cid, (time.monotonic(), error))
         self._sync_fallback_cast_worker(norm_cid)
@@ -3203,6 +3226,8 @@ class ArenaServer:
                 "consentError": error,
                 "alreadyCasting": bool(session and session.attached),
                 "castBridgeActive": bool(session and worker and worker.is_live(time.monotonic())),
+                "flvBytes": worker.input_bytes if session and worker else 0,
+                "decodedFrames": worker.frame_count if session and worker else 0,
                 "ended": session is None,
             }
 
@@ -3217,8 +3242,7 @@ class ArenaServer:
             session.stop()
             if worker is not None:
                 worker.stop()
-            if norm_cid == CAST_PREVIEW_ID:
-                self._retire_preview()
+            self._retire_cast_frame(norm_cid)
 
     def _prune_system_cast_sessions(self, now: float, stale_ids: List[str]) -> None:
         dead: List[_PicoSystemCastSession] = []
