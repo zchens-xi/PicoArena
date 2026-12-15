@@ -267,7 +267,9 @@ class TestStartupRoom(unittest.TestCase):
             self.assertTrue(room.anchor_id.startswith("manual:"))
             self.assertFalse(room.ready_to_play(time.monotonic()))
 
-        with patch.object(srv.ArenaServer, "serve_forever", autospec=True, side_effect=check_room) as serve:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with patch.object(srv, "__file__", str(Path(temp.name) / "arena_server.py")), patch.object(srv.ArenaServer, "serve_forever", autospec=True, side_effect=check_room) as serve:
             with patch.object(srv.signal, "signal"):
                 self.assertEqual(srv.main(["--quiet", "--no-mediamtx"]), 0)
             serve.assert_called_once()
@@ -3300,6 +3302,53 @@ class TestArenaServerV2(unittest.TestCase):
         cleared = self.wait_state(code, lambda s: not s["canStart"])
         self.assertEqual(cleared["players"][0]["courtSampleId"], "")
 
+    def test_court_survives_process_restart_but_not_explicit_reset(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.server.court_directory = Path(tmp.name)
+        code = "7611"
+        base = f"/api/rooms/{code}"
+        room = self.server.create_room(code, manual_court=True)
+        anchor = room.anchor_id
+        device = self.make_client("old", "PICO")
+        device.join(code, team=0, requires_arena_alignment=True)
+        device.recv_json(srv.MSG_ROOM_STATE)
+        measured = {"courtWidth": 4.2, "courtLength": 6.1, "courtSampleId": "c" * 32}
+        device.tracking(anchor, True, **measured)
+        self.wait_state(code, lambda snap: snap["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/offset", {
+            "id": "old", "expectedAnchorId": anchor, "axis": "yaw", "step": 1,
+        })[0], 200)
+
+        def restart():
+            server = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(tmp.name))
+            return server, server.create_room(code, manual_court=True)
+
+        fresh, restored = restart()
+        self.assertEqual(restored.anchor_id, anchor)
+        self.assertEqual(restored.court_size, (4.2, 6.1))
+        self.assertFalse(restored.players)
+        self.assertFalse(restored.ready_to_play(time.monotonic()))
+        addr = ("127.0.0.1", 3333)
+        player = restored.add_or_update_player("new", "PICO", "PICO", 0, addr, time.monotonic())
+        fresh.addr_room[addr] = (code, "new")
+        with patch.object(fresh, "_dispatch_udp"):
+            report = dict(measured, id="new", anchorId=anchor, located=True)
+            fresh._handle_tracking(report, addr, time.monotonic())
+            self.assertFalse(player.tracking)
+            self.assertEqual(player.calibration, (0, 0, .5))
+            fresh._handle_tracking(dict(report, offsetRevision=1), addr, time.monotonic())
+            self.assertTrue(player.tracking)
+        self.assertEqual(self.http_req("POST", base + "/anchor",
+            {"mode": "restartManual", "expectedAnchorId": anchor})[0], 200)
+        _, reset = restart()
+        self.assertNotEqual(reset.anchor_id, anchor)
+        self.assertEqual(reset.anchor_id, room.anchor_id)
+        self.assertIsNone(reset.court_size)
+        self.assertFalse(reset.sample_offsets)
+        self.server.delete_room(code)
+        self.assertNotEqual(restart()[1].anchor_id, reset.anchor_id)
+
     def test_manual_alignment_confirmation_follows_sample_and_revision(self) -> None:
         code = "7623"
         base = f"/api/rooms/{code}"
@@ -3669,6 +3718,617 @@ class TestArenaServerV2(unittest.TestCase):
         proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("JS_MATCH_OK", proc.stdout)
+
+    # 57. PICO 4 consumer system cast: probe, single consent request, on-demand HTTP-FLV bridge
+    def test_pico4_systemcast_probe_consent_and_flv_bridge(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not installed")
+
+        calls: List[str] = []
+        consented = {"ok": False}
+
+        def flv_popen() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                [
+                    ffmpeg_bin, "-nostdin", "-loglevel", "error",
+                    "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-pix_fmt", "yuv420p", "-vcodec", "flv", "-q:v", "5",
+                    "-an", "-f", "flv", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+
+        class FakeHeadset(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _json(self, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                calls.append(self.path)
+                if self.path == "/api/cast_status":
+                    self._json({"code": 0, "data": {"device_name": "PICO 4 - W1", "sn": "TESTSN", "app_id": "1024"}, "message": "success"})
+                    return
+                if self.path == "/api/cast_initiative":
+                    consented["ok"] = True
+                self._json({"code": 0, "message": "success"})
+
+            def do_GET(self) -> None:
+                if self.path != "/test.flv":
+                    calls.append("GET " + self.path)
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if not consented["ok"]:
+                    # The service is probed but streams nothing until the wearer allows it.
+                    calls.append("PROBE /test.flv")
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                calls.append("GET /test.flv")
+                proc = flv_popen()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-flv")
+                    self.end_headers()
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    if proc.stdout:
+                        proc.stdout.close()
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeHeadset)
+        fake.daemon_threads = True
+        threading.Thread(target=fake.serve_forever, name="fake-pico-cast", daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        port = int(fake.server_address[1])
+        cid = "pico4sys"
+
+        # A closed port must not be reported as a working cast endpoint.
+        st_dead, _, raw_dead = self.http_req(
+            "POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": get_free_udp_port()}
+        )
+        self.assertEqual(st_dead, 502)
+        self.assertFalse(json.loads(raw_dead.decode("utf-8"))["ok"])
+        st_badport, _, _ = self.http_req(
+            "POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": 70000}
+        )
+        self.assertEqual(st_badport, 400)
+        st_badip, _, _ = self.http_req(
+            "POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1/../x", "port": port}
+        )
+        self.assertEqual(st_badip, 400)
+
+        # Probe + consent: the consumer headset's own page and FLV stream are registered.
+        st_ok, _, raw_ok = self.http_req(
+            "POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port}
+        )
+        self.assertEqual(st_ok, 200, raw_ok)
+        body = json.loads(raw_ok.decode("utf-8"))
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["castUrl"], f"http://127.0.0.1:{port}/cast")
+        self.assertEqual(body["streamUrl"], f"http://127.0.0.1:{port}/test.flv")
+        self.assertEqual(body["sn"], "TESTSN")
+        self.assertFalse(body["mediaMtxReady"])
+        self.assertIn("/api/cast_status", calls)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "/api/cast_initiative" not in calls:
+            time.sleep(0.05)
+        self.assertIn("/api/cast_initiative", calls, "headset was never asked for cast consent")
+
+        # Console re-polling must reuse the session instead of prompting the wearer again.
+        self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+        time.sleep(0.3)
+        self.assertEqual(calls.count("/api/cast_initiative"), 1)
+        deadline = time.monotonic() + 5.0
+        pending = True
+        while time.monotonic() < deadline:
+            live = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})[2]
+            pending = bool(json.loads(live.decode("utf-8"))["consentPending"])
+            if not pending:
+                break
+            time.sleep(0.2)
+        self.assertFalse(pending, "consent was never picked up from the headset")
+
+        # Once the headset authorizes the cast it keeps the FLV open for only a few
+        # seconds, so the pull starts immediately instead of waiting for a viewer.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.server._cast_lock:
+                if cid in self.server._cast_workers:
+                    break
+            time.sleep(0.1)
+        with self.server._cast_lock:
+            self.assertIn(cid, self.server._cast_workers, "the authorized cast must be pulled right away")
+
+        # A viewer polling the first-person JPEG wakes the bridge and real frames arrive.
+        frame = b""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st_jpg, _, raw_jpg = self.http_req("GET", f"/api/fpv/{cid}.jpg")
+            if st_jpg == 200 and raw_jpg[:2] == b"\xff\xd8":
+                frame = raw_jpg
+                break
+            time.sleep(0.25)
+        self.assertTrue(frame.startswith(b"\xff\xd8"), "no JPEG frame was bridged from the headset FLV stream")
+        self.assertGreater(len(frame), 200)
+        self.assertIn("GET /test.flv", calls)
+
+        deadline = time.monotonic() + 2
+        while "/api/cast_succeeded" not in calls and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(calls.count("/api/cast_succeeded"), 1)
+        self.assertEqual(calls.count("GET /test.flv"), 1)
+        self.assertLess(calls.index("GET /test.flv"), calls.index("/api/cast_succeeded"))
+        self.assertNotIn("/api/cast_termination", calls)
+
+        # Dropping the viewer clears the demand; the authorized cast keeps its own pull
+        # until the headset ends it (a wearer-started cast must never be killed by us).
+        self.http_req("POST", "/api/fpv-watch", {"ids": [], "exclusive": True, "level": 0})
+        time.sleep(0.5)
+        norm_cid = srv.normalize_client_id(cid)
+        with self.server._cast_lock:
+            session = self.server._system_casts.get(norm_cid)
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertTrue(session.consent_ok)
+        self.server.stop_system_cast(cid)
+        session._thread.join(3)
+        self.assertFalse(session.alive)
+        self.assertEqual(calls.count("/api/cast_termination"), 1)
+        self.assertNotIn(cid, self.server._cast_workers)
+
+    # 58. A rejected cast request surfaces the headset's own reason instead of retrying silently
+    def test_pico4_systemcast_consent_rejection_is_reported_and_rate_limited(self) -> None:
+        calls: List[str] = []
+
+        class BusyHeadset(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _json(self, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                calls.append(self.path)
+                if self.path == "/api/cast_status":
+                    self._json({"code": 0, "data": {"device_name": "PICO 4 - W1", "sn": "BUSYSN"}, "message": "success"})
+                elif self.path == "/api/cast_initiative":
+                    self._json({"code": -2, "message": "somebody playing"})
+                else:
+                    self._json({"code": 0, "message": "success"})
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), BusyHeadset)
+        fake.daemon_threads = True
+        threading.Thread(target=fake.serve_forever, name="fake-busy-pico", daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        port = int(fake.server_address[1])
+        cid = "pico4busy"
+
+        st, _, raw = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+        self.assertEqual(st, 200, raw)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and calls.count("/api/cast_initiative") < 1:
+            time.sleep(0.05)
+        time.sleep(0.4)
+        self.assertEqual(calls.count("/api/cast_initiative"), 1)
+
+        body: Dict[str, Any] = {}
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            st2, _, raw2 = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+            self.assertEqual(st2, 200)
+            body = json.loads(raw2.decode("utf-8"))
+            if body.get("consentFailed"):
+                break
+            time.sleep(0.2)
+        self.assertTrue(body.get("consentFailed"), "rejection reason was never surfaced")
+        self.assertIn("结束投屏", body["consentError"])
+        self.assertGreater(body["retryAfterSec"], 0)
+        status = json.loads(self.http_req("GET", f"/api/fpv/{cid}/systemcast")[2])
+        self.assertGreater(status["retryAfterSec"], 0)
+        self.assertTrue(status["sessionId"])
+        # The wearer must not be prompted again while the recent rejection cools down,
+        # but the session keeps watching in case the wearer starts casting on the device.
+        self.assertEqual(calls.count("/api/cast_initiative"), 1)
+        norm_cid = srv.normalize_client_id(cid)
+        with self.server._cast_lock:
+            session = self.server._system_casts.get(norm_cid)
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertFalse(session.failed)
+        self.assertFalse(session.consent_ok)
+
+    # 59. A cast the wearer already started is attached without a second consent prompt
+    def test_pico4_systemcast_attaches_to_running_cast(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not installed")
+        calls: List[str] = []
+
+        def flv_popen() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                [
+                    ffmpeg_bin, "-nostdin", "-loglevel", "error",
+                    "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-pix_fmt", "yuv420p", "-vcodec", "flv", "-q:v", "5",
+                    "-an", "-f", "flv", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+
+        class CastingHeadset(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _json(self, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                calls.append(self.path)
+                if self.path == "/api/cast_status":
+                    self._json({"code": 0, "data": {"device_name": "PICO 4 - W1", "sn": "LIVESN"}, "message": "success"})
+                elif self.path == "/api/cast_initiative":
+                    self._json({"code": -2, "message": "somebody playing"})
+                else:
+                    self._json({"code": 0, "message": "success"})
+
+            def do_GET(self) -> None:
+                calls.append("GET " + self.path)
+                if self.path != "/test.flv":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                proc = flv_popen()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-flv")
+                    self.end_headers()
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    if proc.stdout:
+                        proc.stdout.close()
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), CastingHeadset)
+        fake.daemon_threads = True
+        threading.Thread(target=fake.serve_forever, name="fake-live-pico", daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        port = int(fake.server_address[1])
+        cid = "pico4live"
+
+        st, _, raw = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+        self.assertEqual(st, 200, raw)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["alreadyCasting"])
+        self.assertFalse(body["consentPending"])
+        self.assertFalse(body["consentFailed"])
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "GET /test.flv" not in calls:
+            time.sleep(0.05)
+        self.assertIn("GET /test.flv", calls)
+        self.assertNotIn("/api/cast_initiative", calls, "an already running cast must not prompt the wearer again")
+
+        frame = b""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st_jpg, _, raw_jpg = self.http_req("GET", f"/api/fpv/{cid}.jpg")
+            if st_jpg == 200 and raw_jpg[:2] == b"\xff\xd8":
+                frame = raw_jpg
+                break
+            time.sleep(0.25)
+        self.assertTrue(frame.startswith(b"\xff\xd8"), "no JPEG frame from an already running headset cast")
+        self.assertEqual(calls.count("GET /test.flv"), 1, "reuse the probe connection")
+        self.server.stop_system_cast(cid)
+        self.assertNotIn("/api/cast_termination", calls)
+        self.http_req("POST", "/api/fpv-watch", {"ids": [], "exclusive": True, "level": 0})
+
+    # 60. After a rejection the console keeps watching and attaches once the wearer casts
+    def test_pico4_systemcast_attaches_when_wearer_starts_casting_later(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not installed")
+        calls: List[str] = []
+        cast_on = {"live": False}
+
+        def flv_popen() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                [
+                    ffmpeg_bin, "-nostdin", "-loglevel", "error",
+                    "-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-pix_fmt", "yuv420p", "-vcodec", "flv", "-q:v", "5",
+                    "-an", "-f", "flv", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+
+        class LateHeadset(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def _json(self, payload: Dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                calls.append(self.path)
+                if self.path == "/api/cast_status":
+                    self._json({"code": 0, "data": {"device_name": "PICO 4 - W1", "sn": "LATESN"}, "message": "success"})
+                elif self.path == "/api/cast_initiative":
+                    self._json({"code": -2, "message": "Authorization failed"})
+                else:
+                    self._json({"code": 0, "message": "success"})
+
+            def do_GET(self) -> None:
+                if self.path != "/test.flv" or not cast_on["live"]:
+                    calls.append("PROBE /test.flv")
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                calls.append("GET /test.flv")
+                proc = flv_popen()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/x-flv")
+                    self.end_headers()
+                    assert proc.stdout is not None
+                    while True:
+                        chunk = proc.stdout.read(8192)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                    if proc.stdout:
+                        proc.stdout.close()
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), LateHeadset)
+        fake.daemon_threads = True
+        threading.Thread(target=fake.serve_forever, name="fake-late-pico", daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        port = int(fake.server_address[1])
+        cid = "pico4late"
+
+        st, _, raw = self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})
+        self.assertEqual(st, 200, raw)
+
+        # The wearer has not started casting yet: the console reports the rejection.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not json.loads(
+            self.http_req("POST", f"/api/fpv/{cid}/systemcast", {"ip": "127.0.0.1", "port": port})[2].decode("utf-8")
+        )["consentFailed"]:
+            time.sleep(0.2)
+
+        # Now the wearer switches casting on in the headset; the server must attach by itself.
+        cast_on["live"] = True
+        frame = b""
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            st_jpg, _, raw_jpg = self.http_req("GET", f"/api/fpv/{cid}.jpg")
+            if st_jpg == 200 and raw_jpg[:2] == b"\xff\xd8":
+                frame = raw_jpg
+                break
+            time.sleep(0.3)
+        self.assertTrue(frame.startswith(b"\xff\xd8"), "server did not attach after the wearer started casting")
+        self.assertEqual(calls.count("/api/cast_initiative"), 1, "the wearer must not be prompted twice")
+        with self.server._cast_lock:
+            self.assertNotIn(srv.normalize_client_id(cid), self.server._system_cast_failure)
+        self.http_req("POST", "/api/fpv-watch", {"ids": [], "exclusive": True, "level": 0})
+
+    def test_pico4_local_preview_is_explicit_and_local(self) -> None:
+        with patch.object(self.server, "start_system_cast") as start:
+            self.assertIn(b"/api/cast-preview", self.http_req("GET", "/cast-preview")[2])
+            self.assertTrue(json.loads(self.http_req("GET", "/api/cast-preview")[2])["ended"])
+            for path in ("/cast-preview", "/api/cast-preview", "/api/cast-preview.mjpg"):
+                code, _, _ = self.http_req_raw("GET", path, headers={"Origin": "https://example.org"})
+                self.assertEqual(code, 403)
+            for bad in ("", "localhost", "127.0.0.1", "8.8.8.8", "192.168.1.8:3342"):
+                self.assertEqual(self.http_req("POST", "/api/cast-preview", {"ip": bad})[0], 400)
+            self.assertEqual(self.http_req("GET", "/api/fpv/.preview.jpg")[0], 400)
+            start.assert_not_called()
+            start.return_value = {"ok": True}
+            self.assertEqual(self.http_req("POST", "/api/cast-preview", {"ip": "192.168.1.8"})[0], 200)
+            start.assert_called_once_with(srv.CAST_PREVIEW_ID, "192.168.1.8")
+            self.assertEqual(self.http_req("DELETE", "/api/cast-preview")[0], 200)
+
+    def test_pico4_slow_flv_body_survives_probe_deadline(self) -> None:
+        """An authorized HTTP/1.0 viewer may stall beyond the initial probe timeout."""
+        class PausedHeadset(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"FLV")
+                time.sleep(0.7)
+                self.wfile.write(b"payload")
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), PausedHeadset)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        client = srv._PicoSystemCastClient("127.0.0.1", fake.server_port)
+        self.addCleanup(client.close_stream)
+        with patch.object(srv, "PICO_SYSTEM_CAST_PROBE_TIMEOUT_SEC", 0.25):
+            response = client.open_stream()
+            self.assertIsNotNone(response)
+            with response:
+                self.assertEqual(response.read(7), b"payload")
+
+    def test_retire_cast_preserves_unity_fallback(self) -> None:
+        cid = "headset1"
+        self.server._store_fpv_frame(cid, b"unity")
+        self.server._retire_cast_frame(cid)
+        self.assertEqual(self.server._get_fpv_slot(cid).frame, b"unity")
+
+    def test_pico4_systemcast_single_get_h264_mjpeg(self) -> None:
+        """Sole IDR at the beginning. Keep HTTP open so EOF cannot flush a broken bridge."""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg unavailable")
+        encoders = subprocess.check_output([ffmpeg, "-hide_banner", "-encoders"], text=True)
+        encoder = next((x for x in ("libx264", "libopenh264") if x in encoders.split()), None)
+        if not encoder:
+            self.skipTest("H.264 test encoder unavailable")
+        flv = subprocess.check_output([
+            ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10",
+            "-frames:v", "15", "-c:v", encoder, "-g", "60", "-bf", "0", "-b:v", "650k",
+            "-an", "-f", "flv", "-",
+        ], timeout=8)
+        calls: List[str] = []
+        release = threading.Event()
+
+        class OneViewer(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                calls.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"code":0,"data":{}}')
+
+            def do_GET(self) -> None:
+                calls.append(self.path)
+                if calls.count("/test.flv") != 1:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-flv")
+                self.end_headers()
+                try:
+                    for i in range(0, len(flv), 4096):
+                        self.wfile.write(flv[i:i + 4096])
+                        time.sleep(0.02)
+                    release.wait(5)
+                except OSError:
+                    pass
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), OneViewer)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        self.addCleanup(release.set)
+        cid = "singleview"
+        url = f"/api/fpv/{cid}"
+        params = {"ip": "127.0.0.1", "port": fake.server_port}
+        self.assertEqual(self.http_req("POST", url + "/systemcast", params)[0], 200)
+        self.addCleanup(self.server.stop_system_cast, cid)
+        with closing(http.client.HTTPConnection("127.0.0.1", self.http_port, timeout=3)) as conn:
+            conn.request("GET", url + ".mjpg")
+            with conn.getresponse() as res:
+                frames = set()
+                for _ in range(3):
+                    self.assertEqual(res.readline().strip(), b"--frame")
+                    self.assertIn(b"image/jpeg", res.readline())
+                    length = int(res.readline().split(b":")[1])
+                    res.readline()
+                    frame = res.read(length)
+                    self.assertTrue(frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9"))
+                    frames.add(frame)
+                    res.readline()
+                self.assertEqual(len(frames), 3)
+        status = json.loads(self.http_req("GET", url + "/systemcast")[2])
+        self.assertTrue(status["castBridgeActive"])
+        self.assertGreater(status["flvBytes"], 3)
+        self.assertGreaterEqual(status["decodedFrames"], 3)
+        self.assertEqual(calls.count("/test.flv"), 1)
+        self.assertNotIn("/api/cast_initiative", calls)
+        path = url + "/systemcast"
+        headers = {"If-Match": f'"{status["sessionId"]}"'}
+        self.assertEqual(self.http_req_raw("DELETE", path, headers={"If-Match": '"stale"'})[0], 412)
+        self.assertEqual(self.http_req_raw("DELETE", path, headers={**headers, "Origin": "https://other.test"})[0], 403)
+        self.assertEqual(self.http_req("DELETE", "/api/fpv/.preview/systemcast")[0], 400)
+        self.assertFalse(json.loads(self.http_req("GET", path)[2])["ended"])
+        self.assertEqual(self.http_req_raw("DELETE", path, headers=headers)[0], 200)
+        self.assertTrue(json.loads(self.http_req("GET", path)[2])["ended"])
+        self.assertEqual(self.http_req_raw("DELETE", path, headers=headers)[0], 200)
+        self.assertNotIn("/api/cast_termination", calls)
+        self.assertEqual(self.http_req("GET", url + ".jpg")[0], 404)
+        self.assertEqual(calls.count("/test.flv"), 1)
 
 
 if __name__ == "__main__":
