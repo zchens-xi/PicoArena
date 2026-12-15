@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PicoArena · 头显直连预览</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0c1016;color:#edf2f8;font:16px/1.6 system-ui,sans-serif}
+main{width:min(960px,92%);margin:5vh auto}
+header,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #293440;padding-bottom:16px}
+strong{color:#58e2bf;letter-spacing:.12em}
+a{color:#b9c9dc;text-decoration:none}
+h1{font-size:clamp(24px,4vw,36px);margin:28px 0 4px}
+p,small{color:#adbbcd;margin:0 0 22px}
+input,button{font:inherit;border:1px solid #354252;border-radius:8px;padding:10px 15px;background:#151d28;color:inherit;min-width:0}
+input{flex:1;min-width:170px;font-variant-numeric:tabular-nums}
+button{cursor:pointer;font-weight:600}
+button[type=submit]{background:#58e2bf;color:#091911}
+button:disabled{opacity:.42;cursor:default}
+section{position:relative;aspect-ratio:16/9;margin:22px 0 10px;border:1px solid #293440;border-radius:12px;background:#07090c;display:grid;place-items:center;overflow:hidden}
+img{position:absolute;width:100%;height:100%;object-fit:contain;background:#07090c}
+output{display:block;margin:12px 0;color:#97edd7}
+</style>
+<main>
+<header><strong>PICOARENA</strong><a href="/">返回导播台 ↗</a></header>
+<h1>头显直连预览</h1>
+<p>佩戴头显，打开「投屏 · 投至浏览器」，关闭其他投屏网页。连接后请在头显内允许投屏。</p>
+<form>
+<label for="ip">头显 IP</label>
+<input id="ip" inputmode="decimal" autocomplete="off" placeholder="输入局域网 IPv4 地址" required>
+<button type="submit">连接头显</button>
+<button type="button" disabled>断开</button>
+</form>
+<section><span>等待视频信号</span><img hidden alt="头显实时画面"></section>
+<output role="status">尚未连接</output>
+<small>仅本机预览 · 无需进入游戏或共享浏览器标签页。转动头部，检查透视画面和特效是否同步。</small>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const ip = $("#ip"), connect = $("button[type=submit]"), stop = $("button[type=button]");
+const statusLine = $("output"), image = $("img");
+if (/^[0-9.]+$/.test(location.hash.slice(1))) ip.value = location.hash.slice(1);
+let active = false, timer, generation = 0;
+function reset(message) {
+  generation++;
+  clearTimeout(timer);
+  active = false;
+  ip.disabled = connect.disabled = false;
+  stop.disabled = true;
+  image.hidden = true;
+  image.removeAttribute("src");
+  statusLine.textContent = message;
+}
+async function request(method, body) {
+  const response = await fetch("/api/cast-preview", {
+    method, cache:"no-store", headers:{"Content-Type":"application/json"},
+    body:body && JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "请求失败");
+  return result;
+}
+async function poll(id) {
+  try {
+    const state = await request("GET");
+    if (generation !== id) return;
+    if (state.ended) return reset(state.consentError || "已结束");
+    if (state.castBridgeActive) {
+      if (image.hidden) {
+        image.src = "/api/cast-preview.mjpg?t=" + Date.now();
+        image.hidden = false;
+      }
+      statusLine.textContent = "已收到视频 · 请确认画面随头部移动";
+    } else {
+      statusLine.textContent = state.consentError || (state.consentPending
+        ? "等待头显允许投屏…" : "正在等待视频帧…");
+    }
+    timer = setTimeout(() => poll(id), 850);
+  } catch (error) {
+    if (generation === id) reset(error.message);
+  }
+}
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  if (active) return;
+  active = ip.disabled = connect.disabled = true;
+  const id = ++generation;
+  statusLine.textContent = "正在连接头显…";
+  try {
+    const data = await request("POST", {ip:ip.value.trim()});
+    if (generation !== id) return;
+    if (data.consentFailed) return reset(data.consentError);
+    stop.disabled = false;
+    poll(id);
+  } catch (error) {
+    if (generation === id) reset(error.message);
+  }
+};
+stop.onclick = async () => {
+  stop.disabled = true;
+  try {
+    await request("DELETE");
+    reset("已断开");
+  } catch {
+    reset("未确认断开，请在头显中结束投屏。");
+  }
+};
+window.addEventListener("pagehide", () => {
+  if (active) fetch("/api/cast-preview", {method:"DELETE", keepalive:true}).catch(() => {});
+  reset("已退出预览");
+});
+</script>
+</html>

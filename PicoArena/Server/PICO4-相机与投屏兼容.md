@@ -25,16 +25,21 @@
 | `http://<头显IP>:3342/test.flv` | 同一路视频的 **HTTP-FLV** 流（H.264） |
 | `POST /api/cast_status` | 探测服务，返回 `device_name` / `sn` / `app_id` |
 | `POST /api/cast_initiative` | 请求开始投屏，**阻塞直到佩戴者在头显内点「允许」** |
-| `POST /api/cast_track` | 心跳（网页约 10 s 一次；断开后头显会结束投屏） |
-| `POST /api/cast_termination` | 结束投屏 |
+| `POST /api/cast_track` | 网页上报事件，不能用它判断有无画面 |
+| `POST /api/cast_succeeded` | 网页在播放事件触发后上报，裁判服务在首张 JPEG 产生后上报 |
+| `POST /api/cast_termination` | 结束自己发起且获得允许的投屏 |
 
-导播台现在的做法（见 `运行与部署.md` 的「一键直连」一节）：控制台点「接入头显系统投屏」→ 服务端探测 3342 → 请求一次允许 → 有人观看时按需 `ffmpeg` 拉 `/test.flv` → `/api/fpv/<id>.mjpg` → 第一视角 / 多机位 / 节目输出 / OBS；无人观看立即停拉，并每 8 s 心跳、退出时 `cast_termination`。
+导播台点击「接入头显系统投屏」时，服务端先确认头显可用，按需请求授权。读取到 FLV 头的 HTTP 连接会一直保留，头部和后续字节一起送给 FFmpeg。只要首次连接可读，就无需第二个播放器。面板状态、授权成功、收流、解码和看到实景需要逐项区分。详见 [一键直连](运行与部署.md#pico-4-系统投屏--一键直连普通版推荐)。
+
+### 实测范围
+
+2026-12-14，普通 PICO 4 的一次直连测试从 HTTP-FLV 输入到 MJPEG 接口持续 22.02 秒。接收端读出 249 张不同的 640×360 JPEG，最长间隔 1.64 秒。测试使用本机回环裁判服务，没有用浏览器共享窗口。另一次短测在约 7 秒后读超时。画面变化只能证明视频在更新，透视与游戏特效的实际合成效果需通过预监人工核对。尚未验证整场比赛或多头显并行。
 
 已知坑：
 
-- `ffmpeg` 拉 HTTP-FLV **不能带 `-avioflags direct`**（会让 FLV demuxer 误判包头），RTMP/RTSP 才需要。代码里按 scheme 自动区分。
+- `ffmpeg` 拉 HTTP-FLV **不能带 `-avioflags direct`**（会让 FLV demuxer 误判包头），RTMP/RTSP 才需要。HTTP-FLV 也不使用 `-fflags nobuffer`，避免丢失探测阶段的首个关键帧。输出按源时间戳限帧，避免黑屏时补出重复帧。
 - 上一次投屏没有正常结束（例如直接关浏览器页）时，头显会回 `{"code":-2,"message":"somebody playing"}`，新请求被拒。处理：头显内点「结束投屏」，或关掉投屏面板重开（必要时 `adb shell am force-stop com.pvr.picocast`）。
-- 头显休眠会中断投屏。现场可用 `adb shell svc power stayon true`，并把系统自动休眠调到最长。
+- 头显休眠会中断投屏。测试时保持佩戴。仅设置充电常亮无法保证未充电时头显不休眠。
 - `touping.picoxt.com/<code>` 是云中继页，需要外网；局域网内直接用 3342 的本地页即可。
 
 ## 三、企业版（非 Ultra）接入时要注意

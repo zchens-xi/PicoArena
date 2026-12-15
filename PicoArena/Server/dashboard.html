@@ -4555,25 +4555,29 @@
       else showToast(message);
     };
     button.disabled = true;
-    selected.nextAt = performance.now() + 25000;
+    selected.nextAt = Infinity;
     try {
-      // The headset serves its own cast page and an HTTP-FLV stream on port 3342;
-      // the server asks the wearer once and pulls the FLV on demand, so the
-      // director PC never needs a screen-share picker.
-      const data = await api("POST", `/api/fpv/${encodeURIComponent(selected.id)}/systemcast`, { ip: selected.ip });
+      // Only an explicit click can request consent. Polling reads local state.
+      const url = `/api/fpv/${encodeURIComponent(selected.id)}/systemcast`;
+      const data = selected.requested
+        ? await api("GET", url)
+        : await api("POST", url, { ip: selected.ip });
       if (offsetNativeCast !== selected) return;
-      if (data.consentFailed) {
-        feedback(data.consentError || "头显未允许投屏。请佩戴者在头显里重新开启「投屏 · 投至浏览器」。");
+      selected.requested = true;
+      selected.nextAt = performance.now() + 4000;
+      const message = data.consentFailed
+        ? data.consentError || "头显未允许投屏。请佩戴者在头显里重新开启「投屏 · 投至浏览器」。"
+        : data.castBridgeActive
+          ? "已收到系统投屏画面，请在预监中确认实景。"
+          : data.consentPending
+            ? "已请求投屏，请佩戴者在头显内点「允许」。"
+            : "已连接头显，正在等待第一帧画面…";
+      if (message !== selected.lastMessage) {
+        selected.lastMessage = message;
+        feedback(message);
         await refreshDevices();
-        return;
       }
-      selected.notified = true;
-      feedback(data.castBridgeActive
-        ? "系统投屏已接入，画面来自头显自身投屏。"
-        : data.alreadyCasting
-          ? "已接上头显正在进行的投屏，正在取画面…"
-          : "已在头显请求投屏，请佩戴者在头显内点「允许」，随后导播台会自动收到画面。");
-      await refreshDevices();
+      if (data.ended && offsetNativeCast === selected) offsetNativeCast = null;
     } catch (error) {
       if (offsetNativeCast === selected) {
         offsetNativeCast = null;

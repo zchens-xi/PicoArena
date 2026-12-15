@@ -153,6 +153,7 @@ test("direct cast asks the server to attach the headset's own cast service", asy
   h.offsetNativeCast.nextAt = 0;
   h.state.response = {ok: true, consentFailed: true, consentError: "头显里上一路投屏还没结束"};
   await h.runSync();
+  assert.equal(h.posted[1].method, "GET", "timer must never re-request consent");
   assert.ok(h.toasts[1].includes("还没结束"), "a rejected request must surface the headset's own reason");
 
   h.offsetNativeCast.nextAt = 0;
