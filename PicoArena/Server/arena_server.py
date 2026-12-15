@@ -257,6 +257,7 @@ PICO_SYSTEM_CAST_CONSENT_TIMEOUT_SEC = 75.0
 PICO_SYSTEM_CAST_HEARTBEAT_SEC = 8.0
 PICO_SYSTEM_CAST_SESSION_IDLE_SEC = 45.0
 PICO_SYSTEM_CAST_FAIL_COOLDOWN_SEC = 15.0
+PICO_SYSTEM_CAST_ATTACH_WINDOW_SEC = 120.0
 CAST_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,64}$")
 MARKER_ANCHOR_RE = re.compile(r"^marker:([0-9]{1,4})$", re.IGNORECASE)
 MEDIAMTX_PATH_RE = re.compile(r"^(sideline|fpv_[A-Za-z0-9_-]{1,32})$")
@@ -1225,27 +1226,46 @@ class _PicoSystemCastSession:
             except Exception:
                 pass
 
+    def _wait_for_external_cast(self) -> bool:
+        """Wait until the wearer starts casting from the headset, then attach to it."""
+        deadline = time.monotonic() + PICO_SYSTEM_CAST_ATTACH_WINDOW_SEC
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if self._stop.wait(2.0):
+                return False
+            if not self.client.stream_live():
+                continue
+            self.attached = True
+            self.consent_ok = True
+            self.error = ""
+            self._server._register_cast_urls(self.cid, self.client.cast_url, "", self.client.stream_url)
+            self._server._clear_system_cast_failure(self.cid)
+            self._server.log(f"[PICO-CAST] {self.cid}: attached to headset cast started on the device")
+            return True
+        return False
+
     def _run(self) -> None:
         try:
+            if not (self.attached or self.consent_ok):
+                confirmed, reason = self.client.initiate()
+                if confirmed:
+                    self.consent_ok = True
+                    self._server.log(
+                        f"[PICO-CAST] {self.cid}: headset confirmed cast from {self.client.base_url}"
+                    )
+                else:
+                    self.error = reason
+                    self._server.log(
+                        f"[PICO-CAST] {self.cid}: cast request rejected ({self.client.base_url}): {reason}"
+                    )
+                    self._server._record_system_cast_failure(self.cid, reason)
+                    if not self._wait_for_external_cast():
+                        self.failed = True
+                        return
             if self.attached:
-                # The wearer already started casting from the headset: attach instead of
-                # asking again (PICO OS answers "somebody playing" to a second request).
-                confirmed, reason = True, ""
                 self._server.log(
                     f"[PICO-CAST] {self.cid}: attached to running headset cast {self.client.base_url}"
                 )
-            else:
-                confirmed, reason = self.client.initiate()
-            if not confirmed:
-                self.failed = True
-                self.error = reason
-                self._server.log(
-                    f"[PICO-CAST] {self.cid}: cast request rejected ({self.client.base_url}): {reason}"
-                )
-                self._server._drop_system_cast(self.cid, self, reason)
-                return
-            self.consent_ok = True
-            self._server.log(f"[PICO-CAST] {self.cid}: headset confirmed cast from {self.client.base_url}")
+            self.client.heartbeat()
             misses = 0
             while not self._stop.wait(PICO_SYSTEM_CAST_HEARTBEAT_SEC):
                 if time.monotonic() - self.last_touch > PICO_SYSTEM_CAST_SESSION_IDLE_SEC:
@@ -2959,6 +2979,16 @@ class ArenaServer:
                 bridge_active = True
         return cast_url, rtmp_url, bridge_active, whep_url
 
+    def _record_system_cast_failure(self, cid: str, reason: str) -> None:
+        norm_cid = normalize_client_id(cid)
+        with self._cast_lock:
+            self._system_cast_failure[norm_cid] = (time.monotonic(), reason)
+
+    def _clear_system_cast_failure(self, cid: str) -> None:
+        norm_cid = normalize_client_id(cid)
+        with self._cast_lock:
+            self._system_cast_failure.pop(norm_cid, None)
+
     def _drop_system_cast(
         self, cid: str, session: "_PicoSystemCastSession", error: str = ""
     ) -> None:
@@ -3052,8 +3082,10 @@ class ArenaServer:
             "deviceName": str(device_info.get("device_name", ""))[:64],
             "sn": str(device_info.get("sn", ""))[:64],
             "consentPending": not session.consent_ok,
-            "consentFailed": session.failed,
+            "consentFailed": bool(session.error) and not session.consent_ok,
+            "consentError": "" if session.consent_ok else session.error,
             "alreadyCasting": session.attached,
+            "waitingForHeadset": not session.consent_ok and bool(session.error),
             "castBridgeActive": bridge_active,
             "mediaMtxReady": mtx_ready,
         }
