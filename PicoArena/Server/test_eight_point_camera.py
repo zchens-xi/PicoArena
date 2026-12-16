@@ -73,6 +73,32 @@ class TestEightPointPose(unittest.TestCase):
         self.assertPose(result, expected, .065, .55)
         self.assertLess(result["rmsPx"], 2.5)
 
+    def test_auto_lens_and_height_from_eight_clicks_only(self):
+        payload, expected = measured_scene()
+        auto = {k: v for k, v in payload.items() if k not in ("heightM", "horizontalFovDeg")}
+        result = solve_eight_point(auto)
+        self.assertPose(result, expected, 1e-5, 1e-4)
+        self.assertLess(result["rmsPx"], 1e-5)
+        self.assertAlmostEqual(result["measurement"]["horizontalFovDeg"], 67., delta=.05)
+        self.assertAlmostEqual(result["measurement"]["heightM"], 1.52, delta=.01)
+
+    def test_auto_lens_and_height_survive_pick_noise(self):
+        payload, expected = measured_scene(noise_px=2)
+        auto = {k: v for k, v in payload.items() if k not in ("heightM", "horizontalFovDeg")}
+        result = solve_eight_point(auto)
+        self.assertPose(result, expected, .12, .9)
+        self.assertAlmostEqual(result["measurement"]["horizontalFovDeg"], 67., delta=2.)
+        self.assertAlmostEqual(result["measurement"]["heightM"], 1.52, delta=.05)
+
+    def test_auto_top_clicks_can_arrive_in_any_order(self):
+        payload, expected = measured_scene()
+        auto = {k: v for k, v in payload.items() if k not in ("heightM", "horizontalFovDeg")}
+        auto["topUV"] = [auto["topUV"][2], auto["topUV"][0], auto["topUV"][3], auto["topUV"][1]]
+        result = solve_eight_point(auto)
+        self.assertPose(result, expected, 1e-4, 1e-3)
+        for actual, wanted in zip(result["measurement"]["topUV"], payload["topUV"]):
+            self.assertLess(math.hypot(actual[0] - wanted[0], actual[1] - wanted[1]), 1e-6)
+
     def test_wrong_height_fov_or_order(self):
         payload, _ = measured_scene()
         for changed in ({"heightM": 1.92}, {"horizontalFovDeg": 80},

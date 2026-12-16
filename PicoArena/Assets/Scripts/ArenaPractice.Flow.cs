@@ -1303,7 +1303,7 @@ namespace PicoArena
                 bool mismatch = probe.SharedAnchorLocated && r.courtWidth > 0f &&
                     (Mathf.Abs(measured.x - r.courtWidth) > ArenaSpace.CourtSizeTolerance
                     || Mathf.Abs(measured.y - r.courtLength) > ArenaSpace.CourtSizeTolerance);
-                anchorStatus = mismatch ? "四角尺寸与房间不符 · 短按右手 A 重新测量同一组角标"
+                anchorStatus = mismatch ? "场地尺寸与房间不符 · 短按右手 A 重新校准蓝左、蓝右、红右"
                     : probe.SharedAnchorStatus;
                 rulesColor = self != null && self.located && !mismatch ? PracticeStage.Cyan : PracticeStage.Gold;
             }

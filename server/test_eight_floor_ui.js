@@ -22,7 +22,13 @@ const liveCode = [
   section("floorEdgeSide", "fitSidelineFloor"),
 ].join("\n");
 const fixture = `
-  const sidelineFloorCorners = [[-2,0,-1.5],[2,0,-1.5],[2,0,4],[-2,0,4]];
+  const SIDELINE_COURT_MID_Z = 1.55;
+  function roomCourtWorld(width, length) {
+    const near = SIDELINE_COURT_MID_Z - length / 2;
+    return [[-width / 2, 0, near], [width / 2, 0, near],
+      [width / 2, 0, near + length], [-width / 2, 0, near + length]];
+  }
+  const sidelineFloorCorners = roomCourtWorld(4, 5.5);
   const fields = Object.fromEntries(Object.entries({
     sidelineEightWidth: 4, sidelineEightLength: 5.5,
     sidelineEightHeight: 1.5, sidelineEightFov: 61,
@@ -58,14 +64,14 @@ test("CSS-scaled floor-map drag changes only its own metric X/Z coordinate", () 
     moveEightWorld(evt(x + .8 * view.scale, y - .7 * view.scale));
     assert.equal(world[1][0], 2.8);
     assert.equal(world[1][1], 0);
-    assert.equal(world[1][2], -.8);
+    assert.equal(world[1][2], -.5);
     assert.equal(JSON.stringify([world[0], world[2], world[3]]),
       JSON.stringify([sidelineFloorCorners[0], sidelineFloorCorners[2], sidelineFloorCorners[3]]));
     assert.equal(draft.customWorld, true);
     assert.equal(draft.heightConfirmed, false);
     assert.equal(draft.observed.length, 0);
     assert.equal(inputs[2].value, "2.8");
-    assert.equal(inputs[3].value, "-0.8");
+    assert.equal(inputs[3].value, "-0.5");
     assert.equal(validEightFloorWorld(world), true);
     assert.equal(isRectangularEightLayout(world), false);
     fields.sidelineEightFov.value = "66";
@@ -74,7 +80,7 @@ test("CSS-scaled floor-map drag changes only its own metric X/Z coordinate", () 
     assert.equal(draft.fov, 66);
     assert.equal(draft.heightM, 1.7);
     assert.equal(draft.world[1][0], 2.8);
-    assert.equal(draft.world[1][2], -.8);
+    assert.equal(draft.world[1][2], -.5);
   `, {assert});
 });
 
@@ -88,7 +94,7 @@ test("precise world inputs reject crossing, retain shape, and can restore measur
     assert.equal(validEightFloorWorld(draft.world), true);
     assert.equal(draft.world[0][0], -2.15);
     assert.equal(draft.world[0][2], -1.2);
-    assert.equal(draft.world[1][2], -1.5);
+    assert.equal(draft.world[1][2], -1.2);
     assert.equal(isRectangularEightLayout(draft.world), false);
     restoreEightRectangle();
     assert.equal(isRectangularEightLayout(draft.world), true);

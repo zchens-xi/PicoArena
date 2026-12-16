@@ -6388,7 +6388,7 @@ class ArenaServer:
                                 err_resp = ({"error": "大空间直连使用 PICO 系统原点，请在头显中核对场馆地图"}, HTTPStatus.CONFLICT)
                             elif (manual or editing_corner or action == "confirm-alignment") and (not manual or room.state != STATE_WAITING
                                   or body.get("expectedAnchorId") != room.anchor_id):
-                                err_resp = ({"error": "请在当前四点场地的候场阶段微调"}, HTTPStatus.CONFLICT)
+                                err_resp = ({"error": "请在当前场地的候场阶段微调"}, HTTPStatus.CONFLICT)
                             elif action == "confirm-alignment":
                                 revision = body.get("expectedOffsetRevision")
                                 sample = body.get("expectedSampleId")
@@ -6484,7 +6484,7 @@ class ArenaServer:
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
                                         elif norm_anchor.startswith("manual:"):
-                                            room.push_event("裁判启用手柄四点校准 · 请依次确认蓝左、蓝右、红右、红左四角", "info")
+                                            room.push_event("裁判启用手柄场地校准 · 请依次确认蓝左、蓝右、红右，红左角自动补全", "info")
                                         elif norm_anchor.startswith("marker:"):
                                             room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
                                         elif norm_anchor:

@@ -8,6 +8,7 @@ image. The operator supplies horizontal FOV for this unchanged video mode.
 from __future__ import annotations
 
 import math
+import itertools
 
 from camera_calibrator import (
     _cross3, _dot3, _norm3, _solve_linear_system, _unit3, basis_to_euler,
@@ -134,6 +135,121 @@ def _refine(init, corners, observed, fx, fy, width, height):
     return fit, projected, [math.hypot(err[i], err[i+1]) for i in range(0, len(err), 2)]
 
 
+def _height_seed(pose, hfov, aspect, floor, top, width):
+    """Estimate the common marker height from the upper clicks for one lens guess."""
+    fx = .5 / math.tan(math.radians(hfov) / 2)
+    fy = fx * aspect
+    right, up, forward = euler_to_basis(*pose[3:6])
+    pos = pose[:3]
+    heights = []
+    for (x, z), (u, v) in zip(floor, top):
+        dx, dz = x - pos[0], z - pos[2]
+        ay = dx * up[0] - pos[1] * up[1] + dz * up[2]
+        az = dx * forward[0] - pos[1] * forward[1] + dz * forward[2]
+        q = (0.5 - v) / fy
+        den = up[1] - q * forward[1]
+        if abs(den) < 1e-9:
+            continue
+        height = (q * az - ay) / den
+        if not math.isfinite(height) or not .15 <= height <= 5:
+            continue
+        projected = project_pinhole((x, height, z), pos, right, up, forward, fx, fy)
+        if projected is None or abs(projected[0] - u) * width > max(24.0, width * .06):
+            continue
+        heights.append(height)
+    if not heights:
+        return 1.5
+    heights.sort()
+    return heights[len(heights) // 2]
+
+
+def _refine_free(init, floor, observed, width, height, aspect):
+    """Jointly refine pose, horizontal FOV and shared marker height."""
+    fit = list(init)
+
+    def evaluate(pose):
+        hfov, marker_height = pose[6], pose[7]
+        if not 20. <= hfov <= 125. or not .15 <= marker_height <= 5.:
+            return None, None
+        basis = euler_to_basis(*pose[3:6])
+        fx = .5 / math.tan(math.radians(hfov) / 2)
+        fy = fx * aspect
+        corners = [(x, 0., z) for x, z in floor] + [(x, marker_height, z) for x, z in floor]
+        projected = [project_pinhole(p, pose[:3], *basis, fx, fy) for p in corners]
+        if any(p is None for p in projected):
+            return None, None
+        errors = []
+        for (u, v, _), (x, y) in zip(projected, observed):
+            errors.extend(((u - x) * width, (v - y) * height))
+        return errors, projected
+
+    err, projected = evaluate(fit)
+    if err is None:
+        return None
+    score = sum(e * e for e in err)
+    damping = .01
+    steps = [1e-5] * 3 + [1e-4] * 3 + [1e-4, 1e-4]
+    for _ in range(60):
+        if score < 1e-14:
+            break
+        jac = []
+        for i, step in enumerate(steps):
+            perturbed = fit[:]
+            perturbed[i] += step
+            nxt, _ = evaluate(perturbed)
+            if nxt is None:
+                return None
+            jac.append([(a - b) / step for a, b in zip(nxt, err)])
+        normal = [[sum(a * b for a, b in zip(x, y)) for y in jac] for x in jac]
+        rhs = [-sum(a * b for a, b in zip(x, err)) for x in jac]
+        for i in range(8):
+            normal[i][i] += damping * max(1., normal[i][i])
+        delta = _solve_linear_system(normal, rhs)
+        if delta is None:
+            break
+        trial = [a + b for a, b in zip(fit, delta)]
+        if all(math.isfinite(v) and abs(v) < 3600 for v in trial) and trial[1] > .03:
+            nxt, pts = evaluate(trial)
+            if nxt is not None:
+                cost = sum(e * e for e in nxt)
+                if cost < score:
+                    converged = score - cost < 1e-10
+                    fit, err, projected, score = trial, nxt, pts, cost
+                    damping = max(1e-9, damping * .3)
+                    if converged:
+                        break
+                    continue
+        damping *= 8
+        if damping > 1e8:
+            break
+    return fit, projected, [math.hypot(err[i], err[i + 1]) for i in range(0, len(err), 2)]
+
+
+def _solve_auto(floor, bottom, top, width, height, aspect):
+    """Find pose, focal length and marker height using only the eight clicks."""
+    best = None
+    best_rms = float("inf")
+    # Ground corners alone cannot pin the lens; the upper clicks disambiguate it.
+    for hfov in (25., 32., 39., 46., 53., 60., 67., 74., 81., 88., 95., 102., 109., 116., 123.):
+        fx = .5 / math.tan(math.radians(hfov) / 2)
+        fy = fx * aspect
+        seed = _floor_pose(floor, bottom, fx, fy)
+        if seed is None or not all(math.isfinite(v) for v in seed):
+            continue
+        if seed[1] <= .03 or abs(seed[0]) > 60 or abs(seed[2]) > 60 or seed[1] > 25:
+            continue
+        marker_height = _height_seed(seed, hfov, aspect, floor, top, width)
+        refined = _refine_free([*seed, hfov, marker_height], floor, bottom + top, width, height, aspect)
+        if refined is None:
+            continue
+        pose, projection, errs = refined
+        rms = math.sqrt(sum(e * e for e in errs) / len(errs))
+        if rms < best_rms:
+            best_rms = rms
+            best = (pose[:6], projection, errs, pose[6], pose[7])
+    return best
+
+
 def solve_eight_point(body):
     """Return trusted server-produced projection or raise ValueError for a bad capture."""
     width = _number(body.get("width"), 64, 4096, "视频宽度无效。")
@@ -141,37 +257,70 @@ def solve_eight_point(body):
     aspect = width / height
     if width != int(width) or height != int(height) or not .25 <= aspect <= 5:
         raise ValueError("视频尺寸无效。")
-    hfov = _number(body.get("horizontalFovDeg"), 20., 125., "请填写当前摄像头模式的水平视场角（20°–125°）。")
-    height_m = _number(body.get("heightM"), .15, 5., "请输入四个竖直标记统一的实测高度（0.15–5 米）。")
+    auto_solve = body.get("horizontalFovDeg") is None or body.get("heightM") is None
+    hfov = None if auto_solve else _number(body.get("horizontalFovDeg"), 20., 125.,
+                                           "请填写当前摄像头模式的水平视场角（20°–125°）。")
+    height_m = None if auto_solve else _number(body.get("heightM"), .15, 5.,
+                                               "请输入四个竖直标记统一的实测高度（0.15–5 米）。")
     floor = _pairs(body.get("floorXZ"), -60., 60., "场地地面点")
     bottom = _pairs(body.get("bottomUV"), 0., 1., "画面地面点")
     top = _pairs(body.get("topUV"), 0., 1., "画面上层点")
     _check_quad(floor, .18, .06, "场地地面点")
     pixels = lambda a: [(u * width, v * height) for u, v in a]
     _check_quad(pixels(bottom), min(width, height) * .018, .025, "画面地面点")
-    _check_quad(pixels(top), min(width, height) * .018, .025, "画面上层点")
-    if min(math.hypot((u-a)*width, (v-b)*height)
-           for (u, v), (a, b) in zip(top, bottom)) < min(width, height) * .01:
-        raise ValueError("上下对应参考点太近；请拉开高度或调整相机。")
-    fx = .5 / math.tan(math.radians(hfov) / 2)
-    fy = fx * aspect
-    vfov = math.degrees(2 * math.atan(.5 / fy))
-    if not 15 <= vfov <= 130:
-        raise ValueError("视频宽高比和镜头视场角不匹配。")
-    # A fixed lens, physical reference geometry, and positive depths are
-    # enforced. There is no automatic lens distortion or independent validation.
-    seed = _floor_pose(floor, bottom, fx, fy)
-    corners = [(x, y, z) for y in (0., height_m) for x, z in floor]
-    fit = _refine(seed, corners, bottom + top, fx, fy, width, height) if seed is not None and seed[1] > .03 else None
-    if fit is None:
-        raise ValueError("无法求出相机姿态，请核对场地点位顺序和视场角。")
-    pose, projection, errs = fit
+    if auto_solve:
+        best = None
+        for permutation in itertools.permutations(range(4)):
+            ordered_top = [top[i] for i in permutation]
+            try:
+                _check_quad(pixels(ordered_top), min(width, height) * .018, .025, "画面上层点")
+            except ValueError:
+                continue
+            if min(math.hypot((u-a)*width, (v-b)*height)
+                   for (u, v), (a, b) in zip(ordered_top, bottom)) < min(width, height) * .01:
+                continue
+            result = _solve_auto(floor, bottom, ordered_top, width, height, aspect)
+            if result is None:
+                continue
+            pose_candidate, projection, errs, hfov_candidate, height_candidate = result
+            rms_candidate = math.sqrt(sum(e * e for e in errs) / len(errs))
+            if best is None or rms_candidate < best[0]:
+                best = (rms_candidate, ordered_top, pose_candidate, projection, errs,
+                        hfov_candidate, height_candidate)
+        if best is None:
+            raise ValueError("无法从八个点求出相机姿态、视场角和高度，请检查地面点顺序和顶部点位置。")
+        _, top, pose, projection, errs, hfov, height_m = best
+        fx = .5 / math.tan(math.radians(hfov) / 2)
+        fy = fx * aspect
+        vfov = math.degrees(2 * math.atan(.5 / fy))
+        if not 15 <= vfov <= 130:
+            raise ValueError("视频宽高比和镜头视场角不匹配。")
+    else:
+        _check_quad(pixels(top), min(width, height) * .018, .025, "画面上层点")
+        if min(math.hypot((u-a)*width, (v-b)*height)
+               for (u, v), (a, b) in zip(top, bottom)) < min(width, height) * .01:
+            raise ValueError("上下对应参考点太近；请拉开高度或调整相机。")
+        fx = .5 / math.tan(math.radians(hfov) / 2)
+        fy = fx * aspect
+        vfov = math.degrees(2 * math.atan(.5 / fy))
+        if not 15 <= vfov <= 130:
+            raise ValueError("视频宽高比和镜头视场角不匹配。")
+        # A fixed lens, physical reference geometry, and positive depths are
+        # enforced. There is no automatic lens distortion or independent validation.
+        seed = _floor_pose(floor, bottom, fx, fy)
+        corners = [(x, y, z) for y in (0., height_m) for x, z in floor]
+        fit = _refine(seed, corners, bottom + top, fx, fy, width, height) if seed is not None and seed[1] > .03 else None
+        if fit is None:
+            raise ValueError("无法求出相机姿态，请核对场地点位顺序和视场角。")
+        pose, projection, errs = fit
     rms = math.sqrt(sum(e*e for e in errs) / 8)
     largest = max(errs)
     rms_limit = max(2.5, math.hypot(width, height) * .003)
     max_limit = max(5., math.hypot(width, height) * .006)
     if rms > rms_limit or largest > max_limit:
-        raise ValueError(f"八点不匹配（重投影均方根 {rms:.1f}px，最大 {largest:.1f}px）。请检查高度、视场角和上下点配对。")
+        raise ValueError(f"八点不匹配（重投影均方根 {rms:.1f}px，最大 {largest:.1f}px）。"
+                         + ("请检查地面点顺序、顶部点是否分别在对应地面点正上方且等高。"
+                            if auto_solve else "请检查高度、视场角和上下点配对。"))
     if not all(abs(v) <= 60 for v in pose[:3]) or not .08 <= pose[1] <= 25 or abs(pose[3]) >= 88:
         raise ValueError("相机位置或朝向不符合场边机位，请检查实测坐标和点位顺序。")
     camera = (*pose, vfov)

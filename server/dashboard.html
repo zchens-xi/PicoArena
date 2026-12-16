@@ -204,10 +204,13 @@
   #sidelineDialog :is(#sidelineOverlayMode, #sidelineLive) { display: none; }
   #sidelineSetupCanvas { display: block; width: 100%; aspect-ratio: 16 / 9; margin-top: 8px; background: #10131A; }
   #sidelineFloorActions[hidden], #sidelineEightActions[hidden] { display: none; }
+  .legacy-calibration { display: none !important; }
   .sideline-eight-actions { display: grid; gap: 8px; padding: 9px 10px; border: 1px solid var(--hairline-hi); }
   .sideline-eight-help { color: var(--text-soft); font-size: 12px; line-height: 1.5; }
   .sideline-eight-help strong { color: #39F5D3; }
   .sideline-eight-help em { color: #FFDB83; font-style: normal; }
+  .sideline-floor-help { color: var(--text-soft); font-size: 12px; line-height: 1.5; }
+  #sidelineFloorActions:not([hidden]) { padding: 8px 10px; border: 1px solid #39F5D355; background: #39F5D30A; align-items: center; }
   .sideline-eight-world { max-width: 520px; }
   .sideline-eight-world summary { cursor: pointer; color: var(--accent); font-size: 12px; }
   #sidelineEightWorldMap { display: block; width: 100%; max-width: 460px; height: auto; background: #10131A;
@@ -222,7 +225,7 @@
   canvas[data-eight-calibration]:active { cursor: grabbing; }
   canvas[data-eight-observing], canvas[data-eight-observing]:active { cursor: crosshair; }
   #sidelineSetupCanvas[data-marking] { cursor: crosshair; }
-  canvas[data-floor-calibration] { cursor: grab; touch-action: none; }
+  canvas[data-floor-calibration] { cursor: crosshair; touch-action: none; }
   canvas[data-floor-calibration]:active { cursor: grabbing; }
   #captureControls .cam-btn { min-height: 27px; padding-block: 3px; }
   @media (prefers-reduced-motion: reduce) {
@@ -613,6 +616,7 @@
   .sideline-controls #sidelineLive:not(:disabled) { color: #10131A; background: var(--accent); border-color: var(--accent); }
   .sideline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
   .sideline-controls input { width: 64px; }
+  #sidelineEightWidth, #sidelineEightLength { width: 88px; }
   .sideline-controls input[type="checkbox"] { width: auto; accent-color: var(--accent); }
   .sideline-controls input.sideline-stream-url { width: min(260px, 60vw); font-family: var(--mono); font-size: 11px; }
   .sideline-controls .yolo-occ-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text); cursor: pointer; }
@@ -744,7 +748,7 @@
           </div>
           <button class="btn" id="recordLibrary" type="button">录像回放</button>
           <a class="btn" id="broadcastOutput" target="_blank" rel="noopener" hidden>全场输出 <span class="output-external" aria-hidden="true">↗</span></a>
-          <a class="btn" id="sidelineOutput" target="_blank" rel="noopener" hidden>实景输出 <span class="output-external" aria-hidden="true">↗</span></a>
+          <a class="btn" id="sidelineOutput" target="_blank" rel="noopener" hidden title="打开实景第三视角独立输出">实景输出 <span class="output-external" aria-hidden="true">↗</span></a>
         </div>
       </div>
       <div class="viewport-wrap" aria-label="比赛画面">
@@ -756,14 +760,15 @@
           <p>连接场边摄像头或 HDMI 采集卡，然后开启摄像头。</p>
         </div>
         <section class="sideline-controls" id="sidelineControls" aria-label="场边摄像头设置">
-          <h2>场边实景设置</h2>
+          <h2>实景第三视角设置</h2>
           <div class="sideline-actions">
             <select id="sidelineDevice" aria-label="场边摄像头"><option value="">默认摄像头</option></select>
             <button class="btn btn-xs btn-primary" id="sidelineStart">开启摄像头</button>
-            <button class="btn btn-xs btn-primary" id="sidelineCalibrate" type="button" disabled>八点标定（推荐）</button>
-            <button class="btn btn-xs" id="sidelineFieldPhoto" type="button" hidden>现场标定照片</button>
-            <button class="btn btn-xs" id="sidelineDemoPhoto" type="button" hidden>已标定底图</button>
-            <button class="btn btn-xs btn-gold" id="sidelineLive" disabled>进入转播</button>
+            <button class="btn btn-xs btn-primary legacy-calibration" id="sidelineFloorStart" type="button" disabled title="拖动四角快速对齐地面，适合测试和快速开场">拉框快速对齐</button>
+            <button class="btn btn-xs btn-primary" id="sidelineCalibrate" type="button" disabled title="四个地面点和四个等高点">八点标定</button>
+            <button class="btn btn-xs legacy-calibration" id="sidelineFieldPhoto" type="button" hidden>现场标定照片</button>
+            <button class="btn btn-xs legacy-calibration" id="sidelineDemoPhoto" type="button" hidden>已标定底图</button>
+            <button class="btn btn-xs btn-gold" id="sidelineLive" type="button" disabled title="隐藏设置栏，按 Esc 恢复">隐藏设置</button>
             <select id="sidelineOverlayMode" aria-label="OBS 输出模式">
               <option value="composite">实景 + AR 合成</option>
               <option value="transparent">OBS 透明 AR 层 (Alpha)</option>
@@ -771,20 +776,26 @@
             </select>
             <label>转播延迟 <input id="sidelineDelay" type="number" min="0" max="500" step="10" value="0"> ms</label>
           </div>
+          <div class="sideline-actions legacy-calibration" id="sidelineFloorActions" hidden>
+            <button class="btn btn-xs btn-primary" id="sidelineFloorSave" type="button">保存对齐</button>
+            <button class="btn btn-xs" id="sidelineFloorReset" type="button">重置四角</button>
+            <button class="btn btn-xs" id="sidelineFloorCancel" type="button">取消拉框</button>
+            <span class="sideline-floor-help">顺序：<strong>1 蓝左 → 2 蓝右 → 3 红右 → 4 红左</strong>；拖框内可整体移动。</span>
+          </div>
           <div class="sideline-eight-actions" id="sidelineEightActions" hidden>
-            <span class="sideline-eight-help"><strong>青色 1–4：分别贴地面四角</strong>。<em>黄色 1↑–4↑：拖任一点只改变共同高度</em>。最后按顺序点击四个真实顶部标记，粉色十字记录实测位置，不会移动黄色引导点。整个过程固定摄像头，不要变焦。</span>
+            <span class="sideline-eight-help"><strong>青色 1–4：拖到地面四角</strong>；点「记录顶部实测点」，再点四个顶部点。顶部点位于对应角正上方且等高，点击顺序不限；服务器会自动匹配。</span>
             <div class="sideline-actions">
-              <label>场地宽 X <input id="sidelineEightWidth" type="number" min=".5" max="20" step="any" value="4" required> m</label>
-              <label>场地长 Z <input id="sidelineEightLength" type="number" min=".5" max="20" step="any" value="5.5" required> m</label>
-              <label>水平视场角 <input id="sidelineEightFov" type="number" min="20" max="125" step="any" placeholder="镜头参数" required> °</label>
-              <label>统一高度 <input id="sidelineEightHeight" type="number" min=".15" max="5" step="any" value="1.5" required> m</label>
-              <label><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
+              <label title="整个矩形场地的宽度：蓝左到蓝右">场地宽 <input id="sidelineEightWidth" type="number" min=".5" max="20" step="any" value="4" required> 米</label>
+              <label title="整个矩形场地的长度：蓝边到红边">场地长 <input id="sidelineEightLength" type="number" min=".5" max="20" step="any" value="5.5" required> 米</label>
+              <label hidden>水平视场角 <input id="sidelineEightFov" type="number" min="20" max="125" step="any" placeholder="镜头参数" required> °</label>
+              <label hidden>统一高度 <input id="sidelineEightHeight" type="number" min=".15" max="5" step="any" value="1.5" required> m</label>
+              <label hidden><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
             </div>
-            <p class="sideline-eight-help">用卷尺和竖直标杆，从每个地贴垂直量到同一高度。例如统一填 1.00 m，就在四个地贴正上方各做一个 1.00 m 的实体标记。</p>
+            <p class="sideline-eight-help">固定摄像头、不要变焦。宽长是整个矩形场地，不是半场；默认取头显场地校准，可按卷尺实测修改。</p>
             <span id="sidelineEightCorners" class="sideline-eight-help"></span>
-            <details class="sideline-eight-world" id="sidelineEightWorld">
+            <details class="sideline-eight-world" id="sidelineEightWorld" hidden>
               <summary>非矩形场地／编辑实测地面点</summary>
-              <p class="sideline-eight-help">俯视图，单位为米，(0, 0) 是当前场地锚点。用卷尺实测 X/Z，按地面同号标记填入或拖动，不要靠拖图猜尺寸；每个顶点始终沿对应地面点的正上方。</p>
+              <p class="sideline-eight-help">俯视图，单位为米，(0, 0) 是当前场地锚点。按地面同号标记填入或拖动实测位置，不要靠拖图猜尺寸；每个顶点始终沿对应地面点的正上方。</p>
               <canvas id="sidelineEightWorldMap" width="460" height="230" aria-label="地面四点俯视图：X 向右，Z 向上。也可使用下方数字输入。"></canvas>
               <div class="sideline-eight-coordinates">
                 <fieldset><legend>地面点 1</legend>
@@ -818,13 +829,12 @@
             <button class="btn btn-xs" id="sidelineStreamOpen" type="button">接入网络摄像机</button>
           </div>
           <details class="sideline-alt">
-            <summary>其他标定方式（备选）</summary>
-            <div class="sideline-actions">
+            <summary>显示选项</summary>
+            <div class="sideline-actions legacy-calibration">
               <button class="btn btn-xs" id="sidelineFieldCalibrate" type="button">照片／场地图标定</button>
-              <button class="btn btn-xs" id="sidelineFloorStart" type="button" disabled>四点地面快速标定</button>
               <button class="btn btn-xs" id="sidelineScanAlign" type="button" disabled>扫场自动对齐</button>
             </div>
-          <div class="sideline-actions">
+          <div class="sideline-actions legacy-calibration">
             <label>ArUco 字典
               <select id="sidelineArucoDict">
                 <option value="4x4">4×4</option><option value="5x5">5×5</option><option value="6x6">6×6</option>
@@ -837,21 +847,17 @@
             <button class="btn btn-xs" id="sidelineArucoCancel" type="button" hidden>取消预览</button>
           </div>
           <div class="sideline-actions">
-            <select id="sidelineYoloPlayer" aria-label="YOLO 自动标定玩家"><option value="">自动选择在线头显</option></select>
-            <button class="btn btn-xs btn-primary" id="sidelineYoloCalib" type="button" disabled>YOLO 自动标定 (8秒)</button>
-            <button class="btn btn-xs btn-gold" id="sidelineYoloFinish" type="button" hidden>立即解算</button>
-            <button class="btn btn-xs" id="sidelineYoloCancel" type="button" hidden>取消</button>
+            <select class="legacy-calibration" id="sidelineYoloPlayer" aria-label="YOLO 自动标定玩家"><option value="">自动选择在线头显</option></select>
+            <button class="btn btn-xs btn-primary legacy-calibration" id="sidelineYoloCalib" type="button" disabled>YOLO 自动标定 (8秒)</button>
+            <button class="btn btn-xs btn-gold legacy-calibration" id="sidelineYoloFinish" type="button" hidden>立即解算</button>
+            <button class="btn btn-xs legacy-calibration" id="sidelineYoloCancel" type="button" hidden>取消</button>
             <label class="yolo-occ-toggle" title="用本地离线 YOLO11n-seg 实时分割人体轮廓，按 3D 深度实现真人遮挡背后能量球">
               <input id="sidelineYoloOcclusion" type="checkbox"> 实时真人遮挡 (YOLO-Seg)
             </label>
             <span class="yolo-meta" id="sidelineYoloMeta" aria-live="polite"></span>
           </div>
-          <div class="sideline-actions" id="sidelineFloorActions" hidden>
-            <button class="btn btn-xs btn-primary" id="sidelineFloorSave" type="button">保存地面框</button>
-            <button class="btn btn-xs" id="sidelineFloorCancel" type="button">取消拖框</button>
-          </div>
           </details>
-          <small id="sidelineStatus" role="status">开启摄像头后，使用八点标定：四个地面点和其正上方的四个等高点。</small>
+          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：拖四个地面点，再点四个顶部点，高度和视场角自动解算。</small>
         </section>
 
         <div class="fpv-layer" id="fpvLayer">
@@ -866,7 +872,7 @@
           <path id="wingBadge" d="M1 5H19L12 12H7Z M9 14L23 2L16 14L10 21Z"/>
           <path id="riftBadge" d="M3 9A9.5 9.5 0 0 1 20.7 8L17 9.8A5.5 5.5 0 0 0 7 10.3Z M21 15A9.5 9.5 0 0 1 3.3 16L7 14.2A5.5 5.5 0 0 0 17 13.7Z M9.3 18.8L11.1 10.7L15.2 5.2L13.2 12.8Z"/>
         </defs></svg>
-        <section class="broadcast-hud" aria-label="第三视角转播比分及选手状态">
+        <section class="broadcast-hud" aria-label="全场虚拟转播比分及选手状态">
           <div class="broadcast-scoreboard">
             <div class="broadcast-team blue"><span><svg class="score-crest" viewBox="0 0 24 24" aria-hidden="true"><use href="#wingBadge"/></svg>蓝队</span><strong id="broadcastBlueScore">—</strong></div>
             <div class="broadcast-time">
@@ -908,7 +914,7 @@
       <div class="hud-controls">
         <div class="camera-bank" role="group" aria-label="机位预监">
           <button class="cam-btn" id="btnModeBroadcast" data-shot="broadcast" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">全场<small></small></span></button>
-          <button class="cam-btn" id="btnModeSideline" data-shot="sideline" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">场边实景<small></small></span></button>
+          <button class="cam-btn" id="btnModeSideline" data-shot="sideline" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">实景第三视角<small></small></span></button>
           <button class="cam-btn" id="btnModeFirst" data-shot="first" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">第一视角<small></small></span></button>
           <button class="cam-btn" id="btnModeTactical" data-shot="tactical" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">自由战术<small></small></span></button>
           <button class="cam-btn" id="btnModeWall" data-shot="wall" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">多机位<small></small></span></button>
@@ -976,7 +982,7 @@
         </header>
         <div class="offset-layout">
           <section id="offsetPreview" aria-label="微调实景" hidden>
-            <label>查看基准 <select id="offsetSource"><option value="first">头显第一视角</option><option value="sideline">场边实景 · 右手柄</option></select></label>
+            <label>查看基准 <select id="offsetSource"><option value="first">头显第一视角</option><option value="sideline">实景第三视角 · 右手柄</option></select></label>
             <div id="offsetFirst">
             <div class="offset-video" id="offsetVideo" data-camera-mode="first">
               <p>等待这台 PICO 的实景投屏</p>
@@ -990,7 +996,7 @@
             <p class="offset-help">让佩戴者看向地贴。画面应同时看到实体地贴和虚拟十字。投屏不可用时，由佩戴者直接在头显内核对。</p>
             </div>
             <div id="offsetSide" hidden>
-              <canvas id="offsetSideCanvas" width="720" height="405" aria-label="场边实景与所选头显的右手柄接触点" style="width:100%;background:#10131a;margin-top:8px"></canvas>
+              <canvas id="offsetSideCanvas" width="720" height="405" aria-label="实景第三视角与所选头显的右手柄接触点" style="width:100%;background:#10131a;margin-top:8px"></canvas>
               <button class="btn btn-xs" type="button" id="offsetCameraSetup">场边摄像头设置</button>
               <label>放大地贴 <select id="offsetZoom"><option value="">全景</option><option value="0">蓝左</option><option value="1">蓝右</option><option value="2">红右</option><option value="3">红左</option></select></label>
               <p class="offset-help" id="offsetSideStatus" role="status"></p>
@@ -1156,7 +1162,7 @@
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
               <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
               <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
-              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄四点校准</button>
+              <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄场地校准</button>
               <button class="btn btn-xs" id="btnRestartManual" type="button" hidden>全员重新校准…</button>
             </div>
           </section>
@@ -1421,6 +1427,14 @@
 
   // Arena coordinates: measured upper markers are directly above the matching floor corners.
   const sidelineFloorCorners = [[-2, 0, -1.5], [2, 0, -1.5], [2, 0, 4], [-2, 0, 4]];
+  const SIDELINE_COURT_MID_Z = 1.55;
+  function roomCourtWorld(width, length) {
+    const near = SIDELINE_COURT_MID_Z - length / 2;
+    return [
+      [-width / 2, 0, near], [width / 2, 0, near],
+      [width / 2, 0, near + length], [-width / 2, 0, near + length],
+    ];
+  }
   const sidelineVideo = $("sidelineVideo");
   const sidelineViewport = canvas.closest(".viewport-wrap");
   let sidelineStream = null;
@@ -1662,7 +1676,7 @@
     $("offsetTipSample").disabled = offsetBusy || !handReady;
     let hint = "";
     if (!sidelineKey || sidelinePhotoRoom || sidelinePhotoMatrix) hint = "请在导播台的摄像头设置中开启现场机位。";
-    else if (!offsetSideCameraReady()) hint = "请先为当前房间和现场机位完成八点标定。";
+    else if (!offsetSideCameraReady()) hint = "请先为当前房间和现场机位完成机位标定。";
     else {
       const frame = sidelineVideo.getVideoPlaybackQuality?.().totalVideoFrames ?? sidelineVideo.currentTime;
       if (sideVideoFrame !== frame) { sideVideoFrame = frame; sideVideoAt = now; }
@@ -1875,6 +1889,14 @@
     $("sidelineStatus").textContent = message;
   }
 
+  function maybeAutoHideSidelineOutput() {
+    if (!cameraOutput || pageParams.get("setup") === "1") return;
+    if (!sidelineKey || !sidelineCalibration || !sidelineVideo.videoWidth) return;
+    if (sidelineFloorDraft || sidelineEightDraft) return;
+    if ($("sidelineControls").hidden) return;
+    $("sidelineControls").hidden = true;
+  }
+
   function resetSidelineMarks() {
     clearSidelineEight();
     clearSidelineFloorDraft();
@@ -2030,7 +2052,7 @@
           if (request !== sidelineRequest) return;
           refreshSidelineCalibration();
           if (!sidelineCalibration) {
-            sidelineMessage("外置网络摄像机已通过 WebRTC 接入。固定机位后点击「标定八个点」。");
+            sidelineMessage("外置网络摄像机已通过 WebRTC 接入。固定机位后点击「八点标定」。");
           }
         },
         onError: (reason) => {
@@ -2397,7 +2419,7 @@
       yoloLiveState.lastError = "";
     } catch (err) {
       setYoloCalibUi(false);
-      sidelineMessage(`YOLO11n-seg 启动失败：${err.message || err}（仍可使用「标定八个点」）`);
+      sidelineMessage(`YOLO11n-seg 启动失败：${err.message || err}（请改用「八点标定」）`);
       return;
     }
 
@@ -2614,7 +2636,7 @@
         $("sidelineLive").disabled = !!(sidelineFloorDraft || sidelineEightDraft);
         applySidelineOverlayClass();
         if (!sidelineFloorDraft && !sidelineEightDraft) {
-          const hint = sidelineKey ? "可直接进入转播。" : "开启摄像头后可叠加实景。";
+          const hint = sidelineKey ? "可隐藏设置后直接输出。" : "开启摄像头后可叠加实景。";
           if (cal.method === "pico-room-scan") {
             sidelineMessage(`已载入扫场机位。${hint}`);
           } else if (cal.method === "4-point-floor") {
@@ -2626,6 +2648,7 @@
             sidelineMessage(`已自动同步${tag}（误差 ${errPx.toFixed(1)} px · 延迟 ${cal.delayMs || 0} ms）。${hint}`);
           }
         }
+        maybeAutoHideSidelineOutput();
         updateYoloMetaBadge();
       }
     } catch (_) {}
@@ -2684,8 +2707,9 @@
     if (sidelineCalibration && key) {
       sidelineMessage(savedMethod === "demo-photo" ? "底图机位已载入。" : savedMethod === "4-point-floor" ? "已载入地面框快速标定。相机或场地移动后请重新标定。"
         : `已载入标定，重投影误差 ${savedError.toFixed(1)} px。相机或场地移动后请重新标定。`);
+      maybeAutoHideSidelineOutput();
     } else if (key) {
-      sidelineMessage(roomState ? "摄像头已连接。请选择八点标定；其他标定方式保留作备选。" : "摄像头已连接，等待比赛房间。");
+      sidelineMessage(roomState ? "摄像头已连接。请点「八点标定」：拖四个地面点，再点四个顶部点，参数自动解算。" : "摄像头已连接，等待比赛房间。");
       if (roomState) pullServerSidelineCalibrationIfEmpty(key);
     }
     updateYoloMetaBadge();
@@ -2701,8 +2725,7 @@
   }
 
   function rectangularEightLayout(width, length) {
-    const z = sidelineFloorCorners[0][2];
-    return [[-width / 2, 0, z], [width / 2, 0, z], [width / 2, 0, z + length], [-width / 2, 0, z + length]];
+    return roomCourtWorld(width, length);
   }
 
   function isRectangularEightLayout(world) {
@@ -2846,16 +2869,16 @@
     const draft = sidelineEightDraft;
     if (!draft) return;
     const floorValid = validEightFloorWorld(draft.world);
-    const fovValid = draft.fov >= 20 && draft.fov <= 125;
+    const guideFov = draft.fov >= 20 && draft.fov <= 125 ? draft.fov : 65;
     draft.guideMatrix = floorValid
-      ? fitSidelineFloor(draft.bottom, draft.width, draft.height, fovValid ? draft.fov : 65, draft.world) : null;
-    draft.top = draft.guideMatrix && draft.heightM >= .15 && draft.heightM <= 5
-      ? draft.world.map(([x, , z]) => eightVector(draft, [x, draft.heightM, z])) : [];
+      ? fitSidelineFloor(draft.bottom, draft.width, draft.height, guideFov, draft.world) : null;
+    // The upper markers are picked directly from the camera image; their common
+    // height and the lens FOV are solved by the server after all eight clicks.
+    draft.top = [];
     $("sidelineEightCorners").textContent = floorValid
-      ? "地面编号（X, Z，米）： " + draft.world.map(([x, , z], i) => (i + 1) + "=(" + x + ", " + z + ")").join(" · ")
-      : "实测地面四点必须按场地环绕顺序排列，不能交叉、重合或近乎共线。";
-    const usable = draft.top.length === 4 && draft.top.every(p => p?.every(n => n >= 0 && n <= 1));
-    const valid = usable && draft.heightConfirmed && fovValid;
+      ? "地面点顺序：1 蓝左 → 2 蓝右 → 3 红右 → 4 红左"
+      : "地面四点必须按环绕顺序排列，不能交叉或重合。";
+    const valid = floorValid;
     for (const id of ["sidelineEightHeight", "sidelineEightFov", "sidelineEightWidth", "sidelineEightLength", "sidelineEightMeasured"])
       $(id).disabled = draft.saving || draft.measuring;
     $("sidelineEightWidth").disabled ||= draft.customWorld;
@@ -2873,15 +2896,12 @@
     sidelineEditorCanvas().toggleAttribute("data-eight-observing", draft.measuring);
     if (draft.saving) sidelineMessage("正在解算八点并保存…");
     else if (draft.measuring && draft.observed.length < 4) {
-      sidelineMessage("点击画面中的实际标记：顶部 " + (draft.observed.length + 1) + "。黄色引导点不会移动。");
+      sidelineMessage("点击顶部标记：" + (draft.observed.length + 1) + "/4（顺序不限，服务器会自动匹配）。顶部点需位于对应地面点正上方且等高。");
     } else if (draft.measuring) {
-      sidelineMessage("四个顶部实测点已记录。保存时由服务器核对八点与镜头参数。");
-    } else if (!floorValid) sidelineMessage("实测 X/Z 布局无效，请检查四点坐标与编号。");
-    else if (!fovValid) sidelineMessage("拖青色地面点 1–4 对准同号角；填写此分辨率、裁剪和变焦下的实际水平视场角（20°–125°）。");
+      sidelineMessage("四个顶部点已记录。点「解算并保存」，服务器会自动求高度、视场角和相机位姿。");
+    } else if (!floorValid) sidelineMessage("地面四点布局无效，请检查四点位置与编号。");
     else if (!draft.guideMatrix) sidelineMessage("地面布局无效，请把 1–4 分开，保持同号场地角的顺序。");
-    else if (!usable) sidelineMessage("黄色顶点需要全部在画面内。检查地面点、镜头参数或实测高度。");
-    else if (!draft.heightConfirmed) sidelineMessage("拖任何黄色顶点会一起改变高度。拖动后请填写真实高度并勾选已实测。");
-    else sidelineMessage("先对齐青色四角。拖任一黄点统一调整四个顶部高度，最终高度必须填写实测值。");
+    else sidelineMessage("先对齐青色四角；再点「记录顶部实测点」并点击四个实际顶部点。无需填写高度或视场角。");
   }
 
   function clearSidelineEight() {
@@ -2908,29 +2928,36 @@
     try { previous = JSON.parse(localStorage.getItem("pico-sideline-v1:" + sidelineKey)); } catch (_) {}
     const priorEight = [sidelineEightSaved, previous].find(cal =>
       cal?.method === "8-point-shared-height" && isSidelineCalibrationCompatible(cal));
+    const roomWidth = Number(roomState.courtWidth), roomLength = Number(roomState.courtLength);
+    const hasRoomCourt = Number.isFinite(roomWidth) && Number.isFinite(roomLength)
+      && roomWidth >= .5 && roomWidth <= 20 && roomLength >= .5 && roomLength <= 20;
+    if (!priorEight && !hasRoomCourt) {
+      sidelineMessage("请先在头显完成场地校准，取得房间宽长后再做第三视角标定。");
+      return;
+    }
     const m = priorEight?.measurement || {};
     const savedBottom = m.bottomUV;
     const bottom = savedBottom?.length === 4 ? savedBottom.map(p => [...p])
       : [[.83, .86], [.67, .52], [.33, .52], [.17, .86]];
     const world = m.floorXZ?.length === 4 && m.floorXZ.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))
       ? m.floorXZ.map(([x, z]) => [x, 0, z])
-      : sidelineFloorCorners.map(p => [...p]);
+      : hasRoomCourt ? roomCourtWorld(roomWidth, roomLength) : sidelineFloorCorners.map(p => [...p]);
     const customWorld = !isRectangularEightLayout(world);
     const span = customWorld ? [4, 5.5] : [world[1][0] - world[0][0], world[2][2] - world[1][2]];
-    const fov = Number(m.horizontalFovDeg) || 0;
+    const fov = Number(m.horizontalFovDeg) || 65;
     const heightM = Number(m.heightM) || 1.5;
     sidelineEightDraft = {
       cameraKey: sidelineKey, roomCode: roomState.code, anchorId: roomState.anchorId || "",
       width: sidelineVideo.videoWidth, height: sidelineVideo.videoHeight,
-      fov, heightM, heightConfirmed: false, bottom, world, customWorld,
+      fov, heightM, heightConfirmed: true, bottom, world, customWorld,
       observed: [], measuring: false, saving: false, drag: null, worldDrag: null,
     };
     $("sidelineEightWidth").value = String(span[0]);
     $("sidelineEightLength").value = String(span[1]);
-    $("sidelineEightFov").value = fov ? String(fov) : "";
+    $("sidelineEightFov").value = String(fov);
     $("sidelineEightHeight").value = String(heightM);
-    $("sidelineEightMeasured").checked = false;
-    $("sidelineEightWorld").open = customWorld;
+    $("sidelineEightMeasured").checked = true;
+    $("sidelineEightWorld").open = false;
     renderEightWorldFields(sidelineEightDraft);
     $("sidelineEightActions").hidden = false;
     $("sidelineLive").disabled = true;
@@ -3035,7 +3062,7 @@
         method: "8-point-shared-height", width: draft.width, height: draft.height,
         cameraKey: draft.cameraKey, roomCode: draft.roomCode, anchorId: draft.anchorId,
         delayMs: clamp(Number($("sidelineDelay").value || 0), 0, 500),
-        horizontalFovDeg: draft.fov, heightM: draft.heightM, floorXZ: draft.world.map(([x, , z]) => [x, z]),
+        floorXZ: draft.world.map(([x, , z]) => [x, z]),
         bottomUV: draft.bottom, topUV: draft.observed,
       });
       if (!isCurrentSidelineEight(draft)) return;
@@ -3051,7 +3078,10 @@
       clearSidelineEight();
       $("sidelineLive").disabled = false;
       applySidelineOverlayClass();
-      sidelineMessage("八点标定已保存 · 重投影误差 " + cal.rmsPx.toFixed(1) + " px。请在预监核对叠加位置。");
+      const solved = cal.measurement || {};
+      sidelineMessage("八点标定已保存 · 重投影误差 " + cal.rmsPx.toFixed(1) + " px · 自动解算高度 "
+        + Number(solved.heightM || 0).toFixed(2) + " 米 / 水平视场角 "
+        + Number(solved.horizontalFovDeg || 0).toFixed(1) + "°。请在预监核对叠加位置。");
     } catch (error) {
       if (!isCurrentSidelineEight(draft)) return;
       draft.saving = false;
@@ -3152,6 +3182,8 @@
     const arucoPreview = !cameraOutput && c.canvas === sidelineEditorCanvas()
       && isCurrentSidelineArucoDraft(sidelineArucoDraft) ? sidelineArucoDraft : null;
     const matrix = draft?.matrix || arucoPreview?.matrix || sidelineCalibration;
+    const showSavedGuide = Boolean(editor && !draft && !eight && !arucoPreview && sidelineCalibration && matrix
+      && (!cameraOutput || (!$("sidelineControls").hidden && sidelineOverlayMode === "composite")));
     const pureOverlay = Boolean(cameraOutput && sidelineCalibration && !draft && !sidelineEightDraft && sidelineOverlayMode !== "composite");
     if (pureOverlay && sidelineOverlayMode === "transparent") {
       c.clearRect(0, 0, width, height);
@@ -3198,6 +3230,7 @@
         zNear: 0.06,
         isReal: true,
       };
+      if (showSavedGuide) drawSidelineGuide(c, rect, matrix);
       renderSidelineAr(c, width, height, cam, players, orbs, impacts, nowSec);
       if (arucoPreview && !draft) {
         const origin = cameraCoordinates(matrix, [0, 0, 0]);
@@ -3253,12 +3286,15 @@
     $("sidelineFloorStart").disabled = !sidelineKey || !roomState || yoloCalib.active || !!sidelineFloorDraft || !!sidelineEightDraft;
     $("sidelineFloorActions").hidden = !sidelineFloorDraft;
     $("sidelineFloorSave").disabled = !sidelineFloorDraft?.matrix || sidelineFloorDraft.saving;
+    $("sidelineFloorReset").disabled = !sidelineFloorDraft || sidelineFloorDraft.saving;
     $("sidelineFloorCancel").disabled = !!sidelineFloorDraft?.saving;
   }
 
   function clearSidelineFloorDraft() {
     sidelineFloorDraft = null;
-    sidelineEditorCanvas().removeAttribute("data-floor-calibration");
+    const editorCanvas = sidelineEditorCanvas();
+    editorCanvas.removeAttribute("data-floor-calibration");
+    editorCanvas.style.cursor = "";
     updateSidelineFloorControls();
   }
 
@@ -3266,30 +3302,42 @@
     const draft = sidelineFloorDraft;
     draft.matrix = fitSidelineFloor(draft.corners, sidelineVideo.videoWidth, sidelineVideo.videoHeight);
     sidelineMessage(draft.matrix
-      ? "拖动四角贴到地面，拖框内可整体移动。场地为 4 × 5.5 米，满意后保存。"
-      : "请保持 1–4 的顺序，并把四个角分开，贴在同一块地面上。");
+      ? "拖动四角贴地：1 蓝左 → 2 蓝右 → 3 红右 → 4 红左；拖框内可整体移动。满意后点「保存对齐」。"
+      : "请按 1 蓝左 → 2 蓝右 → 3 红右 → 4 红左 的顺序，把四个角分开并贴在同一块地面上。");
     updateSidelineFloorControls();
+  }
+
+  function initialSidelineFloorCorners() {
+    const projected = sidelineCalibration && sidelineFloorCorners.map((point) => {
+      const [u, v, depth] = cameraCoordinates(sidelineCalibration, point);
+      return depth > .08 ? [u / depth + .5, v / depth + .5] : [NaN, NaN];
+    });
+    return projected && fitSidelineFloor(projected, sidelineVideo.videoWidth, sidelineVideo.videoHeight)
+      ? projected : [[.83, .86], [.67, .52], [.33, .52], [.17, .86]];
   }
 
   function beginSidelineFloor() {
     if (!sidelineKey || !roomState || yoloCalib.active || sidelineEightDraft) return;
     resetSidelineMarks();
-    const projected = sidelineCalibration && sidelineFloorCorners.map((point) => {
-      const [u, v, depth] = cameraCoordinates(sidelineCalibration, point);
-      return depth > .08 ? [u / depth + .5, v / depth + .5] : [NaN, NaN];
-    });
-    const corners = projected && fitSidelineFloor(projected, sidelineVideo.videoWidth, sidelineVideo.videoHeight)
-      ? projected : [[.83, .86], [.67, .52], [.33, .52], [.17, .86]];
-    sidelineFloorDraft = { corners, matrix: null, drag: null, saving: false };
+    sidelineFloorDraft = { corners: initialSidelineFloorCorners(), matrix: null, drag: null, hover: -1, saving: false };
     sidelineEditorCanvas().setAttribute("data-floor-calibration", "");
     $("sidelineLive").disabled = true;
+    refreshSidelineFloorDraft();
+  }
+
+  function resetSidelineFloor() {
+    const draft = sidelineFloorDraft;
+    if (!draft || draft.saving) return;
+    draft.corners = initialSidelineFloorCorners();
+    draft.drag = null;
+    draft.hover = -1;
     refreshSidelineFloorDraft();
   }
 
   function cancelSidelineFloor() {
     clearSidelineFloorDraft();
     $("sidelineLive").disabled = !sidelineCalibration;
-    sidelineMessage(sidelineCalibration ? "已取消拖框，继续使用上次保存的标定。" : "已取消拖框，可重新开始标定。");
+    sidelineMessage(sidelineCalibration ? "已取消拉框，继续使用上次保存的标定。" : "已取消拉框，可重新开始标定。");
   }
 
   async function saveSidelineFloor() {
@@ -3317,7 +3365,7 @@
       clearSidelineFloorDraft();
       $("sidelineLive").disabled = false;
       applySidelineOverlayClass();
-      sidelineMessage("地面框已保存。此模式为快速标定，建议先预监检查叠加位置。");
+      sidelineMessage("地面框已保存。青色参考框就是虚拟场地边界；确认它贴住真实地面后，再点「隐藏设置」输出。");
     } catch (error) {
       if (draft !== sidelineFloorDraft) return;
       draft.saving = false;
@@ -3489,23 +3537,40 @@
     }
   }
 
+  function sidelineFloorHit(draft, rect, point) {
+    const index = draft.corners.findIndex(([u, v]) =>
+      Math.hypot((u - point[0]) * rect.w, (v - point[1]) * rect.h) <= 20);
+    const inside = index >= 0 || draft.corners.every((p, i) =>
+      floorEdgeSide(p, draft.corners[(i + 1) % 4], point) <= 0);
+    return { index, inside };
+  }
+
   function grabSidelineFloor(event) {
     const draft = sidelineFloorDraft;
     if (!draft || draft.saving || draft.drag || event.button !== 0) return;
     const { rect, point } = sidelineFloorPointer(event);
-    const index = draft.corners.findIndex(([u, v]) => Math.hypot((u - point[0]) * rect.w, (v - point[1]) * rect.h) <= 20);
-    const inside = draft.corners.every((p, i) => floorEdgeSide(p, draft.corners[(i + 1) % 4], point) <= 0);
+    const { index, inside } = sidelineFloorHit(draft, rect, point);
     if (index < 0 && !inside) return;
+    draft.hover = index;
     draft.drag = { id: event.pointerId, index, start: point, corners: draft.corners.map((p) => [...p]) };
     event.currentTarget.setPointerCapture(event.pointerId);
+    event.currentTarget.style.cursor = "grabbing";
     event.preventDefault();
   }
 
   function moveSidelineFloor(event) {
     const draft = sidelineFloorDraft;
-    const drag = draft?.drag;
-    if (!drag || drag.id !== event.pointerId || draft.saving) return;
-    const { point } = sidelineFloorPointer(event);
+    if (!draft || draft.saving) return;
+    const { rect, point } = sidelineFloorPointer(event);
+    const drag = draft.drag;
+    if (!drag) {
+      const hit = sidelineFloorHit(draft, rect, point);
+      draft.hover = hit.index;
+      event.currentTarget.style.cursor = hit.index >= 0 ? "pointer" : hit.inside ? "move" : "crosshair";
+      return;
+    }
+    if (drag.id !== event.pointerId) return;
+    event.currentTarget.style.cursor = "grabbing";
     if (drag.index >= 0) {
       const anchor = drag.corners[drag.index];
       draft.corners[drag.index] = anchor.map((value, axis) => clamp(value + point[axis] - drag.start[axis], .01, .99));
@@ -3538,6 +3603,14 @@
     c.textAlign = "center";
     c.textBaseline = "middle";
     points.forEach(([x, y], i) => {
+      const active = i === (draft.drag?.index >= 0 ? draft.drag.index : draft.hover);
+      if (active) {
+        c.beginPath();
+        c.arc(x, y, 16, 0, Math.PI * 2);
+        c.strokeStyle = "#FFFFFF";
+        c.lineWidth = 2;
+        c.stroke();
+      }
       c.beginPath();
       c.arc(x, y, 11, 0, Math.PI * 2);
       c.fillStyle = "#10131A";
@@ -3545,6 +3618,53 @@
       c.stroke();
       c.fillStyle = color;
       c.fillText(String(i + 1), x, y);
+    });
+    c.restore();
+  }
+
+  function drawSidelineGuide(c, rect, matrix) {
+    const project = (point) => {
+      const [u, v, depth] = cameraCoordinates(matrix, point);
+      return depth > .05
+        ? [rect.x + (u / depth + .5) * rect.w, rect.y + (v / depth + .5) * rect.h]
+        : null;
+    };
+    const corners = sidelineFloorCorners.map(project);
+    if (corners.some((point) => !point)) return;
+    const center = [[-2, 0, 1.25], [2, 0, 1.25]].map(project);
+    c.save();
+    c.beginPath();
+    corners.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y));
+    c.closePath();
+    c.fillStyle = "rgba(57,245,211,.05)";
+    c.fill();
+    c.strokeStyle = "rgba(16,19,26,.75)";
+    c.lineWidth = 5;
+    c.stroke();
+    c.strokeStyle = "rgba(57,245,211,.9)";
+    c.lineWidth = 2;
+    c.setLineDash([8, 5]);
+    c.stroke();
+    c.setLineDash([]);
+    if (center.every(Boolean)) {
+      c.beginPath();
+      c.moveTo(center[0][0], center[0][1]);
+      c.lineTo(center[1][0], center[1][1]);
+      c.strokeStyle = "rgba(57,245,211,.55)";
+      c.lineWidth = 1.5;
+      c.stroke();
+    }
+    const names = ["蓝左", "蓝右", "红右", "红左"];
+    c.font = "700 12px system-ui";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    corners.forEach(([x, y], i) => {
+      const label = `${i + 1} ${names[i]}`;
+      c.lineWidth = 4;
+      c.strokeStyle = "rgba(16,19,26,.85)";
+      c.strokeText(label, x, y - 16);
+      c.fillStyle = "#39F5D3";
+      c.fillText(label, x, y - 16);
     });
     c.restore();
   }
@@ -3583,6 +3703,7 @@
       sidelineMessage("已取消 ArUco 标定预览。");
     });
     $("sidelineFloorSave").addEventListener("click", saveSidelineFloor);
+    $("sidelineFloorReset").addEventListener("click", resetSidelineFloor);
     $("sidelineFloorCancel").addEventListener("click", cancelSidelineFloor);
     const editorCanvas = sidelineEditorCanvas();
     editorCanvas.addEventListener("pointerdown", grabSidelineEight);
@@ -3590,8 +3711,16 @@
     editorCanvas.addEventListener("click", takeSidelineEightObservation);
     editorCanvas.addEventListener("pointerdown", grabSidelineFloor);
     editorCanvas.addEventListener("pointermove", moveSidelineFloor);
+    editorCanvas.addEventListener("pointerleave", () => {
+      if (!sidelineFloorDraft) return;
+      sidelineFloorDraft.hover = -1;
+      if (!sidelineFloorDraft.drag) editorCanvas.style.cursor = "";
+    });
     editorCanvas.addEventListener("lostpointercapture", (event) => {
-      if (sidelineFloorDraft?.drag?.id === event.pointerId) sidelineFloorDraft.drag = null;
+      if (sidelineFloorDraft?.drag?.id === event.pointerId) {
+        sidelineFloorDraft.drag = null;
+        editorCanvas.style.cursor = "";
+      }
       if (sidelineEightDraft?.drag?.id === event.pointerId) {
         sidelineEightDraft.drag = null;
         refreshSidelineEight();
@@ -3606,7 +3735,7 @@
         sidelineOverlayMode = overlaySel.value || "composite";
         applySidelineOverlayClass();
         if (sidelineOverlayMode === "transparent") {
-          sidelineMessage("已切换 OBS 透明 AR 层 (Alpha)：标定后进入转播，在 OBS 浏览器源中直接叠加到采集卡实景上方。");
+          sidelineMessage("已切换 OBS 透明 AR 层 (Alpha)：标定后隐藏设置，在 OBS 浏览器源中直接叠加到采集卡实景上方。");
         } else if (sidelineOverlayMode === "chroma") {
           sidelineMessage("已切换 OBS 绿幕 AR 层 (#00FF00)：在 OBS/vMix 中添加色度键即可叠加。");
         } else {
@@ -3673,7 +3802,10 @@
     });
     $("sidelineEightSave").addEventListener("click", saveSidelineEight);
     $("sidelineEightCancel").addEventListener("click", cancelSidelineEight);
-    $("sidelineLive").addEventListener("click", () => { $("sidelineControls").hidden = true; });
+    $("sidelineLive").addEventListener("click", () => {
+      $("sidelineControls").hidden = true;
+      showToast("设置已隐藏，按 Esc 恢复");
+    });
     window.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       if (sidelineEightDraft) {
@@ -3730,7 +3862,7 @@
     const state = player.headsetWorn === false ? "已摘下头显，等待戴回"
       : player.online === false ? "头显离线，等待重连"
       : player.courtSampleId ? "等待恢复定位" : "待完成校准";
-    return player.courtSampleId ? `${state}（四点已记录）` : state;
+    return player.courtSampleId ? `${state}（场地已校准）` : state;
   }
 
   function syncControlsEnabled(hasRoom) {
@@ -3757,13 +3889,13 @@
         : snap.players.some(p => !p.online && !p.isBot)
           ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
           : snap.anchorId?.startsWith("manual:") && !snap.players.length
-            ? (snap.courtWidth > 0 ? "已保存场地尺寸，等待选手入房定位" : "等待选手入房完成四点校准")
+            ? (snap.courtWidth > 0 ? "已保存场地尺寸，等待选手入房定位" : "等待选手入房完成场地校准")
             : "请先设置场地校准方式，等待设备就绪";
     }
     const manual = snap?.anchorId?.startsWith("manual:");
     const enable = $("btnSetManualAlignment");
     enable.disabled = snap?.state !== "WAITING" || manual || enable.dataset.busy === "true";
-    enable.textContent = manual ? "手柄四点校准已启用" : "启用手柄四点校准";
+    enable.textContent = manual ? "手柄场地校准已启用" : "启用手柄场地校准";
     const restart = $("btnRestartManual");
     restart.hidden = !manual || snap.state !== "WAITING";
     restart.disabled = restart.hidden || restart.dataset.busy === "true";
@@ -5388,8 +5520,8 @@
     } else if (isManual) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
       tag.textContent = roomState.courtWidth > 0
-        ? `四点场地 · ${roomState.courtWidth.toFixed(2)} × ${roomState.courtLength.toFixed(2)} 米`
-        : "四点场地 · 等待采集";
+        ? `场地 · ${roomState.courtWidth.toFixed(2)} × ${roomState.courtLength.toFixed(2)} 米`
+        : "场地 · 等待采集";
     } else if (markerMatch) {
       tag.className = locatedCount === headsets.length && headsets.length > 0 ? "tag ok" : "tag paused";
       tag.textContent = `离线标定码 #${markerMatch[1]}`;
@@ -5405,8 +5537,8 @@
       anchorEl.textContent = "企业版大空间原点 (0,0,0) · 免码/跳过长按A";
       anchorEl.title = "PICO 4 Ultra Enterprise 大空间共享地图直连模式 (lbe:origin)";
     } else if (isManual) {
-      anchorEl.textContent = "先将右手柄轻放真实地面，短按 A 记录高度；再按蓝左、蓝右、红右、红左顺序指向四角，每步短按 A。";
-      anchorEl.title = "手柄四点校准";
+      anchorEl.textContent = "先将右手柄轻放真实地面，短按 A 记录高度；再依次指向蓝左、蓝右、红右并短按 A，红左角会自动补全，确认即可。点错按 B 撤回上一步。";
+      anchorEl.title = "手柄场地校准";
     } else if (markerMatch) {
       anchorEl.textContent = `离线标定码 #${markerMatch[1]} (免外网)`;
       anchorEl.title = `PICO Enterprise 离线 ArUco 标定码 (${anchorId})`;
@@ -5476,7 +5608,7 @@
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   let pendingShot = "broadcast";
   const shotButtons = [...document.querySelectorAll("[data-shot]")];
-  const shotLabels = { broadcast: "全场", sideline: "场边实景", first: "第一视角", tactical: "自由战术", wall: "多机位" };
+  const shotLabels = { broadcast: "全场", sideline: "实景第三视角", first: "第一视角", tactical: "自由战术", wall: "多机位" };
   const scorePulseAt = {};
   const scoreAnimations = new Map();
   let lastScoreSnapshot = null;
@@ -5689,7 +5821,7 @@
       $("povTitleText").textContent = "等待第一视角来源";
       $("povSubText").textContent = "选择选手、设备，或采集头显投屏。";
     } else if (camMode === "sideline") {
-      $("povTitleText").textContent = "场边实景";
+      $("povTitleText").textContent = "实景第三视角";
       $("povSubText").textContent = sidelinePhotoRoom ? (sidelinePhotoRoom.simulated ? "仿真场馆 · 解算机位" : "实拍照片输入 · 实测机位")
         : sidelineCalibration ? "已标定 · 实景 + AR" : "通过「摄像头设置」连接并标定";
     } else if (camMode === "tactical") {
@@ -5918,7 +6050,7 @@
     if (restarting && !snap.anchorId.startsWith("manual:")) return;
     if (restarting || (snap.anchorId && changesAnchor)) {
       const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
-      const effect = restarting ? "每位选手都要重新确认蓝左、蓝右、红右、红左四角" : "当前校准将被替换，选手需要重新对齐";
+      const effect = restarting ? "每位选手都要重新确认蓝左、蓝右、红右三点（红左自动补全）" : "当前校准将被替换，选手需要重新对齐";
       if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。${effect}。确定继续？`)) return;
     }
     try {
@@ -5933,7 +6065,7 @@
   }
 
   $("btnSetManualAlignment").addEventListener("click", () => withBusy($("btnSetManualAlignment"), () =>
-    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄四点校准已启用")));
+    changeRoomCalibration({ mode: "manual" }, !roomState?.anchorId?.startsWith("manual:"), "手柄场地校准已启用")));
   $("btnRestartManual").addEventListener("click", () => withBusy($("btnRestartManual"), () =>
     changeRoomCalibration({ mode: "restartManual" }, true, "已开始全员重新校准")));
   $("btnSetLbeOrigin").addEventListener("click", () => withBusy($("btnSetLbeOrigin"), () =>
@@ -9389,10 +9521,15 @@ void main() {
     });
   } else if (broadcastOnly) {
     document.body.classList.add("broadcast-only");
-    document.title = cameraOutput ? "PicoArena · 场边实景转播" : "PicoArena · 第三视角转播";
+    document.title = cameraOutput ? "PicoArena · 实景第三视角" : "PicoArena · 全场虚拟转播";
     if (cameraOutput) {
       document.body.classList.add("camera-output");
       bindSidelineControls();
+      if (!pendingCalibratedBackdrop) {
+        setTimeout(() => {
+          if (cameraOutput && !sidelineKey && !sidelineOpening && !pendingCalibratedBackdrop) openSideline();
+        }, 0);
+      }
     }
     setCamMode("broadcast");
     if (broadcastRoom) switchActiveRoom(broadcastRoom);
