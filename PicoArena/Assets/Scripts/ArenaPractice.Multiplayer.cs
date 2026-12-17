@@ -567,6 +567,8 @@ namespace PicoArena
 #if UNITY_ANDROID && !UNITY_EDITOR
         private void OnHeadsetPresenceChanged(bool worn)
         {
+            if (selfTestActive)
+                return;
             picoHeadsetWorn = worn;
             ReportRoomTracking(Time.unscaledTime, forceUnavailable: !worn, headsetWorn: worn);
         }
@@ -586,6 +588,8 @@ namespace PicoArena
 
             var headset = InputDevices.GetDeviceAtXRNode(XRNode.Head);
             headsetWorn ??= ReadHeadsetWorn(headset);
+            if (selfTestActive)
+                headsetWorn = true;
             bool headOk = !forceUnavailable && !systemPaused && Application.isFocused
                 && headsetWorn != false && IsTracked(headset);
             string publishedAnchor = probe ? (probe.PublishedAnchorId ?? "") : "";

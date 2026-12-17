@@ -152,7 +152,12 @@ namespace PicoArena
             InitLanIfRequested();
 #if UNITY_ANDROID && !UNITY_EDITOR
             if (!isCapturing && HasCommandLineFlag("-pico-selftest"))
-                StartCoroutine(RunPicoSelfTest());
+            {
+                if (HasCommandLineFlag("-pico-selftest-online"))
+                    StartCoroutine(RunPicoOnlineSelfTest());
+                else
+                    StartCoroutine(RunPicoSelfTest());
+            }
 #endif
         }
 
@@ -297,7 +302,7 @@ namespace PicoArena
                     }
                 }
             }
-            else
+            else if (!selfTestSuppressLiveInput)
                 ReadControllerInput();
 
             bool dynamicGame = !isCapturing;
