@@ -642,7 +642,7 @@ namespace PicoArena
                 isDirector ? 0 : shieldHp, maxShd,
                 anchorOk, fps, CanAcceptDirectorJoin);
 
-            if (fpvCapture != null)
+            if (fpvCapture != null && !selfTestActive)
             {
                 bool cameraStreamReady = isDesktop ? isReady : (!systemPaused && Application.isFocused);
                 // Strictly on-demand FPV: only render/encode/upload when the server reports an active viewer!

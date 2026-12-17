@@ -358,9 +358,15 @@ namespace PicoArena
             {
                 EnsureFpvCapture();
                 fpvCapture.Configure(view, "127.0.0.1", 18767, "selftestfpv1", true, 2, 10);
+                yield return null;
+                SelfTestCheck(fpvCapture.SelfTestCaptureEnabled, "pico-fpv-capture-enabled");
+                fpvCapture.SelfTestCaptureFrame();
                 float fpvStart = Time.realtimeSinceStartup;
-                while (Time.realtimeSinceStartup - fpvStart < 2.5f)
+                while (fpvCapture.SelfTestUploadSuccessCount <= 0 &&
+                       Time.realtimeSinceStartup - fpvStart < 2f)
                     yield return null;
+                SelfTestCheck(fpvCapture.SelfTestUploadSuccessCount > 0, "pico-fpv-upload-completed",
+                    $"attempts={fpvCapture.SelfTestCaptureAttempts} readbackErrors={fpvCapture.SelfTestReadbackErrors}");
                 using (UnityWebRequest request = UnityWebRequest.Get("http://127.0.0.1:18767/api/fpv/selftestfpv1.jpg"))
                 {
                     yield return request.SendWebRequest();

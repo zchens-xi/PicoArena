@@ -47,6 +47,14 @@ namespace PicoArena
         private bool destroyed;
         private bool captureEnabled;
         private int uploadFailCount;
+        private int captureAttempts;
+        private int readbackErrors;
+        private volatile int uploadSuccessCount;
+
+        internal bool SelfTestCaptureEnabled => captureEnabled;
+        internal int SelfTestCaptureAttempts => captureAttempts;
+        internal int SelfTestReadbackErrors => readbackErrors;
+        internal int SelfTestUploadSuccessCount => uploadSuccessCount;
 
 #if UNITY_ANDROID && !UNITY_EDITOR
         private enum PicoCastState
@@ -109,6 +117,8 @@ namespace PicoArena
             currentDemandLevel = active ? demandLevel : 0;
 #endif
         }
+
+        internal void SelfTestCaptureFrame() => CaptureAndUpload(forceSync: true);
 
         private void Awake()
         {
@@ -187,8 +197,9 @@ namespace PicoArena
             finally { BeforeVirtualRender?.Invoke(false); }
         }
 
-        private void CaptureAndUpload()
+        private void CaptureAndUpload(bool forceSync = false)
         {
+            captureAttempts++;
             fpvCam.transform.SetPositionAndRotation(sourceCam.transform.position, sourceCam.transform.rotation);
             fpvCam.cullingMask = sourceCam.cullingMask;
             fpvCam.nearClipPlane = sourceCam.nearClipPlane;
@@ -197,7 +208,7 @@ namespace PicoArena
             fpvCam.backgroundColor = new Color32(9, 17, 31, 255);
             fpvCam.fieldOfView = 70f;
 
-            if (SystemInfo.supportsAsyncGPUReadback)
+            if (!forceSync && SystemInfo.supportsAsyncGPUReadback)
             {
                 readbackInFlight = true;
                 RenderVirtualFrame();
@@ -534,7 +545,11 @@ namespace PicoArena
         {
             readbackInFlight = false;
             if (destroyed || req.hasError || !req.done)
+            {
+                if (req.hasError || !req.done)
+                    readbackErrors++;
                 return;
+            }
 
             NativeArray<byte> src = req.GetData<byte>();
             if (!src.IsCreated || src.Length < ByteCount)
@@ -580,7 +595,10 @@ namespace PicoArena
                             if (!resp.IsSuccessStatusCode)
                                 uploadFailCount++;
                             else
+                            {
                                 uploadFailCount = 0;
+                                uploadSuccessCount++;
+                            }
                         }
                     }
                 }
