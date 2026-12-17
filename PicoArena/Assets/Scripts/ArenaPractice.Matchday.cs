@@ -82,7 +82,7 @@ namespace PicoArena
 
         private void BuildCrewBoard(Transform p){
             var g=Sheet(p,"Team intro broadcast plates");
-            g.Strip(0,1.76f,3.52f,1.61f,.09f,2.70f,Night,N2);
+            g.Strip(0,1.72f,3.52f,1.69f,.09f,2.70f,Night,N2);
             g.Strip(0,2.58f,3.43f,.022f,.015f,2.66f,Wave,Pink);
             PhaseType(p,"PICO  /  ARENA", -1.57f,2.465f,2.60f,.081f,Chalk,true,true);
             roomWaitHeader=PhaseType(p,"",0,2.465f,2.60f,.095f,Chalk,false,true);
@@ -111,7 +111,7 @@ namespace PicoArena
             g.Strip(0,2.10f,.38f,.275f,.075f,2.60f,Night,N2);PhaseType(p,"VS",0,2.10f,2.55f,.156f,Lime,false,true);
             g.Line(-.02f,1.83f,-.02f,1.26f,.008f,2.64f,Wave,Pink);
             Seal(g);
-            roomWaitRules=PhaseType(p,"",0,1.004f,2.60f,.057f,Grey);
+            roomWaitRules=PhaseType(p,"",0,1.025f,2.60f,isDesktop ? .108f : .057f,Grey);
             crewChooseBlue=PhaseButton(p,"加入蓝队",-1.02f,.76f,.73f,0,()=>ChooseCrew(0));spatialButtons.Add(crewChooseBlue);
             crewChooseRed=PhaseButton(p,"加入红队",0,.76f,.73f,1,()=>ChooseCrew(1));spatialButtons.Add(crewChooseRed);
             spatialButtons.Add(PhaseButton(p,"离开房间",1.02f,.76f,.73f,-1,LeaveOnlineRoomToBrowse));
@@ -136,7 +136,7 @@ namespace PicoArena
             var e=System.Globalization.StringInfo.GetTextElementEnumerator(raw);var sb=new System.Text.StringBuilder();int n=0;
             while(e.MoveNext()){if(n++==7){sb.Append("…");break;}sb.Append(e.GetTextElement());}return sb.ToString();
         }
-        private void RefreshCrewBoard(RoomStateDto r,string anchor){
+        private void RefreshCrewBoard(RoomStateDto r,string anchor,Color statusColor){
             roomWaitHeader.text="对阵席    /    "+r.code;
             crewCountBlue.text="BLUE   //   "+CountTeam(r,0)+" / 3  入席";
             crewCountRed.text="RED   //   "+CountTeam(r,1)+" / 3  入席";
@@ -144,12 +144,14 @@ namespace PicoArena
             crewChooseRed.Label.text = lanSync.LocalTeam==1 ? "你在红队" : CountTeam(r,1)>=3 ? "红队已满" : "加入红队";
             for(int i=0;i<6;i++){
                 var p=CrewSeat(r,i);
-                crewNames[i].text=p==null?"空席":CrewName(p.name);
+                crewNames[i].text = p == null ? "空席" : p.isBot ? $"AI  {i % 3 + 1} 号" : CrewName(p.name);
                 crewPresence[i].text=p==null?"—":(!p.online?"离线":!p.located?"待定位":p.isBot?"训练机":p.id==lanSync.LocalId?"我 · 到场":"已到场");
             }
             var rules=r.rules??new RoomRulesDto();
-            roomWaitRules.text=$"目标 {rules.winKo}  /  {rules.duration}s  /  开赛由裁判确认\n{anchor}";
-            roomWaitRules.color=Grey;
+            roomWaitRules.text = isDesktop
+                ? $"{anchor}    ·    先得 {rules.winKo} 次击倒    /    {rules.duration} 秒"
+                : $"目标 {rules.winKo}  /  {rules.duration}s  /  开赛由裁判确认\n{anchor}";
+            roomWaitRules.color = statusColor;
         }
         private Transform phaseStadium,phasePoint;
         private TextMesh pointText;
@@ -228,7 +230,7 @@ namespace PicoArena
             (flowState==FlowState.OnlineRoomWait||flowState==FlowState.Countdown||flowState==FlowState.Playing||flowState==FlowState.Summary);
         private void TickCrew(bool paused){
             var r=lanSync?.CurrentRoom;bool on=CrewScene&&(flowState==FlowState.Playing||flowState==FlowState.Countdown);
-            stage.SetMatchdayScoreVisible(on || flowState == FlowState.Title || flowState == FlowState.ModeSelect);
+            stage.SetMatchdayScoreVisible(on || IsShootableMenuState);
             if(flowState==FlowState.Summary && phaseResultIntro){
                 float f=Mathf.Clamp01((Time.unscaledTime-phaseFinalAt)/.28f);
                 phaseResultIntro.localPosition=new Vector3(-.08f*(1-f)*(1-f),0,0);

@@ -315,9 +315,13 @@ namespace PicoArena
 
         private void PollDesktopJuiceInputs()
         {
-            if (Input.GetKeyDown(KeyCode.Alpha1)) CycleHadoBuild(0);
-            if (Input.GetKeyDown(KeyCode.Alpha2)) CycleHadoBuild(1);
-            if (Input.GetKeyDown(KeyCode.Alpha3)) CycleHadoBuild(2);
+            // Digits belong to the room code while browsing.
+            if (flowState != FlowState.OnlineRoomBrowse)
+            {
+                if (Input.GetKeyDown(KeyCode.Alpha1)) CycleHadoBuild(0);
+                if (Input.GetKeyDown(KeyCode.Alpha2)) CycleHadoBuild(1);
+                if (Input.GetKeyDown(KeyCode.Alpha3)) CycleHadoBuild(2);
+            }
             if (Input.GetKeyDown(KeyCode.N) && audioFx != null)
             {
                 audioFx.ToggleBattlePulse();
@@ -381,7 +385,8 @@ namespace PicoArena
 
         private void UpdatePowerUp(float deltaTime)
         {
-            if (isCapturing || Finished || !started || parryLesson != ParryLesson.Off || selectedMode == ArenaMode.LanDuel)
+            if (isCapturing || flowState != FlowState.Playing || Finished || !started ||
+                parryLesson != ParryLesson.Off || selectedMode == ArenaMode.LanDuel)
                 return;
 
             if (powerUpBody)

@@ -230,7 +230,8 @@ namespace PicoArena
             if (anchorOriginBeacon)
                 anchorOriginBeacon.gameObject.SetActive(true);
             RefreshPracticeSetupPanel();
-            ShowCallout($"请瞄准地面 · 按{PracticePlaceKey} 放置假人 (0/3) · 按{PracticeStartKey} 开始训练", PracticeStage.Cyan, 5.0f);
+            ShowCallout(isDesktop ? "点击地面放置假人，按 B 开始训练" :
+                $"请瞄准地面 · 按{PracticePlaceKey} 放置假人 (0/3) · 按{PracticeStartKey} 开始训练", PracticeStage.Cyan, 5.0f);
         }
 
         internal void AdjustPracticeDummyHp(int delta)
@@ -340,6 +341,14 @@ namespace PicoArena
 
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
             bool hoveringUi = hoveredButton != null;
+            if (isDesktop && practiceSetupRoot && practiceSetupRoot.gameObject.activeInHierarchy)
+            {
+                // The non-button parts of the panel must not place a dummy through it.
+                Vector3 point = practiceSetupRoot.InverseTransformPoint(aimRay.origin);
+                Vector3 direction = practiceSetupRoot.InverseTransformDirection(aimRay.direction);
+                hoveringUi |= new Bounds(new Vector3(0, 1.38f, 0), new Vector3(2f, 2.5f, .18f))
+                    .IntersectRay(new Ray(point, direction));
+            }
 
             placementCheckSpots.Clear();
             for (int i = 0; i < pveOpponents.Count; i++)
@@ -352,7 +361,9 @@ namespace PicoArena
                 ? Vector2.Distance(new Vector2(playerLocal.x, playerLocal.z), new Vector2(spot.x, spot.z))
                 : 0f;
 
-            bool showReticle = !hoveringUi && floorValid && PlacedDummyCount < MaxPracticeDummies;
+            // A successful placement leaves the pointer at the occupied spot.
+            // Suppress the red preview over the dummy until the player aims elsewhere.
+            bool showReticle = floorValid && !overlapping && PlacedDummyCount < MaxPracticeDummies;
             if (placementReticle.gameObject.activeSelf != showReticle)
                 placementReticle.gameObject.SetActive(showReticle);
 
@@ -377,10 +388,9 @@ namespace PicoArena
                 }
                 if (placementReticleLabel)
                 {
-                    placementReticleLabel.text = overlapping
-                        ? "与已有假人过近\n请换个位置"
-                        : $"落点 {aimDistance:0.0} 米 (+{practiceExtraDistance}米)\n按{PracticePlaceKey} 放置";
-                    placementReticleLabel.color = overlapping ? PracticeStage.Crimson : PracticeStage.Cyan;
+                    placementReticleLabel.text = $"落点 {aimDistance:0.0} 米 (+{practiceExtraDistance}米)\n"
+                        + (isDesktop ? "左键 / X 放置" : $"按{PracticePlaceKey} 放置");
+                    placementReticleLabel.color = PracticeStage.Cyan;
                     placementReticleLabel.transform.rotation = ArenaSpace.SafeLookRotation(
                         placementReticleLabel.transform.position - view.transform.position,
                         Vector3.up,
@@ -399,8 +409,8 @@ namespace PicoArena
                 }
                 else if (overlapping)
                 {
-                    statusText = "与已有假人过近，请换个位置";
-                    statusColor = PracticeStage.Crimson;
+                    statusText = $"此处已有假人 · 换个位置或按{PracticeStartKey} 开始";
+                    statusColor = PracticeStage.Amber;
                 }
                 else if (floorValid)
                 {
@@ -456,6 +466,7 @@ namespace PicoArena
                 else
                 {
                     SpawnPracticeDummy(spot, playerLocal);
+                    placementReticle.gameObject.SetActive(false);
                     RelabelPracticeDummies();
                     audioFx?.PlayDodge();
                     ShowImpact(spot + Vector3.up * 0.25f, PracticeStage.Cyan, 1.25f);

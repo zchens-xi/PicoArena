@@ -46,14 +46,13 @@ namespace PicoArena
 
         private bool IsOnlineTrafficLost => selectedMode == ArenaMode.LanDuel
             && lanSync != null
-            && lanSync.InRoom
+            && lanSync.HasRoomOrPendingJoin
             && (flowState == FlowState.Countdown || flowState == FlowState.Playing)
             && !lanSync.HasRoomTraffic;
 
         private bool MatchPaused => selectedMode == ArenaMode.LanDuel
             && lanSync != null
-            && lanSync.CurrentRoom != null
-            && (lanSync.CurrentRoom.state == "PAUSED" || IsOnlineTrafficLost);
+            && (lanSync.CurrentRoom?.state == "PAUSED" || IsOnlineTrafficLost);
 
         // Server-synced online 3v3 rules
         private int onlineMaxPetals = 4;
@@ -238,7 +237,7 @@ namespace PicoArena
         {
             if (directorMonitor != null && directorMonitor.IsActive)
                 directorMonitor.ExitMonitor();
-            if (lanSync != null && lanSync.InRoom)
+            if (lanSync?.HasRoomOrPendingJoin == true)
                 lanSync.LeaveRoom();
             lastAppliedRoomState = "";
             onlineShieldRoom = null;
@@ -254,7 +253,7 @@ namespace PicoArena
                 directorMonitor.ExitMonitor();
             if (lanSync != null)
             {
-                if (lanSync.InRoom)
+                if (lanSync.HasRoomOrPendingJoin)
                     lanSync.LeaveRoom();
                 lanSync.Dispose();
                 lanSync = null;
@@ -315,9 +314,16 @@ namespace PicoArena
                 return;
 
             if (Input.GetKeyDown(KeyCode.Escape))
-                LockFpsCursor(false);
-            else if (!fpsMouseLocked && Input.GetMouseButtonDown(0) && view.pixelRect.Contains(Input.mousePosition))
+            {
+                ReleaseDesktopInputState();
+                return;
+            }
+            if (!fpsMouseLocked && Input.GetMouseButtonDown(0) && view.pixelRect.Contains(Input.mousePosition))
+            {
+                // The click to regain focus must not fire an orb on release.
                 LockFpsCursor(true);
+                return;
+            }
 
             if (Input.GetKeyDown(KeyCode.M))
             {
@@ -439,18 +445,20 @@ namespace PicoArena
                 if (!string.IsNullOrEmpty(lanSync.RoomError))
                 {
                     string err = lanSync.RoomError;
-                    if (flowState == FlowState.OnlineRoomWait || flowState == FlowState.Countdown || flowState == FlowState.Playing)
+                    if (flowState == FlowState.OnlineRoomWait || flowState == FlowState.Countdown ||
+                        flowState == FlowState.Playing || flowState == FlowState.Summary)
                         EnterOnlineRoomBrowse(preserveRoomError: true);
                     else if (flowState == FlowState.OnlineRoomBrowse)
                         RefreshOnlineRoomBrowseUI();
-                    ShowCallout($"加入失败：{err}", PracticeStage.Crimson, 3.2f);
+                    if (!isDesktop)
+                        ShowCallout($"加入失败：{err}", PracticeStage.Crimson, 3.2f);
                     return;
                 }
                 ApplyServerRoomState();
                 stateUpdated = true;
             }
 
-            if (flowState == FlowState.OnlineRoomWait && lanSync.InRoom &&
+            if (flowState == FlowState.OnlineRoomWait && lanSync.HasRoomOrPendingJoin &&
                 (stateUpdated || now - lastRoomWaitUiRefreshAt >= 0.25f))
             {
                 lastRoomWaitUiRefreshAt = now;

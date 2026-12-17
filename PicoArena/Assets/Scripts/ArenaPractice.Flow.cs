@@ -53,7 +53,10 @@ namespace PicoArena
         private SpatialButton practiceDistBtn;
 
         private Transform roomBrowseRoot;
-        private Transform roomCardsRoot;
+        private const int RoomsPerPage = 4;
+        private int roomPage;
+        private SpatialButton previousRooms, nextRooms;
+        private TextMesh roomListMessage;
         private TextMesh roomBrowseStatus;
         private TextMesh roomKeypadDisplay;
         private string keypadCode = "";
@@ -108,6 +111,8 @@ namespace PicoArena
         private void HideAllMenuRoots()
         {
             ClearMenuHover();
+            desktopCalloutTimer = 0f;
+            started = false;
             if (titleRoot) titleRoot.gameObject.SetActive(false);
             if (modeSelectRoot) modeSelectRoot.gameObject.SetActive(false);
             if (practiceSetupRoot) practiceSetupRoot.gameObject.SetActive(false);
@@ -169,6 +174,16 @@ namespace PicoArena
             bool frontMenu = menuRoot == titleRoot || menuRoot == modeSelectRoot;
             if (isDesktop)
             {
+                if (!frontMenu && !isCapturing)
+                {
+                    // Frame the entire board, including the bottom row of controls, on resize.
+                    float halfHeight = Mathf.Max(1.28f, 1.98f / view.aspect);
+                    float distanceToButtons = halfHeight / Mathf.Tan(view.fieldOfView * Mathf.Deg2Rad * .5f);
+                    menuRoot.SetPositionAndRotation(
+                        view.transform.TransformPoint(0f, -1.60f, distanceToButtons - 2.42f),
+                        view.transform.rotation);
+                    return;
+                }
                 menuRoot.localPosition = Vector3.zero;
                 if (frontMenu)
                 {
@@ -196,8 +211,14 @@ namespace PicoArena
                 return;
             if (isDesktop)
             {
-                practiceSetupRoot.localPosition = new Vector3(1.26f, 0f, 1.95f);
-                practiceSetupRoot.localRotation = Quaternion.Euler(0f, 22f, 0f);
+                // Keep controls at the right edge even while walking or looking around.
+                float halfHeight = Mathf.Max(1.46f, 2.35f / view.aspect);
+                float depth = halfHeight / Mathf.Tan(view.fieldOfView * Mathf.Deg2Rad * .5f);
+                const float scale = .45f;
+                practiceSetupRoot.localScale = Vector3.one * scale;
+                practiceSetupRoot.SetPositionAndRotation(
+                    view.transform.TransformPoint(new Vector3(halfHeight * view.aspect - 1.20f, -1.38f, depth) * scale),
+                    view.transform.rotation);
                 return;
             }
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
@@ -302,7 +323,8 @@ namespace PicoArena
 
         private void ActivateButton(SpatialButton btn, Vector3 point)
         {
-            ShowImpact(point, btn.Tint, 1.3f);
+            if (!isDesktop)
+                ShowImpact(point, btn.Tint, 1.3f);
             audioFx?.PlayHit(3);
             SendHaptic(XRNode.RightHand, 0.55f, 0.08f);
             btn.Body.localScale = Vector3.one * 0.96f;
@@ -417,7 +439,10 @@ namespace PicoArena
                 t.Body.gameObject.SetActive(false);
             ResetDesktopCameraToMenu();
             if (isDesktop && !isCapturing)
+            {
                 ResetDesktopFpsPose();
+                StepDesktopFpsMovement(0f, false, 3.2f, -3f, 5.2f);
+            }
 
             if (!isDesktop)
             {
@@ -479,20 +504,21 @@ namespace PicoArena
             ResetDesktopCameraToMenu();
 
             EnsureOnlineSync();
-            if (lanSync.InRoom)
+            if (lanSync.HasRoomOrPendingJoin)
                 lanSync.LeaveRoom();
             if (!preserveRoomError)
                 lanSync.ClearRoomError();
             if (!isDesktop && probe)
                 probe.ClearRoomAnchor();
             keypadCode = "";
+            roomPage = 0;
 
             BuildOnlineRoomBrowseMenu();
             PositionMenuInFrontOfPlayer(roomBrowseRoot);
             roomBrowseRoot.gameObject.SetActive(true);
             RefreshOnlineRoomBrowseUI();
             lanSync.RequestRoomList();
-            if (!preserveRoomError || string.IsNullOrEmpty(lanSync.RoomError))
+            if (!isDesktop && (!preserveRoomError || string.IsNullOrEmpty(lanSync.RoomError)))
                 ShowCallout("请选择左侧房间或输入 4 位房间号加入", PracticeStage.Cyan, 3.0f);
         }
 
@@ -512,13 +538,10 @@ namespace PicoArena
             PositionMenuInFrontOfPlayer(roomWaitRoot);
             roomWaitRoot.gameObject.SetActive(true);
             RefreshOnlineRoomWaitUI();
-            ShowCallout("等待 PC 云控台点击开始比赛...", PracticeStage.Gold, 3.0f);
         }
 
         private void LeaveOnlineRoomToBrowse()
         {
-            if (lanSync != null && lanSync.InRoom)
-                lanSync.LeaveRoom();
             ClearRemoteAvatars();
             EnterOnlineRoomBrowse();
         }
@@ -654,6 +677,8 @@ namespace PicoArena
         {
             if (IsMenuHoverState)
             {
+                if (isDesktop && !isCapturing && flowState != FlowState.PracticeSetup)
+                    RepositionActiveMenuForPlayer();
                 AnimateSpatialButtons();
                 return;
             }
@@ -944,7 +969,7 @@ namespace PicoArena
 
             CreateWorldLabel(practiceSetupRoot, "单人训练 · 操控与配置", new Vector3(0f, 2.46f, 0.02f), 0.135f, PracticeStage.Cyan);
 
-            practiceGuideLabel = CreateWorldLabel(practiceSetupRoot, "", new Vector3(0f, 2.08f, 0.02f), 0.078f, Color.white);
+            practiceGuideLabel = CreateWorldLabel(practiceSetupRoot, "", new Vector3(0f, 2.08f, 0.02f), isDesktop ? .098f : .078f, Color.white);
             practiceNoticeLabel = CreateWorldLabel(practiceSetupRoot, $"{PracticeAimHint} · 按{PracticePlaceKey}放置", new Vector3(0f, 1.72f, 0.02f), 0.080f, PracticeStage.Amber);
 
             // AI HP Configuration row
@@ -990,12 +1015,14 @@ namespace PicoArena
 
             if (practiceGuideLabel)
             {
-                practiceGuideLabel.text =
-                    (isDesktop ? "【键鼠操作】\n" : "【手柄操作】\n") +
+                practiceGuideLabel.text = isDesktop
+                    ? $"左键点击地面或按 X 放置假人（{PlacedDummyCount}/{MaxPracticeDummies}）\n" +
+                      "按住右键转动视角  ·  WASD 移动\nC 清空假人  ·  B 开始训练"
+                    : "【手柄操作】\n" +
                     $"{PracticePlaceKey}：瞄准地面放置假人（已放 {PlacedDummyCount}/{MaxPracticeDummies}）\n" +
                     $"{PracticeClearKey}：清空全部已放置假人\n" +
                     $"{PracticeStartKey}：开始倒计时训练\n" +
-                    (isDesktop ? "左键点选 · 按住右键转动视角" : "左手扳机：能量护盾 · 右手扳机：点选按钮/射击");
+                    "左手扳机：能量护盾 · 右手扳机：点选按钮/射击";
             }
 
             if (practiceHpLabel)
@@ -1103,133 +1130,179 @@ namespace PicoArena
             roomBrowseRoot = new GameObject("HADO Room Browse").transform;
             roomBrowseRoot.SetParent(stage.Root, false);
 
-            stage.TacticalPanel(roomBrowseRoot, new Vector3(0f, 2.33f, 2.67f), new Vector3(2.96f, 0.57f, 0.047f), stage.VrAccent);
-            CreateWorldLabel(roomBrowseRoot, "联机 3v3 房间大厅", new Vector3(0f, 2.48f, 2.60f), 0.20f, PracticeStage.Cyan);
-            roomBrowseStatus = CreateWorldLabel(roomBrowseRoot, "正在搜索局域网云控服务器...", new Vector3(0f, 2.22f, 2.60f), 0.098f, PracticeStage.Amber);
+            var board = Sheet(roomBrowseRoot, "Room browser");
+            board.Panel(0f, 1.54f, 2.58f, 3.76f, 2.52f, .06f, Night, N2);
+            board.Line(-1.68f, 2.24f, 1.68f, 2.24f, .012f, 2.54f, Wave, Violet);
+            Seal(board);
+            PhaseType(roomBrowseRoot, "联机对战   /   3v3", 0, 2.60f, 2.51f, .184f, Chalk);
+            roomBrowseStatus = PhaseType(roomBrowseRoot, "", 0, 2.37f, 2.51f, .118f, Wave);
+            roomListMessage = PhaseType(roomBrowseRoot, "", -.72f, 1.46f, 2.51f, .137f, Grey);
+            for (int i = 0; i < RoomsPerPage; i++)
+            {
+                int index = i;
+                dynamicRoomButtons.Add(CreateLaneButton(roomBrowseRoot, "",
+                    new Vector3(-.72f, 1.97f - i * .36f, 2.46f), 1.82f, .31f, .137f,
+                    Wave, BDeep, () => SelectRoomCard(index)));
+            }
 
-            roomCardsRoot = new GameObject("Room Cards").transform;
-            roomCardsRoot.SetParent(roomBrowseRoot, false);
+            RoomKey("刷新", -1.42f, .54f, .46f, Wave, () =>
+            {
+                lanSync.ClearRoomError();
+                lanSync.RequestRoomList();
+                RefreshOnlineRoomBrowseUI();
+                ShowCallout("已请求刷新房间列表", PracticeStage.Cyan);
+            });
+            previousRooms = RoomKey("上一页", -.94f, .54f, .44f, Grey, () => ChangeRoomPage(-1));
+            nextRooms = RoomKey("下一页", -.46f, .54f, .44f, Grey, () => ChangeRoomPage(1));
+            RoomKey("返回", .02f, .54f, .46f, Grey, EnterModeSelect);
 
-            // Right-side 0-9 Shootable Keypad for manual 4-digit Room Code entry
-            CreateWorldLabel(roomBrowseRoot, "输入 4 位房间号", new Vector3(1.18f, 1.98f, 2.45f), 0.10f, PracticeStage.Gold);
-            roomKeypadDisplay = CreateWorldLabel(roomBrowseRoot, "房间号：____", new Vector3(1.18f, 1.76f, 2.45f), 0.13f, PracticeStage.Cyan);
-
+            PhaseType(roomBrowseRoot, "输入 4 位房间号", 1f, 2.04f, 2.51f, .118f, Grey);
+            roomKeypadDisplay = PhaseType(roomBrowseRoot, "", 1f, 1.81f, 2.51f, .19f, Wave);
             string[] digits = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "清空", "0", "加入" };
             for (int i = 0; i < digits.Length; i++)
             {
-                int col = i % 3;
-                int row = i / 3;
-                float x = 0.80f + col * 0.39f;
-                float y = 1.54f - row * 0.25f;
                 string key = digits[i];
-                Color tint = key == "加入" ? PracticeStage.Gold : (key == "清空" ? PracticeStage.Crimson : PracticeStage.Cyan);
-                AddSpatialButton(roomBrowseRoot, key, new Vector3(x, y, 2.42f), 0.125f, tint, () => OnKeypadShoot(key));
+                RoomKey(key, .56f + (i % 3) * .44f, 1.54f - (i / 3) * .27f, .395f,
+                    key == "加入" ? Lime : key == "清空" ? Ember : Wave, () => OnKeypadShoot(key));
             }
+            PhaseType(roomBrowseRoot, isDesktop ? "退格修改  ·  回车加入" : "瞄准按键扣动扳机",
+                1f, .49f, 2.51f, .094f, Grey);
+        }
 
-            AddSpatialButton(roomBrowseRoot, "刷新列表", new Vector3(-1.35f, 0.62f, 2.42f), 0.20f, PracticeStage.Cyan,
-                () => { lanSync?.ClearRoomError(); lanSync?.RequestRoomList(); RefreshOnlineRoomBrowseUI(); });
-            AddSpatialButton(roomBrowseRoot, "返回", new Vector3(-0.62f, 0.62f, 2.42f), 0.20f, PracticeStage.Amber,
-                EnterModeSelect);
+        private SpatialButton RoomKey(string label, float x, float y, float width, Color32 accent, Action click)
+        {
+            var button = CreateLaneButton(roomBrowseRoot, label, new Vector3(x, y, 2.46f),
+                width, .215f, .134f, accent, N2, click);
+            spatialButtons.Add(button);
+            return button;
+        }
+
+        private void ChangeRoomPage(int delta)
+        {
+            roomPage += delta;
+            RefreshOnlineRoomBrowseUI();
+        }
+
+        private void SelectRoomCard(int index)
+        {
+            int i = roomPage * RoomsPerPage + index;
+            if (!lanSync.HasRoomList || i >= lanSync.DiscoveredRooms.Count)
+                return;
+            RoomSummaryDto room = lanSync.DiscoveredRooms[i];
+            if (room.state != "WAITING" || room.count >= room.max)
+            {
+                ShowCallout(room.state == "WAITING" ? "房间已满，请选择其他房间" : "请等待裁判重置房间", PracticeStage.Amber);
+                return;
+            }
+            RequestRoomJoin(room.code);
+        }
+
+        private void RequestRoomJoin(string code)
+        {
+            if (lanSync.JoiningRoom)
+                return;
+            if (!string.IsNullOrEmpty(lanSync.VersionNotice) || (!lanSync.HasRoomList && !lanSync.IsConnected))
+            {
+                ShowCallout(string.IsNullOrEmpty(lanSync.VersionNotice) ? "尚未连接裁判服务器" : "请使用同一版本的客户端和服务器", PracticeStage.Amber);
+                return;
+            }
+            lanSync.JoinRoom(code);
+            RefreshOnlineRoomBrowseUI();
         }
 
         private void OnKeypadShoot(string key)
         {
-            if (key == "清空")
+            if (lanSync.JoiningRoom)
+                return;
+            if (key == "加入")
             {
-                keypadCode = "";
-                lanSync?.ClearRoomError();
-                RefreshOnlineRoomBrowseUI();
-            }
-            else if (key == "加入")
-            {
-                if (keypadCode.Length == 4 && lanSync != null)
-                {
-                    lanSync.ClearRoomError();
-                    lanSync.JoinRoom(keypadCode);
-                    RefreshOnlineRoomBrowseUI();
-                    ShowCallout($"正在加入房间 #{keypadCode}...", PracticeStage.Gold, 2.0f);
-                }
+                if (keypadCode.Length == 4)
+                    RequestRoomJoin(keypadCode);
                 else
-                {
-                    ShowCallout("请先输入 4 位房间号", PracticeStage.Crimson, 1.2f);
-                }
+                    ShowCallout("请先输入 4 位房间号", PracticeStage.Amber, 1.2f);
+                return;
             }
+            if (key == "清空")
+                keypadCode = "";
+            else if (key == "退格")
+                keypadCode = keypadCode.Substring(0, Mathf.Max(0, keypadCode.Length - 1));
             else if (keypadCode.Length < 4)
-            {
                 keypadCode += key;
+            else
+            {
+                ShowCallout("已输入 4 位，请先删除或清空", PracticeStage.Amber);
+                return;
             }
-            UpdateKeypadLabel();
+
+            desktopCalloutTimer = 0f;
+            lanSync.ClearRoomError();
+            RefreshOnlineRoomBrowseUI();
         }
 
-        private void UpdateKeypadLabel()
+        private void ReadRoomKeyboard()
         {
-            if (!roomKeypadDisplay)
-                return;
-            string padded = keypadCode.PadRight(4, '_');
-            roomKeypadDisplay.text = $"房间号：{padded}";
-            roomKeypadDisplay.color = keypadCode.Length == 4 ? PracticeStage.Gold : PracticeStage.Cyan;
+            foreach (char c in Input.inputString)
+                if (c >= '0' && c <= '9')
+                    OnKeypadShoot(c.ToString());
+            if (Input.GetKeyDown(KeyCode.Backspace))
+                OnKeypadShoot("退格");
+            if (Input.GetKeyDown(KeyCode.Delete))
+                OnKeypadShoot("清空");
+            if (Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter))
+                OnKeypadShoot("加入");
         }
 
         private void RefreshOnlineRoomBrowseUI()
         {
-            if (!roomBrowseRoot)
+            if (!roomBrowseRoot || lanSync == null)
                 return;
-
-            if (roomBrowseStatus)
+            roomKeypadDisplay.text = keypadCode.PadRight(4, '_');
+            roomKeypadDisplay.color = keypadCode.Length == 4 ? Lime : Wave;
+            bool mismatch = !string.IsNullOrEmpty(lanSync.VersionNotice);
+            int count = !mismatch && lanSync.HasRoomList ? lanSync.DiscoveredRooms.Count : 0;
+            int lastPage = Mathf.Max(0, count - 1) / RoomsPerPage;
+            roomPage = Mathf.Clamp(roomPage, 0, lastPage);
+            previousRooms.Body.gameObject.SetActive(roomPage > 0);
+            nextRooms.Body.gameObject.SetActive(roomPage < lastPage);
+            roomListMessage.text = mismatch ? lanSync.VersionNotice
+                : !lanSync.HasRoomList ? "等待房间列表\n请检查裁判服务和网络"
+                : count == 0 ? "暂无房间\n请在裁判台创建房间" : "";
+            roomListMessage.color = mismatch ? Ember : Grey;
+            roomBrowseStatus.color = Chalk;
+            if (mismatch)
+                roomBrowseStatus.text = "请使用同一版本的客户端和服务器";
+            else if (lanSync.JoiningRoom)
+                roomBrowseStatus.text = $"正在加入房间 #{lanSync.PendingRoomCode}…";
+            else if (!lanSync.HasRoomList && !lanSync.IsConnected)
+                roomBrowseStatus.text = lanSync.HasServer ? $"正在连接 {lanSync.ServerIp}…" : "正在搜索局域网裁判服务器…";
+            else if (!string.IsNullOrEmpty(lanSync.RoomError))
             {
-                if (!string.IsNullOrEmpty(lanSync?.VersionNotice))
-                {
-                    roomBrowseStatus.text = lanSync.VersionNotice;
-                    roomBrowseStatus.color = PracticeStage.Amber;
-                }
-                else if (lanSync != null && !string.IsNullOrEmpty(lanSync.RoomError))
-                {
-                    roomBrowseStatus.text = $"加入失败：{lanSync.RoomError}";
-                    roomBrowseStatus.color = PracticeStage.Crimson;
-                }
-                else
-                {
-                    roomBrowseStatus.text = lanSync != null && lanSync.HasServer
-                        ? $"云控服务器在线 ({lanSync.RemoteLabel}) · 共 {lanSync.DiscoveredRooms.Count} 个房间"
-                        : "正在搜索局域网云控服务器 (:47911)...";
-                    roomBrowseStatus.color = lanSync != null && lanSync.HasServer ? PracticeStage.Cyan : PracticeStage.Amber;
-                }
+                roomBrowseStatus.text = $"加入失败：{lanSync.RoomError}";
+                roomBrowseStatus.color = Ember;
             }
-            UpdateKeypadLabel();
-
-            // Rebuild dynamic room cards on left side
-            for (int i = 0; i < dynamicRoomButtons.Count; i++)
-                if (dynamicRoomButtons[i].Body) Destroy(dynamicRoomButtons[i].Body.gameObject);
-            dynamicRoomButtons.Clear();
-
-            if (!string.IsNullOrEmpty(lanSync?.VersionNotice))
-                return;
-            if (lanSync == null || lanSync.DiscoveredRooms.Count == 0)
+            else if (!lanSync.HasRoomList)
+                roomBrowseStatus.text = "正在读取房间列表…";
+            else
             {
-                AddDynamicRoomButton(roomCardsRoot, "暂无开放房间\n请在PC云控台创建", new Vector3(-0.98f, 1.50f, 2.45f), 0.36f,
-                    PracticeStage.Amber, () => lanSync?.RequestRoomList());
-                return;
+                roomBrowseStatus.text = $"已连接 {lanSync.ServerIp}   ·   {count} 个房间"
+                    + (lastPage > 0 ? $"   ·   第 {roomPage + 1}/{lastPage + 1} 页" : "");
+                roomBrowseStatus.color = Wave;
             }
 
-            int shown = Mathf.Min(4, lanSync.DiscoveredRooms.Count);
-            for (int i = 0; i < shown; i++)
+            for (int i = 0; i < RoomsPerPage; i++)
             {
-                RoomSummaryDto r = lanSync.DiscoveredRooms[i];
-                string code = r.code;
-                float y = 2.04f - i * 0.34f;
-                string stateCn = r.state == "WAITING" ? "等待中"
-                    : r.state == "PLAYING" ? "对战中"
-                    : r.state == "PAUSED" ? "已暂停"
-                    : r.state == "COUNTDOWN" ? "倒计时" : "已结束";
-                string label = $"房间 #{r.code}  ·  {r.count}/{r.max}人\n血量{r.maxPetals} · {r.duration}秒 · {stateCn}";
-                Color tint = r.state == "WAITING" ? PracticeStage.Cyan : PracticeStage.Gold;
-                AddDynamicRoomButton(roomCardsRoot, label, new Vector3(-0.98f, y, 2.45f), 0.20f, tint,
-                    () =>
-                    {
-                        lanSync.ClearRoomError();
-                        lanSync.JoinRoom(code);
-                        ShowCallout($"正在加入房间 #{code}...", PracticeStage.Gold, 2.0f);
-                    });
+                int index = roomPage * RoomsPerPage + i;
+                SpatialButton card = dynamicRoomButtons[i];
+                card.Body.gameObject.SetActive(index < count);
+                if (index >= count)
+                    continue;
+                RoomSummaryDto room = lanSync.DiscoveredRooms[index];
+                bool available = room.state == "WAITING" && room.count < room.max;
+                string state = available ? (isDesktop ? "点击加入" : "可加入") : room.state == "WAITING" ? "已满"
+                    : room.state == "PLAYING" ? "对战中" : room.state == "PAUSED" ? "暂停中"
+                    : room.state == "COUNTDOWN" ? "倒计时" : "已结束";
+                card.Label.text = $"#{room.code}    {room.count}/{room.max} 人    {state}\n血量 {room.maxPetals} 格   ·   {room.duration} 秒";
+                card.Label.color = available ? Chalk : Grey;
             }
         }
 
@@ -1250,12 +1323,31 @@ namespace PicoArena
             BuildCrewBoard(roomWaitRoot);
         }
 
+        internal static string DesktopWaitingStatus(RoomStateDto room)
+        {
+            if (room.canStart)
+                return "等待裁判开始比赛";
+            if (ArenaProbe.IsManualAnchor(room.anchorId) && (room.courtWidth <= 0f || room.courtLength <= 0f))
+                return "等待头显完成场地标定";
+            return "等待队员上线并完成定位";
+        }
+
         private void RefreshOnlineRoomWaitUI()
         {
-            if (!roomWaitRoot || lanSync == null || lanSync.CurrentRoom == null)
+            if (!roomWaitRoot || lanSync == null || !lanSync.HasRoomOrPendingJoin)
                 return;
+
+            bool connected = lanSync.HasRoomTraffic;
+            crewChooseBlue.Body.gameObject.SetActive(connected);
+            crewChooseRed.Body.gameObject.SetActive(connected);
+            if (!connected)
+            {
+                roomWaitRules.text = "连接中断，正在重连 · 可选择离开房间";
+                roomWaitRules.color = Ember;
+                if (alignmentTarget) alignmentTarget.SetActive(false);
+                return;
+            }
             RoomStateDto r = lanSync.CurrentRoom;
-            RoomRulesDto rules = r.rules ?? new RoomRulesDto();
 
             bool hasRoomAnchor = !string.IsNullOrEmpty(r.anchorId);
             bool isManual = ArenaProbe.IsManualAnchor(r.anchorId);
@@ -1276,23 +1368,18 @@ namespace PicoArena
                 anchorStatus = $"提示：{lanSync.RoomError}";
                 rulesColor = PracticeStage.Crimson;
             }
-            else if (isLbeOrigin)
-            {
-                bool lbeReady = !isDesktop && probe.IsLbeOriginMode && probe.SharedAnchorLocated;
-                anchorStatus = isDesktop
-                    ? "大空间直连 · 等待头显加载同一份场馆地图"
-                    : lbeReady
-                        ? "大空间直连 · 已锁定系统原点 (0,0,0) · 等待开赛"
-                        : "大空间直连 · 请在 PICO 系统中启用同一份场馆地图";
-                rulesColor = lbeReady ? PracticeStage.Cyan : PracticeStage.Gold;
-            }
             else if (isDesktop)
             {
-                anchorStatus = isMarkerAnchor
-                    ? $"离线标定码 #{roomMarkerId}：已设定（免外网）· 等待 PC 云控台点击开始比赛..."
-                    : (hasRoomAnchor
-                        ? "共享场地锚点：已发布 · 等待 PC 云控台点击开始比赛..."
-                        : "离线标定码：待头显扫码或裁判指定 · 等待 PC 云控台点击开始比赛...");
+                anchorStatus = DesktopWaitingStatus(r);
+                rulesColor = r.canStart ? Wave : Lime;
+            }
+            else if (isLbeOrigin)
+            {
+                bool lbeReady = probe.IsLbeOriginMode && probe.SharedAnchorLocated;
+                anchorStatus = lbeReady
+                    ? "大空间直连 · 已锁定系统原点 (0,0,0) · 等待开赛"
+                    : "大空间直连 · 请在 PICO 系统中启用同一份场馆地图";
+                rulesColor = lbeReady ? PracticeStage.Cyan : PracticeStage.Gold;
             }
             else if (isManual)
             {
@@ -1333,7 +1420,7 @@ namespace PicoArena
                 rulesColor = PracticeStage.Gold;
             }
 
-            RefreshCrewBoard(r, anchorStatus);
+            RefreshCrewBoard(r, anchorStatus, rulesColor);
         }
 
         private void BuildSummaryPanel()
@@ -1346,7 +1433,7 @@ namespace PicoArena
             stage.TacticalPanel(summaryRoot, new Vector3(0f, 1.72f, 2.65f), new Vector3(3.2f, 1.28f, 0.06f), stage.VrAccent);
             summaryTitle = CreateWorldLabel(summaryRoot, "胜利", new Vector3(0f, 2.15f, 2.58f), 0.19f, PracticeStage.Gold);
             summaryGrade = CreateWorldLabel(summaryRoot, "综合评级 S", new Vector3(0f, 1.82f, 2.58f), 0.20f, PracticeStage.Cyan);
-            summaryBody = CreateWorldLabel(summaryRoot, "", new Vector3(0f, 1.42f, 2.58f), 0.10f, Color.white);
+            summaryBody = CreateWorldLabel(summaryRoot, "", new Vector3(0f, 1.42f, 2.58f), isDesktop ? .128f : .10f, Color.white);
             summaryOnlineNote = CreateWorldLabel(summaryRoot, "", new Vector3(0f, 1.15f, 2.58f), 0.095f, PracticeStage.Amber);
 
             summaryButtonsRoot = new GameObject("Summary Buttons").transform;
@@ -1408,20 +1495,17 @@ namespace PicoArena
             return button;
         }
 
-        private void AddDynamicRoomButton(Transform parent, string text, Vector3 pos, float radius, Color tint, Action onHit)
-        {
-            dynamicRoomButtons.Add(CreateSpatialButton(parent, text, pos, radius, tint, onHit));
-        }
-
         private SpatialButton CreateSpatialButton(Transform parent, string text, Vector3 pos, float radius, Color tint, Action onHit)
         {
             Color32 accent = tint == PracticeStage.Crimson ? Ember
                 : tint == PracticeStage.Gold ? Lime : tint == PracticeStage.Amber ? Grey : Wave;
             Color32 fill = accent.Equals(Ember) ? RDeep : accent.Equals(Grey) ? Night : BDeep;
-            float width = parent == roomCardsRoot ? 1.42f : radius * 2.15f;
+            float width = radius * 2.15f;
             if (parent == practiceSetupRoot)
                 return CreateLaneButton(parent, text, pos, Mathf.Min(.53f, radius * 3.25f),
                     radius * 1.22f, radius * .77f, accent, fill, onHit);
+            if (parent == summaryButtonsRoot && isDesktop)
+                width = Mathf.Max(.94f, width);
             return CreateLaneButton(parent, text, pos, width, radius * 1.08f, radius * .50f, accent, fill, onHit);
         }
 
@@ -1444,7 +1528,8 @@ namespace PicoArena
                 if (button.Focus.activeSelf != (focused || button.Selected))
                     button.Focus.SetActive(focused || button.Selected);
                 button.FitLabel();
-                Vector3 lifted = button.RestPosition + Vector3.back * (focused ? .052f : button.Selected ? .022f : 0f);
+                float lift = isDesktop ? .008f : .052f;
+                Vector3 lifted = button.RestPosition + Vector3.back * (focused ? lift : button.Selected ? lift * .42f : 0f);
                 button.Body.localPosition = Vector3.Lerp(button.Body.localPosition, lifted, blend);
                 var target = Vector3.one * (focused ? 1.018f : 1f);
                 button.Body.localScale = Vector3.Lerp(button.Body.localScale, target, blend);

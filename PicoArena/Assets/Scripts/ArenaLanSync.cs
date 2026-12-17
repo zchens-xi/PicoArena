@@ -82,6 +82,7 @@ namespace PicoArena
     {
         public string code = "";
         public int stateSerial;
+        public bool canStart;
         public string state = "WAITING";
         public float countdown;
         public float timeLeft;
@@ -436,6 +437,11 @@ namespace PicoArena
         private uint nextPingSeq = 1;
         private bool roomStateDirty;
         private bool roomListDirty;
+        private float lastRoomListTime = float.NegativeInfinity;
+        internal bool HasRoomList { get; private set; }
+        internal string PendingRoomCode => pendingRoomCode;
+        internal bool JoiningRoom => !string.IsNullOrEmpty(pendingRoomCode);
+        internal bool HasRoomOrPendingJoin => InRoom || JoiningRoom;
         private string incompatibleHash;
         private string displayedIncompatibleHash;
         private float incompatibleSeenAt;
@@ -444,7 +450,7 @@ namespace PicoArena
         private int pendingTeam = -1;
         private bool pendingJoinManual;
         private string pendingDirectorJoinId;
-        private float pendingDirectorJoinDeadline;
+        private float pendingJoinDeadline;
         private DirectorJoinOffer directorJoinOffer;
         private string kickedRoomCode;
         private string lastJoinedRoomCode;
@@ -588,6 +594,8 @@ namespace PicoArena
                     lastBeaconTime = float.NegativeInfinity;
                     lastAnnounceSentTime = float.NegativeInfinity;
                     lastPingSentTime = float.NegativeInfinity;
+                    InvalidateRoomList();
+                    incompatibleHash = null;
                     ResetTelemetry();
                 }
                 Debug.Log($"[PicoArena V3] Server endpoint set: {serverEndPoint} (pinned={serverPinned})");
@@ -631,6 +639,8 @@ namespace PicoArena
             DrainDiscoveryQueue(now);
             DrainGameQueues(now, monoNow);
             UpdateVersionNotice(now);
+            if (HasRoomList && now - lastRoomListTime > ServerSilenceTimeout)
+                InvalidateRoomList();
             MaybeStartHttpDiscoveryFallback(now);
 
             // Auto-expire FPV demand if server stops refreshing it (e.g., server restarted or network lost)
@@ -673,8 +683,14 @@ namespace PicoArena
                 SendJoinPacket(currentRoom.code, lastJoinedTeam >= 0 ? lastJoinedTeam : LocalTeam, manual: false);
             }
 
-            if (pendingDirectorJoinId != null && now >= pendingDirectorJoinDeadline)
-                HandleRoomState("{\"error\":\"代入房请求已超时\"}", now);
+            // Bound an explicit join, but keep retrying an interrupted match until
+            // the player leaves or the server replies.
+            if (JoiningRoom && pendingJoinManual && now >= pendingJoinDeadline)
+            {
+                string message = pendingDirectorJoinId != null ? "代入房请求已超时" : "加入超时，请检查连接后重试";
+                LeaveRoom();
+                RoomError = message;
+            }
 
             // Retry pending room join until acknowledged
             if (!string.IsNullOrEmpty(pendingRoomCode) && serverEndPoint != null)
@@ -956,8 +972,9 @@ namespace PicoArena
             }
             RoomError = "";
             pendingRoomCode = code.Trim();
+            roomListDirty = true;
             pendingDirectorJoinId = directorJoinId;
-            pendingDirectorJoinDeadline = Time.unscaledTime + 13f;
+            pendingJoinDeadline = Time.unscaledTime + 13f;
             pendingTeam = team;
             pendingJoinManual = true;
             kickedRoomCode = null;
@@ -1703,7 +1720,9 @@ namespace PicoArena
 
             if (!ArenaBuildHash.Matches(info.buildHash))
             {
-                if (!serverPinned && !InRoom)
+                // A pinned client may use a non-default discovery port. Only report
+                // the version of the requested game endpoint, never another console.
+                if (!InRoom && (!serverPinned || (host == ServerIp && info.udpPort == ServerUdpPortActual)))
                     RecordIncompatibleBuild(info.buildHash, now);
                 return;
             }
@@ -1737,9 +1756,11 @@ namespace PicoArena
             // Localhost HTTP fallback only makes sense on desktop; on PICO headsets 127.0.0.1 is the headset itself.
             if (!Application.isEditor && Application.platform == RuntimePlatform.Android)
                 return;
-            if (disposed || httpFallbackInFlight || serverPinned || InRoom)
+            if (disposed || httpFallbackInFlight || InRoom)
                 return;
-            bool needFallback = discoverySocket == null
+            bool pinned = serverPinned;
+            string host = pinned ? ServerIp : "127.0.0.1";
+            bool needFallback = (!pinned && discoverySocket == null)
                 || (serverEndPoint == null && now - startedAt >= 1.5f)
                 || (serverEndPoint != null && now - lastBeaconTime > ServerSilenceTimeout && now - lastServerPacketTime > ServerSilenceTimeout);
             if (!needFallback || now - lastHttpFallbackTime < 2.5f)
@@ -1752,7 +1773,8 @@ namespace PicoArena
             {
                 try
                 {
-                    int[] candidatePorts = basePort == DefaultHttpPort
+                    int[] candidatePorts = pinned ? new[] { basePort }
+                        : basePort == DefaultHttpPort
                         ? new[] { 8765, 8766, 8767, 8768 }
                         : new[] { basePort, 8765, 8766 };
 
@@ -1761,7 +1783,7 @@ namespace PicoArena
                     {
                         if (disposed)
                             return;
-                        ServerInfoDto info = await FetchServerInfoAsync("127.0.0.1", port).ConfigureAwait(false);
+                        ServerInfoDto info = await FetchServerInfoAsync(host, port).ConfigureAwait(false);
                         if (info == null || info.udpPort <= 0 || string.IsNullOrEmpty(info.buildHash))
                             continue;
                         candidate = info;
@@ -1773,7 +1795,7 @@ namespace PicoArena
                         lock (httpFallbackLock)
                         {
                             pendingFallbackInfo = candidate;
-                            pendingFallbackHost = "127.0.0.1";
+                            pendingFallbackHost = host;
                         }
                     }
                 }
@@ -1864,7 +1886,7 @@ namespace PicoArena
                         lastBeaconTime = now;
                     }
 
-                    ParseBeaconRooms(parts[2]);
+                    ParseBeaconRooms(parts[2], now);
                 }
                 catch
                 {
@@ -1888,7 +1910,7 @@ namespace PicoArena
                 else if (ctrl.Type == MsgRoomState)
                     HandleRoomState(ctrl.Json, now);
                 else if (ctrl.Type == MsgRoomList)
-                    HandleRoomList(ctrl.Json);
+                    HandleRoomList(ctrl.Json, now);
                 else if (ctrl.Type == MsgKicked)
                     HandleKickedPacket(ctrl.Json);
                 else if (ctrl.Type == MsgDirectorJoin && monoNow - ctrl.MonoSec <= 3.0 && CanAcceptDirectorJoin)
@@ -1976,7 +1998,7 @@ namespace PicoArena
             RemotePose = state;
         }
 
-        private void ParseBeaconRooms(string csv)
+        private void ParseBeaconRooms(string csv, float now)
         {
             tempRooms.Clear();
             if (!string.IsNullOrEmpty(csv))
@@ -2000,12 +2022,22 @@ namespace PicoArena
                     });
                 }
             }
-            ApplyDiscoveredRoomsIfChanged(tempRooms);
+            ApplyDiscoveredRoomsIfChanged(tempRooms, now);
         }
 
-        private void ApplyDiscoveredRoomsIfChanged(List<RoomSummaryDto> nextRooms)
+        private void InvalidateRoomList()
         {
-            bool changed = DiscoveredRooms.Count != nextRooms.Count;
+            DiscoveredRooms.Clear();
+            HasRoomList = false;
+            roomListDirty = true;
+        }
+
+        private void ApplyDiscoveredRoomsIfChanged(List<RoomSummaryDto> nextRooms, float now)
+        {
+            // An empty reply is distinct from an endpoint that has never responded.
+            bool changed = !HasRoomList || DiscoveredRooms.Count != nextRooms.Count;
+            HasRoomList = true;
+            lastRoomListTime = now;
             if (!changed)
             {
                 for (int i = 0; i < nextRooms.Count; i++)
@@ -2206,7 +2238,7 @@ namespace PicoArena
             roomStateDirty = true;
         }
 
-        private void HandleRoomList(string json)
+        private void HandleRoomList(string json, float now)
         {
             try
             {
@@ -2217,7 +2249,7 @@ namespace PicoArena
                 for (int i = 0; i < dto.rooms.Length; i++)
                     if (dto.rooms[i] != null && !string.IsNullOrEmpty(dto.rooms[i].code))
                         tempRooms.Add(dto.rooms[i]);
-                ApplyDiscoveredRoomsIfChanged(tempRooms);
+                ApplyDiscoveredRoomsIfChanged(tempRooms, now);
             }
             catch
             {

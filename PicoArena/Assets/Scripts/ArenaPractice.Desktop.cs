@@ -48,12 +48,39 @@ namespace PicoArena
             float height = Screen.height / scale;
             GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1));
 
-            if (!isCapturing && (flowState == FlowState.Title || flowState == FlowState.ModeSelect))
+            if (!isCapturing && IsMenuHoverState)
             {
+                // The menu itself shows the current setup, connection or final score.
+                // Keep combat metrics and the match timer out of these screens.
+                if (flowState == FlowState.PracticeSetup)
+                {
+                    Fill(new Rect(28, 26, 598, 46), Ink);
+                    Fill(new Rect(28, 26, 4, 46), PracticeStage.Cyan);
+                    Label(new Rect(46, 37, 570, 28), $"单人布阵   ·   假人 {PlacedDummyCount}/3    |    血量 {practiceDummyHp} 格    |    {PracticeDifficultyName}    |    加距 +{practiceExtraDistance} 米",
+                        text, Color.white);
+                    Fill(new Rect(28, height - 72, 598, 44), Ink);
+                    Label(new Rect(46, height - 62, 570, 26), "左键 / X 放置   ·   - / = 血量   ·   F1–F3 难度   ·   G 加距   ·   Esc 返回", text, Muted);
+                }
+                if (desktopCalloutTimer > 0f && !string.IsNullOrEmpty(desktopCalloutText))
+                {
+                    bool setup = flowState == FlowState.PracticeSetup;
+                    float left = setup ? 28f : (LayoutWidth - 598f) * .5f;
+                    float top = setup ? 76f : 4f;
+                    Fill(new Rect(left, top, 598, 40), Ink);
+                    Fill(new Rect(left, top, 4, 40), desktopCalloutColor);
+                    Label(new Rect(left + 18, top + 8, 574, 28), desktopCalloutText, text, Color.white);
+                }
                 DrawAimFeedback(LayoutWidth, height, scale);
                 GUI.matrix = originalMatrix;
                 GUI.color = originalColor;
                 return;
+            }
+
+            if (!isCapturing && !fpsMouseLocked && (flowState == FlowState.Playing || flowState == FlowState.Countdown))
+            {
+                string controls = desktopLanMode ? "左键继续操作   ·   M 离开房间" : "左键继续操作   ·   再按 Esc 返回菜单";
+                Fill(new Rect(546, height - 132, 348, 46), Ink);
+                Label(new Rect(570, height - 121, 316, 26), controls, text, PracticeStage.Cyan);
             }
 
             // Red edge vignette when hit by enemy orb
@@ -90,14 +117,12 @@ namespace PicoArena
             Fill(new Rect(32, 26, 372, 80), Ink);
             Fill(new Rect(32, 26, 372, 1), Line);
             Fill(new Rect(32, 26, 4, 80), IsOverdrive ? PracticeStage.Gold : PracticeStage.Cyan);
-            Label(new Rect(50, 34, 344, 36), selectedMode == ArenaMode.LanDuel ? "PICO ARENA" : "PICO ARENA · AERO-PRISM", heading, Color.white);
+            Label(new Rect(50, 34, 344, 36), "PICO ARENA", heading, Color.white);
             string rttTag = (lanSync != null && lanSync.RttMs > 0.1f) ? $" · {Mathf.RoundToInt(lanSync.RttMs)}ms" : "";
             string subTitle = (lanSync != null && lanSync.InRoom)
                 ? $"3v3 {lanSync.RemoteLabel} · {(lanSync.LocalTeam == 0 ? "蓝队" : "红队")}{rttTag}"
                 : parryLesson != ParryLesson.Off ? "第一次弹反 · 不限时练习"
-                : flowState == FlowState.PracticeSetup
-                    ? $"单人布阵 · 假人 {PlacedDummyCount}/3 · 血量{practiceDummyHp} · 加距+{practiceExtraDistance}米"
-                    : (pveMode ? $"单人自由训练 · 剩余{PlacedDummyCount}假人 · {PracticeDifficultyName}" : (IsOverdrive ? "双倍积分时间 ×2" : "MR 混合现实竞技场 · 3v3与单人训练"));
+                : (pveMode ? $"单人自由训练 · 剩余{PlacedDummyCount}假人 · {PracticeDifficultyName}" : (IsOverdrive ? "双倍积分时间 ×2" : "MR 混合现实竞技场 · 3v3与单人训练"));
             Color subColor = (lanSync != null && lanSync.InRoom) ? PracticeStage.Gold
                 : (pveMode ? PracticeStage.Crimson : (IsOverdrive ? PracticeStage.Gold : Muted));
             Label(new Rect(51, 75, 296, 20), subTitle, small, subColor);
@@ -141,11 +166,8 @@ namespace PicoArena
 
             Fill(new Rect(32, height - 71, 1080, 42), Ink);
             Fill(new Rect(32, height - 72, 1080, 1), Line);
-            string hint = parryLesson != ParryLesson.Off ? LessonHint : flowState == FlowState.PracticeSetup
-                ? $"WASD移动 · 右键视角 · X放假人({PlacedDummyCount}/3) · C清空 · -/=血量({practiceDummyHp}) · F1-F3难度 · G加距(+{practiceExtraDistance}m) · B开战 · Esc返回"
-                : (desktopLanMode || flowState == FlowState.Playing || flowState == FlowState.Countdown)
-                    ? $"WASD移动 · 空格跳 · Shift蹲 · 左键射击/蓄力 · 右键护盾弹反 · 1/2/3流派({BuildDisplayName}) · Q大招({Mathf.FloorToInt(ultMeter)}%) · Esc解锁"
-                    : $"点击选择模式/按钮 · 1/2/3流派({BuildDisplayName}) · L弹反入门 · P自由训练 · M联机房间 · V导播台";
+            string hint = parryLesson != ParryLesson.Off ? LessonHint + "   ·   Esc 解锁鼠标"
+                : $"WASD移动 · 空格跳 · Shift蹲 · 左键射击/蓄力 · 右键护盾弹反 · 1/2/3流派({BuildDisplayName}) · Q大招({Mathf.FloorToInt(ultMeter)}%) · Esc解锁";
             Label(new Rect(49, height - 66, 1055, 31), hint, text, Muted);
 
             string roomError = lanSync != null ? lanSync.RoomError : "";
@@ -235,7 +257,7 @@ namespace PicoArena
                 }
             }
 
-            if (HitFeedback > 0f && !Finished)
+            if (HitFeedback > 0f && !Finished && !IsMenuHoverState)
             {
                 Vector3 atHit = view.WorldToScreenPoint(stage.Root.TransformPoint(lastImpact));
                 if (atHit.z > 0f)

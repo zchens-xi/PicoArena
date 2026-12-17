@@ -169,7 +169,7 @@ namespace PicoArena
             if (selfTestActive)
                 ApplySelfTestPose();
 
-            stage.SetPracticeLaunchPadsVisible(selectedMode != ArenaMode.LanDuel);
+            stage.SetPracticeLaunchPadsVisible(selectedMode == ArenaMode.TargetDrill);
             bool ready = isDesktop || UpdateTrackingReadiness();
             if (ready != isReady)
             {
@@ -241,6 +241,12 @@ namespace PicoArena
                 {
                     if (!Application.isFocused)
                         ReleaseDesktopInputState();
+                    else if (Input.GetKeyDown(KeyCode.M))
+                    {
+                        LeaveOnlineRoomToBrowse();
+                        ShowRecoveryMessage(false);
+                        return;
+                    }
                     else if (Input.GetKeyDown(KeyCode.Escape))
                         LockFpsCursor(false);
                 }
@@ -267,7 +273,7 @@ namespace PicoArena
                 ShowCallout("双倍积分时间 ×2！", PracticeStage.Gold, 1.8f);
             }
 
-            if (!AuthoritativeCombat && shieldHp <= 0 && stageTime - shieldBrokenAt >= ShieldRechargeTime)
+            if (flowState == FlowState.Playing && !AuthoritativeCombat && shieldHp <= 0 && stageTime - shieldBrokenAt >= ShieldRechargeTime)
             {
                 shieldHp = EffectiveMaxShield;
                 ShowCallout("能量护盾已充能完毕", PracticeStage.ShieldBlue, 1.0f);
@@ -507,10 +513,16 @@ namespace PicoArena
                 EnterParryLesson();
                 return;
             }
-            if (Input.GetKeyDown(KeyCode.P))
+            if (Input.GetKeyDown(KeyCode.P) && flowState != FlowState.PracticeSetup)
+            {
                 EnterPracticePlacement();
+                return;
+            }
             if (Input.GetKeyDown(KeyCode.M))
+            {
                 ToggleDesktopLanMode();
+                return;
+            }
             if (Input.GetKeyDown(KeyCode.V) && flowState != FlowState.Playing && flowState != FlowState.Countdown)
             {
                 EnterDirectorMonitor();
@@ -528,6 +540,7 @@ namespace PicoArena
                 }
 
                 StepDesktopFpsMovement(Time.deltaTime, Input.GetMouseButton(1), 3.2f, -3.0f, 5.2f);
+                PositionPracticeSetupPanel();
                 desktopAim = Input.mousePosition;
                 bool setupAiming = view.pixelRect.Contains(desktopAim);
                 Cursor.visible = !setupAiming;
@@ -542,7 +555,8 @@ namespace PicoArena
                 else
                     ClearMenuHover();
 
-                if (setupAiming && Input.GetMouseButtonDown(0) && TriggerHoveredMenuButton())
+                bool clicked = setupAiming && Input.GetMouseButtonDown(0);
+                if (clicked && TriggerHoveredMenuButton())
                     return;
 
                 if (Input.GetKeyDown(KeyCode.Minus) || Input.GetKeyDown(KeyCode.LeftBracket))
@@ -560,7 +574,8 @@ namespace PicoArena
 
                 bool canStart = Time.unscaledTime - practiceSetupEnteredAt >= 0.45f;
                 UpdatePracticePlacement(Time.deltaTime, aimRay,
-                    Input.GetKeyDown(KeyCode.X), canStart && Input.GetKeyDown(KeyCode.B), Input.GetKeyDown(KeyCode.C));
+                    setupAiming && (clicked || Input.GetKeyDown(KeyCode.X)),
+                    canStart && Input.GetKeyDown(KeyCode.B), Input.GetKeyDown(KeyCode.C));
                 return;
             }
 
@@ -569,9 +584,11 @@ namespace PicoArena
                 ClearMenuHover();
                 if (Input.GetKeyDown(KeyCode.Escape))
                 {
-                    LockFpsCursor(false);
-                    charging = false;
-                    chargeElapsed = 0f;
+                    if (fpsMouseLocked)
+                        ReleaseDesktopInputState();
+                    else
+                        EnterModeSelect();
+                    return;
                 }
                 else if (!fpsMouseLocked && Input.GetMouseButtonDown(0) && view.pixelRect.Contains(Input.mousePosition))
                 {
@@ -623,18 +640,36 @@ namespace PicoArena
                 LockFpsCursor(false);
 
             desktopAim = Input.mousePosition;
-            if (Input.GetKeyDown(KeyCode.Escape) && (flowState == FlowState.OnlineRoomBrowse || flowState == FlowState.OnlineRoomWait))
+            if (Input.GetKeyDown(KeyCode.Escape))
             {
-                EnterModeSelect();
+                if (flowState == FlowState.OnlineRoomWait || (flowState == FlowState.Summary && selectedMode == ArenaMode.LanDuel))
+                    LeaveOnlineRoomToBrowse();
+                else if (flowState == FlowState.OnlineRoomBrowse || flowState == FlowState.Summary)
+                    EnterModeSelect();
+                else if (flowState == FlowState.ModeSelect)
+                    EnterTitle();
                 return;
             }
+            if (flowState == FlowState.OnlineRoomBrowse)
+                ReadRoomKeyboard();
             bool aiming = view.pixelRect.Contains(desktopAim);
-            Cursor.visible = !aiming || Finished;
+            Cursor.visible = !aiming;
 
             if (IsShootableMenuState && aiming)
                 UpdateMenuHover(view.ScreenPointToRay(desktopAim));
             else
                 ClearMenuHover();
+
+            // Don't turn a missed digit or a click in the margins into a delayed
+            // projectile that could activate a different room after a refresh.
+            if (flowState == FlowState.OnlineRoomBrowse || flowState == FlowState.OnlineRoomWait)
+            {
+                charging = false;
+                chargeElapsed = 0f;
+                if (aiming && Input.GetMouseButtonDown(0))
+                    TriggerHoveredMenuButton();
+                return;
+            }
 
             // Left mouse: tap = shoot / instant click hovered UI panel
             if (aiming && IsShootableMenuState)
