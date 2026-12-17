@@ -3907,6 +3907,9 @@ class TestArenaServerV2(unittest.TestCase):
 
     # 58. A rejected cast request surfaces the headset's own reason instead of retrying silently
     def test_pico4_systemcast_consent_rejection_is_reported_and_rate_limited(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg not installed")
         calls: List[str] = []
 
         class BusyHeadset(BaseHTTPRequestHandler):
