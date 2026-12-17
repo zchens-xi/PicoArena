@@ -138,6 +138,7 @@ namespace PicoArena
             // Once confirmed, even an unavailable or moved SDK anchor must not
             // replace the live court. Pending saves still run for future launches.
             if (HasSessionCourt && !manualSaveNeeded) return;
+            if (HasManualDraft) return;
             if (!manualRecordRead) ReadManualRecord();
             // Avoid a JNI permission call on every render frame.
             if (now < manualCheckAt) return;

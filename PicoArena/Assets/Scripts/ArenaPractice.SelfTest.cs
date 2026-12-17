@@ -314,6 +314,10 @@ namespace PicoArena
                 "manual-floor-height-recorded", probe.SharedAnchorStatus);
             SelfTestCheck(!probe.SharedAnchorLocated && probe.ManualCornerCount == 0, "manual-survey-reset");
 
+            probe.SuspendManualTracking();
+            yield return null;
+            SelfTestCheck(probe.SharedAnchorStatus.Contains("1/4"), "manual-resume-floor", probe.SharedAnchorStatus);
+
             // Horizontal ray must be rejected before a corner is placed.
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(0f, 1.2f, 5f));
             yield return SelfTestPressA();
@@ -333,12 +337,12 @@ namespace PicoArena
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 1, "manual-blue-left-replaced", $"count={probe.ManualCornerCount}");
 
-            // Room width is known (4 m): aiming at 3 m still locks the blue edge to 4 m.
+            // A prior width of 4 m must not override a 3 m measurement.
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(1f, 0f, 0f));
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          Mathf.Abs(probe.ManualCornerAt(1).x - 2f) < .05f,
-                "manual-corner-blue-right-locks-room-width",
+                          Mathf.Abs(probe.ManualCornerAt(1).x - 1f) < .05f,
+                "manual-corner-blue-right-uses-hit",
                 $"count={probe.ManualCornerCount} x={probe.ManualCornerAt(1).x:F2} status={probe.SharedAnchorStatus}");
 
             yield return SelfTestPressB();
@@ -348,31 +352,39 @@ namespace PicoArena
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f));
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 2, "manual-blue-right-replaced", $"count={probe.ManualCornerCount}");
+            probe.SuspendManualTracking();
+            yield return null;
+            SelfTestCheck(probe.ManualCornerCount == 2 && probe.SharedAnchorStatus.Contains("3/4"),
+                "manual-resume-two-hits", probe.SharedAnchorStatus);
 
-            // Red-right must not snap when the ray is far from the guided target.
-            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 3f));
+            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2.2f, 0f, 4f));
             yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 2 && !probe.ManualAwaitingConfirmation &&
-                          (probe.SharedAnchorStatus ?? "").Contains("黄色红右目标点附近"),
-                "manual-red-right-rejects-far-aim", probe.SharedAnchorStatus);
-
-            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f));
-            yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 4 && probe.ManualAwaitingConfirmation,
-                "manual-red-right-snap-and-auto-red-left",
-                $"count={probe.ManualCornerCount} awaiting={probe.ManualAwaitingConfirmation} status={probe.SharedAnchorStatus}");
-            yield return SelfTestCapture("pico-selftest-manual-survey.png");
-
+            SelfTestCheck(probe.ManualCornerCount == 3 && !probe.ManualAwaitingConfirmation &&
+                          Vector3.Distance(probe.ManualCornerAt(2), new Vector3(2.2f, 0f, 4f)) < .02f,
+                "manual-red-right-uses-hit", probe.SharedAnchorStatus);
             yield return SelfTestPressB();
-            SelfTestCheck(probe.ManualCornerCount == 2 && !probe.ManualAwaitingConfirmation,
-                "manual-b-undo-red-right", $"count={probe.ManualCornerCount} awaiting={probe.ManualAwaitingConfirmation}");
-
+            SelfTestCheck(probe.ManualCornerCount == 2, "manual-b-undo-red-right");
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f));
             yield return SelfTestPressA();
+            SelfTestCheck(probe.ManualCornerCount == 3 && !probe.ManualAwaitingConfirmation,
+                "manual-needs-red-left", probe.SharedAnchorStatus);
+            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(-2f, 0f, 6f));
+            yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 4 && probe.ManualAwaitingConfirmation,
-                "manual-red-right-replace", $"count={probe.ManualCornerCount}");
+                "manual-fourth-hit", probe.SharedAnchorStatus);
+            probe.SuspendManualTracking();
+            yield return null;
+            SelfTestCheck(probe.ManualAwaitingConfirmation && !probe.SharedAnchorLocated &&
+                          probe.SharedAnchorStatus.Contains("A 确认"), "manual-resume-before-confirm", probe.SharedAnchorStatus);
+            yield return SelfTestCapture("pico-selftest-manual-survey.png");
+            yield return SelfTestPressB();
+            SelfTestCheck(probe.ManualCornerCount == 3 && !probe.ManualAwaitingConfirmation,
+                "manual-b-undo-red-left", probe.SharedAnchorStatus);
+            yield return SelfTestPressA();
+            SelfTestCheck(probe.ManualCornerCount == 4 && probe.ManualAwaitingConfirmation,
+                "manual-red-left-replace", probe.SharedAnchorStatus);
 
-            // Grip-drag corner 0 on the floor; expected 4x6 size must remain locked.
+            // A horizontal drag moves just the selected sample and changes the fit.
             Vector3 cornerBeforeDrag = probe.ManualCornerAt(0);
             Vector3 dragHand = cornerBeforeDrag + new Vector3(0f, 1.2f, -1f);
             SelfTestSetControllerAim(dragHand, cornerBeforeDrag);
@@ -392,15 +404,21 @@ namespace PicoArena
             Vector2 draggedSize = probe.MeasureManualRectangle();
             SelfTestCheck(probe.ManualAwaitingConfirmation &&
                           Vector3.Distance(cornerBeforeDrag, cornerAfterDrag) > 0.05f &&
-                          (probe.SharedAnchorStatus ?? "").Contains("已调整矩形"),
+                          (probe.SharedAnchorStatus ?? "").Contains("实测"),
                 "manual-grip-drag-corner", $"moved={Vector3.Distance(cornerBeforeDrag, cornerAfterDrag):F2} status={probe.SharedAnchorStatus}");
-            SelfTestCheck(Mathf.Abs(draggedSize.x - 4f) < .05f && Mathf.Abs(draggedSize.y - 6f) < .05f,
-                "manual-grip-drag-keeps-expected-size", $"size={draggedSize.x:F2}x{draggedSize.y:F2}");
+            SelfTestCheck(Mathf.Abs(draggedSize.x - 3.825f) < .02f && Mathf.Abs(draggedSize.y - 6f) < .05f,
+                "manual-grip-drag-changes-fit", $"size={draggedSize.x:F2}x{draggedSize.y:F2}");
 
             yield return SelfTestPressA();
             Vector2 measured = probe.MeasuredCourtSize;
-            SelfTestCheck(probe.SharedAnchorLocated && Mathf.Abs(measured.x - 4f) < .02f && Mathf.Abs(measured.y - 6f) < .02f,
+            SelfTestCheck(probe.SharedAnchorLocated && Vector2.Distance(measured, draggedSize) < .01f,
                 "manual-a-confirm-court", $"located={probe.SharedAnchorLocated} size={measured.x:F2}x{measured.y:F2}");
+
+            string priorSample = probe.ManualCourtSampleId;
+            probe.SuspendManualTracking();
+            yield return null;
+            SelfTestCheck(probe.RoomAlignmentSettled && !string.IsNullOrEmpty(priorSample) &&
+                priorSample == probe.ManualCourtSampleId, "manual-resume-confirmed");
 
             // After confirmation the arena root locks to the physical court; UI must still follow view.
             foreach (float yaw in new[] { 0f, 45f, -60f })
@@ -423,8 +441,7 @@ namespace PicoArena
             SelfTestCheck(!probe.SharedAnchorLocated && probe.ManualCornerCount == 0,
                 "manual-a-after-save-restarts-survey", $"located={probe.SharedAnchorLocated} count={probe.ManualCornerCount}");
 
-            // Free measurement without an expected room size: reject narrow/too-short/lateral
-            // placements, then snap a 4 x 5 m rectangle.
+            // Reject duplicate and unreachable hits, then measure a 4 x 5 m court.
             probe.ExpectedManualCourtSize = Vector2.zero;
             SelfTestSetControllerAim(new Vector3(0f, 0.04f, 0f), new Vector3(0f, 0f, 1f));
             yield return null;
@@ -438,27 +455,23 @@ namespace PicoArena
                 "manual-rejects-too-narrow-blue-edge", probe.SharedAnchorStatus);
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f));
             yield return SelfTestPressA();
-            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 2f));
             yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          (probe.SharedAnchorStatus ?? "").Contains("红方长度不足 3 米"),
-                "manual-rejects-short-red-length", probe.SharedAnchorStatus);
+            SelfTestCheck(probe.ManualCornerCount == 2 && probe.SharedAnchorStatus.Contains("重合"),
+                "manual-rejects-duplicate", probe.SharedAnchorStatus);
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 25f));
             yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          (probe.SharedAnchorStatus ?? "").Contains("请向下指向红右角"),
+            SelfTestCheck(probe.ManualCornerCount == 2 && probe.SharedAnchorStatus.Contains("请向下指向红右角"),
                 "manual-rejects-far-ray", probe.SharedAnchorStatus);
-            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(3f, 0f, 6f));
-            yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          (probe.SharedAnchorStatus ?? "").Contains("靠近黄色直角引导线"),
-                "manual-rejects-off-guide-lateral", probe.SharedAnchorStatus);
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 5f));
+            yield return SelfTestPressA();
+            SelfTestCheck(probe.ManualCornerCount == 3 && !probe.ManualAwaitingConfirmation,
+                "manual-free-measure-awaits-last-point", probe.SharedAnchorStatus);
+            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(-2f, 0f, 5f));
             yield return SelfTestPressA();
             Vector2 freeSize = probe.MeasureManualRectangle();
             SelfTestCheck(probe.ManualCornerCount == 4 && probe.ManualAwaitingConfirmation &&
                           Mathf.Abs(freeSize.x - 4f) < .05f && Mathf.Abs(freeSize.y - 5f) < .05f,
-                "manual-free-measure-red-right-snaps", $"count={probe.ManualCornerCount} size={freeSize.x:F2}x{freeSize.y:F2}");
+                "manual-free-measure-four-points", $"count={probe.ManualCornerCount} size={freeSize.x:F2}x{freeSize.y:F2}");
 
             // 4) Empty-anchor online waiting room: holding A must not surface the legacy prompt.
             probe.SetRoomAnchor("");
@@ -614,6 +627,8 @@ namespace PicoArena
                     SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f));
                     yield return SelfTestPressA();
                     SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f));
+                    yield return SelfTestPressA();
+                    SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(-2f, 0f, 6f));
                     yield return SelfTestPressA();
                     yield return SelfTestPressA();
                     SelfTestCheck(probe.SharedAnchorLocated && probe.ManualCornerCount == 4,

@@ -2,101 +2,77 @@ using UnityEngine;
 
 namespace PicoArena
 {
-    // Four-corner survey state machine. This file is intentionally outside the
-    // Android-only guard so EditMode tests can cover corner placement, snapping,
-    // undo and confirmation without a headset.
     public sealed partial class ArenaProbe
     {
+        private string NextCornerPrompt =>
+            $"指向{ManualCornerNames[manualCornerCount]}角（{manualCornerCount + 1}/4），短按 A 记录，B 撤回";
+
+        internal void RecordManualFloor(float height)
+        {
+            manualFloorHeight = height;
+            manualDraftAnchor = currentRoomAnchor;
+            RefreshDraftPrompt();
+        }
+
+        private void RefreshDraftPrompt()
+        {
+            SharedAnchorStatus = manualAwaitingConfirmation ? SurveySummary()
+                : manualCornerCount == 0 ? "地面高度已记录 · 站在蓝方朝向红方，指向蓝左角（1/4），A 记录，B 重测地面"
+                : $"已保留 {manualCornerCount} 个角 · {NextCornerPrompt}";
+        }
+
         internal void PlaceManualCorner(Ray ray)
         {
-            if (!manualFloorHeight.HasValue)
+            if (!manualFloorHeight.HasValue || manualCornerCount >= 4 || SharedAnchorLocated)
                 return;
 
             var floor = new Plane(Vector3.up, Vector3.up * manualFloorHeight.Value);
-            if (ray.direction.y >= -0.1f || !floor.Raycast(ray, out float distance) || distance > 12f)
+            if (ray.direction.y >= -.1f || !floor.Raycast(ray, out float distance) || distance > 12f)
             {
-                SharedAnchorStatus = $"请向下指向{ManualCornerNames[Mathf.Min(manualCornerCount, 2)]}角（{Mathf.Min(manualCornerCount + 1, 3)}/3），再短按右手 A";
+                SharedAnchorStatus = "请向下" + NextCornerPrompt;
                 return;
             }
 
-            Vector3 placed = ray.GetPoint(distance);
-            if (manualCornerCount == 0)
-            {
-                manualCorners[0] = placed;
-                manualCornerCount = 1;
-                SharedAnchorStatus = "指向蓝右角（2/3），短按右手 A 放置，B 撤回";
-                return;
-            }
-
+            // Every press records the actual floor hit. The room dimensions are only
+            // a reference for multiplayer validation, never a constraint on the ray.
+            Vector3 hit = ray.GetPoint(distance);
+            hit.y = manualFloorHeight.Value;
             if (manualCornerCount == 1)
             {
-                Vector3 blueLeft = manualCorners[0];
-                Vector3 side = Vector3.ProjectOnPlane(placed - blueLeft, Vector3.up);
-                float width = side.magnitude;
-                if (float.IsNaN(width) || float.IsInfinity(width) || width < .25f)
+                float width = Vector3.Distance(hit, manualCorners[0]);
+                if (width < 2f || width > 20f)
                 {
-                    SharedAnchorStatus = "请向右指向蓝右角所在的真实地面，再短按右手 A";
+                    SharedAnchorStatus = "蓝左到蓝右的距离需在 2~20 米，请重新指向蓝右角";
                     return;
                 }
-                if (HasExpectedManualCourtSize)
+            }
+            for (int i = 0; i < manualCornerCount; i++)
+            {
+                if ((hit - manualCorners[i]).sqrMagnitude < .01f)
                 {
-                    placed = blueLeft + side / width * ExpectedManualCourtSize.x;
-                    placed.y = blueLeft.y;
+                    SharedAnchorStatus = $"与{ManualCornerNames[i]}角重合 · {NextCornerPrompt}";
+                    return;
                 }
-                else
-                {
-                    if (width < 2f || width > 20f)
-                    {
-                        SharedAnchorStatus = "蓝左到蓝右的距离需在 2~20 米，请重新指向蓝右角";
-                        return;
-                    }
-                    placed.y = blueLeft.y;
-                }
-                manualCorners[1] = placed;
-                manualCornerCount = 2;
-                SharedAnchorStatus = HasExpectedManualCourtSize
-                    ? $"蓝边已按房间宽度 {ExpectedManualCourtSize.x:F2} 米锁定 · 指向红右角（3/3），靠近黄色引导线自动吸附，B 撤回蓝右"
-                    : "指向红右角（3/3）· 靠近黄色直角引导线会自动吸附，短按右手 A，B 撤回蓝右";
-                return;
             }
 
+            manualCorners[manualCornerCount++] = hit;
+            manualAwaitingConfirmation = manualCornerCount == 4;
+            Debug.Log($"[PicoArena] Manual survey {manualCornerCount}/4, waitingForConfirmation={manualAwaitingConfirmation}.");
+            SharedAnchorStatus = manualAwaitingConfirmation ? SurveySummary() : NextCornerPrompt;
             if (manualCornerCount == 2)
-            {
-                if (!ArenaSpace.TryGuideRedRight(manualCorners[0], manualCorners[1],
-                        placed, ExpectedManualCourtSize.y, manualFloorHeight.Value,
-                        out _, out _, out bool hasTarget, out bool snapped,
-                        out float guideLateral, out float guideAlong, out Vector3 snappedPoint))
-                {
-                    SharedAnchorStatus = "蓝边方向异常 · 请按 A 重新测量";
-                    return;
-                }
-                if (!snapped)
-                {
-                    if (hasTarget)
-                        SharedAnchorStatus = "请把射线移到黄色红右目标点附近，靠近自动吸附后再按 A";
-                    else if (guideAlong < 3f)
-                        SharedAnchorStatus = "红方长度不足 3 米 · 请沿黄色引导线继续向红方移动";
-                    else if (guideAlong > 20f)
-                        SharedAnchorStatus = "红方长度超过 20 米 · 请朝红方近处重新指向";
-                    else if (Mathf.Abs(guideLateral) > ArenaSpace.CornerSnapDistance)
-                        SharedAnchorStatus = "请把射线靠近黄色直角引导线，靠近自动吸附后再按 A";
-                    else
-                        SharedAnchorStatus = "请重新指向红右角，靠近黄色引导线后再按 A";
-                    return;
-                }
-                manualCorners[2] = snappedPoint;
-                if (!ArenaSpace.TryCompleteCorner(manualCorners, 3, 3, out Vector3 redLeft))
-                {
-                    SharedAnchorStatus = "红右角落点异常 · 请重新指向红右角";
-                    return;
-                }
-                manualCorners[3] = redLeft;
-                manualCornerCount = 4;
-                manualAwaitingConfirmation = true;
-                Vector2 size = MeasureManualRectangle();
-                SharedAnchorStatus = $"已自动补全红左角 · {size.x:F2} × {size.y:F2} 米 · A 确认，B 撤回红右，握键拖动可微调";
-                Debug.Log($"[PicoArena] Manual three-corner survey complete: {size.x:F2} x {size.y:F2} m, awaiting confirmation.");
-            }
+                SharedAnchorStatus = $"蓝边 {Vector3.Distance(manualCorners[0], hit):F2} 米 · " + NextCornerPrompt;
+            if (manualCornerCount == 3)
+                SharedAnchorStatus = $"右边 {Vector3.Distance(manualCorners[1], hit):F2} 米 · " + NextCornerPrompt;
+        }
+
+        private string SurveySummary()
+        {
+            if (!ArenaSpace.TryFitCourt(manualCorners, out _, out var size, out float error))
+                return "请核对四角顺序、宽 2–20 米、长 3–20 米 · 握键调整或 B 撤回";
+            string action = error > ArenaSpace.CourtSizeTolerance
+                ? "偏差过大，握键调整或 B 撤回"
+                : "A 确认，B 撤回红左，握键调角";
+            return $"实测 {size.x:F2} × {size.y:F2} 米 · 最大偏差 {error * 100:F0} 厘米 · {action}";
         }
 
         internal bool TryUndoManualCorner()
@@ -106,68 +82,38 @@ namespace PicoArena
                 SharedAnchorStatus = "场地已保存 · 短按右手 A 重新测量";
                 return false;
             }
-            if (manualAwaitingConfirmation)
-            {
-                manualAwaitingConfirmation = false;
-                manualCornerCount = 2;
-                SharedAnchorStatus = "已撤回红右角 · 重新指向红右角（3/3），短按 A 放置，B 撤回蓝右";
-                return true;
-            }
             if (manualCornerCount == 0)
             {
-                SharedAnchorStatus = "还没有可撤回的角点 · 指向蓝左角（1/3），短按 A 放置";
-                return false;
+                bool hadFloor = manualFloorHeight.HasValue;
+                ResetManualCapture();
+                SharedAnchorStatus = ManualFloorPrompt;
+                return hadFloor;
             }
+            manualAwaitingConfirmation = false;
             manualCornerCount--;
-            SharedAnchorStatus = manualCornerCount == 1
-                ? "已撤回蓝右角 · 重新指向蓝右角（2/3），短按 A 放置，B 撤回蓝左"
-                : "已撤回蓝左角 · 重新指向蓝左角（1/3），短按 A 放置";
+            SharedAnchorStatus = $"已撤回{ManualCornerNames[manualCornerCount]}角 · {NextCornerPrompt}";
             return true;
         }
 
-        internal bool HasExpectedManualCourtSize =>
-            ExpectedManualCourtSize.x >= 2f && ExpectedManualCourtSize.x <= 20f &&
-            ExpectedManualCourtSize.y >= 3f && ExpectedManualCourtSize.y <= 20f;
-
-        internal Vector2 MeasureManualRectangle()
-        {
-            Vector3 blue = (manualCorners[0] + manualCorners[1]) * .5f;
-            Vector3 red = (manualCorners[2] + manualCorners[3]) * .5f;
-            Vector3 forward = Vector3.ProjectOnPlane(red - blue, Vector3.up);
-            float length = forward.magnitude;
-            if (length < .0001f)
-                return Vector2.zero;
-            forward /= length;
-            Vector3 right = Vector3.Cross(Vector3.up, forward);
-            float width = Mathf.Abs(Vector3.Dot((manualCorners[1] - manualCorners[0] + manualCorners[2] - manualCorners[3]) * .5f, right));
-            return new Vector2(width, length);
-        }
+        internal Vector2 MeasureManualRectangle() =>
+            manualCornerCount == 4 && ArenaSpace.TryFitCourt(manualCorners, out _, out var size, out _)
+                ? size : Vector2.zero;
 
         internal void ConfirmManualCourt()
         {
-            if (!ArenaSpace.TryFitCourtGeometry(manualCorners, out var court, out Vector2 size))
+            if (!manualAwaitingConfirmation || manualCornerCount != 4) return;
+            if (!ArenaSpace.TryFitCourt(manualCorners, out var court, out Vector2 size))
             {
-                SharedAnchorStatus = "角点位置异常 · 请握键拖动角点调整，或按 A 重新测量";
+                SharedAnchorStatus = SurveySummary();
+                Debug.LogWarning("[PicoArena] Manual survey still awaiting correction: " + SharedAnchorStatus);
                 return;
             }
-            if (HasExpectedManualCourtSize)
-            {
-                size = ExpectedManualCourtSize;
-                ArenaSpace.FillCourtCorners(court, size, manualCorners);
-            }
-            manualAwaitingConfirmation = false;
             SaveManualCourt(court, size);
             NotifyDomainAligned();
             Debug.Log($"[PicoArena] Four-corner court aligned: {size.x:F2} x {size.y:F2} m.");
         }
 
         internal void ResetManualSurveyStateForTests() => ResetManualCapture();
-
-        internal void SetManualFloorHeightForTests(float floorHeight)
-        {
-            manualFloorHeight = floorHeight;
-        }
-
         internal int ManualCornerCount => manualCornerCount;
         internal bool ManualAwaitingConfirmation => manualAwaitingConfirmation;
         internal Vector3 ManualCornerAt(int index) => manualCorners[index];

@@ -1955,17 +1955,26 @@ class ArenaRoom:
             and abs(position[2] - COURT_MID_Z) <= self.court_size[1] / 2
         )
 
-    def accept_court_measurement(self, body: Dict[str, Any]) -> bool:
+    def accept_court_measurement(self, body: Dict[str, Any], *, allow_resize: bool = False) -> bool:
         width, length = body.get("courtWidth"), body.get("courtLength")
         if type(width) not in (float, int) or type(length) not in (float, int):
             return False
         if not (2.0 <= width <= 20.0 and 3.0 <= length <= 20.0):
             return False
-        if self.court_size is None:
+        # A deliberate solo re-survey may replace a persisted size. Compare the
+        # previous dimensions so delayed tracking packets cannot undo a newer edit.
+        old = body.get("replaceCourt")
+        resize = (allow_resize and self.state == STATE_WAITING and self.court_size is not None
+                  and isinstance(old, list) and len(old) == 2
+                  and all(type(v) in (int, float) and abs(v - ref) <= .00051
+                          for v, ref in zip(old, self.court_size))
+                  and (width, length) != self.court_size
+                  and sum(p.device == "PICO" and not p.is_bot for p in self.players.values()) == 1)
+        if self.court_size is None or resize:
             if self.state != STATE_WAITING:
                 return False
             self.court_size = (width, length)
-            self.push_event(f"四角场地尺寸已锁定：{width:.2f} × {length:.2f} 米", "info")
+            self.push_event(f"四角实测场地尺寸已更新为 {width:.2f} × {length:.2f} 米", "info")
         return all(abs(value - reference) <= COURT_SIZE_TOLERANCE + 1e-6
                    for value, reference in zip((width, length), self.court_size))
 
@@ -4403,7 +4412,7 @@ class ArenaServer:
                 if player.headset_worn is False:
                     player.tracking = False
             player.anchor_id = anchor_id
-            court_was_set = room.court_size is not None
+            previous_court = room.court_size
             restored_offset = False
             if room.anchor_id.startswith("manual:") and player.device == "PICO":
                 sample = body.get("courtSampleId")
@@ -4418,7 +4427,8 @@ class ArenaServer:
                 revision = body.get("offsetRevision", 0)
                 player.tracking = (player.tracking and anchor_id == room.anchor_id
                                    and type(revision) is int and revision == player.calibration_revision
-                                   and room.accept_court_measurement(body))
+                                   and room.accept_court_measurement(body, allow_resize=bool(
+                                       valid_sample and sample != player.court_sample_id and not player.is_bot)))
                 if anchor_id == room.anchor_id and sample == "":
                     player.court_sample_id = ""
                 elif player.tracking and valid_sample:
@@ -4426,7 +4436,7 @@ class ArenaServer:
                     if player.calibration_revision and sample not in room.sample_offsets:
                         room.sample_offsets[sample] = room.manual_offsets[player.client_id]
                         self._save_court(room)
-                if not court_was_set and room.court_size is not None:
+                if previous_court != room.court_size:
                     self._save_court(room)
 
             published = False
@@ -4453,7 +4463,7 @@ class ArenaServer:
                     room.push_event("场地锚点已发布，等待头显定位", "info")
                 published = True
 
-            if published or restored_offset or court_was_set != (room.court_size is not None) or player.is_located(room.anchor_id, now) != prev_located:
+            if published or restored_offset or previous_court != room.court_size or player.is_located(room.anchor_id, now) != prev_located:
                 outbox.extend(self._collect_room_state_packets(room))
         self._dispatch_udp(outbox)
 
@@ -6488,7 +6498,7 @@ class ArenaServer:
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
                                         elif norm_anchor.startswith("manual:"):
-                                            room.push_event("裁判启用手柄场地校准 · 请依次确认蓝左、蓝右、红右，红左角自动补全", "info")
+                                            room.push_event("裁判启用手柄场地校准 · 请依次确认蓝左、蓝右、红右、红左四角", "info")
                                         elif norm_anchor.startswith("marker:"):
                                             room.push_event(f"裁判设定离线标定码 #{norm_anchor.split(':', 1)[1]}（免外网）", "info")
                                         elif norm_anchor:

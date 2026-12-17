@@ -49,75 +49,20 @@ namespace PicoArena.Tests.EditMode
             Assert.IsFalse(ArenaSpace.TryFitCourt(corners, out _, out _));
         }
 
-        [Test]
-        public void CornerCompletionDerivesTheRedLeftCorner()
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        public void EachPhysicalCornerChangesTheCourtFit(int corner)
         {
-            var corners = new[]
-            {
-                new Vector3(-2f, 1.2f, -3f),
-                new Vector3(2f, 1.2f, -3f),
-                new Vector3(2f, 1.2f, 3f),
-                Vector3.zero
-            };
-            Assert.IsTrue(ArenaSpace.TryCompleteCorner(corners, 3, 3, out Vector3 redLeft));
-            Assert.That(Vector3.Distance(redLeft, new Vector3(-2f, 1.2f, 3f)), Is.LessThan(0.0001f));
-            corners[3] = redLeft;
-            Assert.IsTrue(ArenaSpace.TryCompleteCorner(corners, 4, 2, out Vector3 redRight));
-            Assert.That(Vector3.Distance(redRight, corners[2]), Is.LessThan(0.0001f));
-        }
-
-        [Test]
-        public void RedRightGuideSnapsToPerpendicularLine()
-        {
-            Vector3 blueLeft = new Vector3(0f, 1.2f, 0f);
-            Vector3 blueRight = new Vector3(4f, 1.2f, 0f);
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(blueLeft, blueRight,
-                new Vector3(4.3f, 1.2f, 6f), 0f, 1.2f,
-                out _, out _, out bool hasTarget, out bool snapped,
-                out float lateral, out float along, out Vector3 snappedPoint));
-            Assert.IsFalse(hasTarget);
-            Assert.IsTrue(snapped);
-            Assert.That(lateral, Is.EqualTo(.3f).Within(.001f));
-            Assert.That(along, Is.EqualTo(6f).Within(.001f));
-            Assert.That(Vector3.Distance(snappedPoint, new Vector3(4f, 1.2f, 6f)), Is.LessThan(.0001f));
-
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(blueLeft, blueRight,
-                new Vector3(4f, 1.2f, 6f), 0f, 1.2f,
-                out _, out _, out _, out bool behindSnapped, out _, out float behindAlong, out _));
-            Assert.That(behindAlong, Is.EqualTo(6f).Within(.001f));
-            Assert.IsTrue(behindSnapped);
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(new Vector3(0f, 1.2f, 6f), new Vector3(4f, 1.2f, 6f),
-                new Vector3(4f, 1.2f, 0f), 0f, 1.2f,
-                out _, out _, out _, out _, out _, out float reverseAlong, out _));
-            Assert.That(reverseAlong, Is.EqualTo(-6f).Within(.001f));
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(blueLeft, blueRight,
-                new Vector3(5f, 1.2f, 6f), 0f, 1.2f,
-                out _, out _, out _, out bool farSnapped, out _, out _, out _));
-            Assert.IsFalse(farSnapped);
-        }
-
-        [Test]
-        public void KnownRoomLengthShowsAndSnapsTheExactRedRightTarget()
-        {
-            Vector3 blueLeft = new Vector3(0f, 1.2f, 0f);
-            Vector3 blueRight = new Vector3(4f, 1.2f, 0f);
-            Vector3 target = new Vector3(4f, 1.2f, 6f);
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(blueLeft, blueRight,
-                target + new Vector3(.25f, 0f, -.15f), 6f, 1.2f,
-                out Vector3 guideEnd, out Vector3 guideTarget, out bool hasTarget, out bool snapped,
-                out _, out _, out Vector3 snappedPoint));
-            Assert.IsTrue(hasTarget);
-            Assert.IsTrue(snapped);
-            Assert.That(Vector3.Distance(guideEnd, target), Is.LessThan(.0001f));
-            Assert.That(Vector3.Distance(guideTarget, target), Is.LessThan(.0001f));
-            Assert.That(Vector3.Distance(snappedPoint, target), Is.LessThan(.0001f));
-
-            Assert.IsTrue(ArenaSpace.TryGuideRedRight(blueLeft, blueRight,
-                target + new Vector3(1f, 0f, 0f), 6f, 1.2f,
-                out _, out _, out bool stillHasTarget, out bool farSnapped,
-                out _, out _, out _));
-            Assert.IsTrue(stillHasTarget);
-            Assert.IsFalse(farSnapped);
+            var corners = new Vector3[4];
+            ArenaSpace.FillCourtCorners(Pose.identity, new Vector2(4, 6), corners);
+            corners[corner] += new Vector3(.2f, 0, .18f);
+            Assert.IsTrue(ArenaSpace.TryFitCourt(corners, out var pose, out var measured));
+            Assert.Greater(Mathf.Abs(measured.x - 4), .08f);
+            Assert.Greater(Mathf.Abs(measured.y - 6), .08f);
+            Assert.Greater(pose.position.magnitude, .02f);
+            Assert.Greater(Quaternion.Angle(Quaternion.identity, pose.rotation), .05f);
         }
 
         [Test]
@@ -522,7 +467,7 @@ namespace PicoArena.Tests.EditMode
         }
 
         [Test]
-        public void ManualCourtSurvey_PlacesSnapsUndoesAndConfirmsExpectedSize()
+        public void ManualCourtSurvey_RequiresFourRealHitsAndIgnoresPersistedSize()
         {
             var root = new GameObject("Manual survey state test");
             try
@@ -533,33 +478,42 @@ namespace PicoArena.Tests.EditMode
                 serialized.ApplyModifiedPropertiesWithoutUndo();
 
                 probe.ResetManualSurveyStateForTests();
-                probe.ExpectedManualCourtSize = new Vector2(4f, 6f);
+                probe.SetRoomAnchor("manual:four-real");
+                probe.ExpectedManualCourtSize = new Vector2(2.181f, 3.03f);
                 probe.SetManualFloorHeightForTests(0f);
-
-                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(-2f, 0f, 0f)));
-                Assert.AreEqual(1, probe.ManualCornerCount);
-                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f)));
-                Assert.AreEqual(2, probe.ManualCornerCount);
-                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f)));
-                Assert.AreEqual(4, probe.ManualCornerCount);
-                Assert.IsTrue(probe.ManualAwaitingConfirmation);
-                Vector2 measuredBeforeConfirm = probe.MeasureManualRectangle();
-                Assert.That(measuredBeforeConfirm.x, Is.EqualTo(4f).Within(1e-3f));
-                Assert.That(measuredBeforeConfirm.y, Is.EqualTo(6f).Within(1e-3f));
-
-                Assert.IsTrue(probe.TryUndoManualCorner());
-                Assert.AreEqual(2, probe.ManualCornerCount);
+                void Hit(float x, float z) => probe.PlaceManualCorner(
+                    MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(x, 0f, z)));
+                Hit(-2, 0);
+                Hit(2, 0);
+                Assert.That(probe.ManualCornerAt(1).x, Is.EqualTo(2f).Within(.001f));
+                Hit(2.1f, 6);
+                Assert.AreEqual(3, probe.ManualCornerCount);
+                Assert.That(probe.ManualCornerAt(2).x, Is.EqualTo(2.1f).Within(.001f));
                 Assert.IsFalse(probe.ManualAwaitingConfirmation);
-                Assert.That(probe.SharedAnchorStatus, Does.Contain("已撤回红右角"));
-
-                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f)));
+                probe.ConfirmManualCourt();
+                Assert.IsFalse(probe.SharedAnchorLocated);
+                Hit(2.1f, 6);
+                Assert.AreEqual(3, probe.ManualCornerCount);
+                Hit(-2, 4);
+                probe.ConfirmManualCourt();
+                Assert.IsFalse(probe.SharedAnchorLocated);
+                Assert.IsTrue(probe.ManualAwaitingConfirmation);
+                Assert.IsTrue(probe.TryUndoManualCorner());
+                Assert.AreEqual(3, probe.ManualCornerCount);
+                Assert.IsFalse(probe.ManualAwaitingConfirmation);
+                Assert.That(probe.SharedAnchorStatus, Does.Contain("已撤回红左角"));
+                Hit(-2.1f, 6.2f);
                 Assert.IsTrue(probe.ManualAwaitingConfirmation);
                 probe.ConfirmManualCourt();
                 Assert.IsTrue(probe.SharedAnchorLocated);
                 Assert.IsFalse(probe.ManualAwaitingConfirmation);
-                Assert.That(probe.MeasuredCourtSize.x, Is.EqualTo(4f).Within(1e-3f));
-                Assert.That(probe.MeasuredCourtSize.y, Is.EqualTo(6f).Within(1e-3f));
-
+                Assert.That(probe.MeasuredCourtSize.x, Is.EqualTo(4.1f).Within(.001f));
+                Assert.That(probe.MeasuredCourtSize.y, Is.EqualTo(6.1f).Within(.001f));
+                Assert.AreEqual(probe.ExpectedManualCourtSize, probe.ReplacingCourtSize);
+                Assert.That(probe.ManualCornerAt(3).z, Is.EqualTo(6.2f).Within(.001f));
+                probe.SuspendManualTracking();
+                Assert.AreEqual(4, probe.ManualCornerCount);
+                Assert.IsTrue(probe.HasSessionCourt);
                 Assert.IsFalse(probe.TryUndoManualCorner());
                 Assert.That(probe.SharedAnchorStatus, Does.Contain("场地已保存"));
             }

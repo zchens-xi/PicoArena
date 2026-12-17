@@ -79,6 +79,81 @@ namespace PicoArena.Tests.EditMode
             Assert.IsFalse(filter.Accept(final, 15));
         }
 
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        [TestCase(4)]
+        public void UnconfirmedSurveySurvivesRemovalAndRejoinAtEveryStep(int count)
+        {
+            var root = new GameObject("Draft recovery");
+            try
+            {
+                var probe = root.AddComponent<ArenaProbe>();
+                var serialized = new UnityEditor.SerializedObject(probe);
+                serialized.FindProperty("arenaRoot").objectReferenceValue = root.transform;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                const string id = "manual:current";
+                probe.SetRoomAnchor(id);
+                const float height = .557f;
+                probe.RecordManualFloor(height);
+                var hits = Court();
+                void Place(int index) => probe.PlaceManualCorner(new Ray(hits[index] + Vector3.up * 2f, Vector3.down));
+                for (int i = 0; i < count; ++i) Place(i);
+
+                for (int pass = 0; pass < 3; ++pass)
+                {
+                    probe.SuspendManualTracking();
+                    if (pass == 1)
+                    {
+                        probe.ClearRoomAnchor();
+                        probe.SuspendManualTracking();
+                        probe.SetRoomAnchor(id);
+                    }
+                    Assert.AreEqual(count, probe.ManualCornerCount);
+                    Assert.AreEqual(count == 4, probe.ManualAwaitingConfirmation);
+                    Assert.IsFalse(probe.RoomAlignmentSettled);
+                    Assert.IsEmpty(probe.ManualCourtSampleId);
+                    StringAssert.Contains(count == 4 ? "A 确认" : $"{count + 1}/4", probe.SharedAnchorStatus);
+                    for (int i = 0; i < count; ++i)
+                        Assert.Less(Vector3.Distance(hits[i] + Vector3.up * height, probe.ManualCornerAt(i)), .001f);
+                }
+
+                for (int i = count; i < 4; ++i) Place(i);
+                probe.ConfirmManualCourt();
+                Assert.IsTrue(probe.HasSessionCourt);
+                Assert.AreEqual(new Vector2(4, 6), probe.MeasuredCourtSize);
+                Assert.AreEqual(height, root.transform.position.y, .001f);
+            }
+            finally { Object.DestroyImmediate(root); }
+        }
+
+        [Test]
+        public void NewCourtOrDeliberateFloorUndoDiscardsDraft()
+        {
+            var root = new GameObject("Draft reset");
+            try
+            {
+                var probe = root.AddComponent<ArenaProbe>();
+                var ray = new Ray(Vector3.up, Vector3.down);
+                probe.SetRoomAnchor("manual:first");
+                probe.RecordManualFloor(.2f);
+                Assert.IsTrue(probe.TryUndoManualCorner());
+                probe.PlaceManualCorner(ray);
+                Assert.AreEqual(0, probe.ManualCornerCount);
+                probe.RecordManualFloor(.2f);
+                probe.PlaceManualCorner(ray);
+                Assert.AreEqual(1, probe.ManualCornerCount);
+                probe.ClearRoomAnchor();
+                probe.SetRoomAnchor("manual:new");
+                probe.PlaceManualCorner(ray);
+                Assert.AreEqual(0, probe.ManualCornerCount);
+                Assert.IsFalse(probe.HasSessionCourt);
+                StringAssert.Contains("记录地面高度", probe.SharedAnchorStatus);
+            }
+            finally { Object.DestroyImmediate(root); }
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public void RepeatedTrackingInterruptionsKeepConfirmedCourtOnlyForSameId(bool disconnect)

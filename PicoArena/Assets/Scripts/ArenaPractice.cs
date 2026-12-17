@@ -149,6 +149,7 @@ namespace PicoArena
                 flowState = FlowState.Playing;
             }
             wifiLock = new PicoAndroidWifiLock();
+            PicoKeepAwake.Enable();
             InitLanIfRequested();
 #if UNITY_ANDROID && !UNITY_EDITOR
             if (!isCapturing && HasCommandLineFlag("-pico-selftest"))
@@ -163,6 +164,7 @@ namespace PicoArena
 
         private void Update()
         {
+            PicoKeepAwake.Tick();
             if (stage == null)
                 return;
 
@@ -1578,6 +1580,8 @@ namespace PicoArena
 
         private void OnApplicationFocus(bool focused)
         {
+            // PICO may briefly revoke input focus on removal while the game
+            // is still foreground. Only a real pause releases the power policy.
             if (focused)
             {
                 if (!isDesktop)
@@ -1593,6 +1597,7 @@ namespace PicoArena
         private void OnApplicationPause(bool paused)
         {
             systemPaused = paused;
+            PicoKeepAwake.SetPaused(paused);
             if (paused && !isDesktop)
                 PauseForSystem();
             wifiLock?.SetPaused(paused);
@@ -1608,6 +1613,7 @@ namespace PicoArena
 
         private void OnApplicationQuit()
         {
+            PicoKeepAwake.Disable();
             StopLanSync();
         }
 
@@ -1629,6 +1635,7 @@ namespace PicoArena
 
         private void OnDestroy()
         {
+            PicoKeepAwake.Disable();
 #if UNITY_ANDROID && !UNITY_EDITOR
             Unity.XR.PXR.PXR_Plugin.System.UserPresenceChangedAction -= OnHeadsetPresenceChanged;
 #endif

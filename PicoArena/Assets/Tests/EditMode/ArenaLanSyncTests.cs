@@ -275,6 +275,10 @@ namespace PicoArena.Tests.EditMode
             Assert.IsTrue(trackingDto.publish);
             StringAssert.DoesNotContain("headsetWorn", trackingJson);
 
+            string resized = ArenaLanSync.BuildTrackingJson("p0000001", true, "manual:room", false,
+                new Vector2(4, 6), replaceCourt: new Vector2(2.181f, 3.03f));
+            StringAssert.Contains("\\"replaceCourt\\":[2.181,3.030]", resized);
+            StringAssert.Contains("\\"courtWidth\\":4.000,\\"courtLength\\":6.000", resized);
             string unwornJson = ArenaLanSync.BuildTrackingJson("p0000001", located: false,
                 anchorId: "manual:room", publish: false, courtSampleId: "", headsetWorn: false);
             StringAssert.Contains("\"headsetWorn\":false", unwornJson);

@@ -15,7 +15,7 @@ namespace PicoArena
             bool active = !isDesktop && (flowState == FlowState.Countdown || flowState == FlowState.Playing);
             if (!active)
             {
-                Vector2 preview = OnlineCourtSize;
+                Vector2 preview = probe.IsManualRoomAlignment ? probe.MeasuredCourtSize : OnlineCourtSize;
                 bool awaitingMatch = !isDesktop && flowState == FlowState.OnlineRoomWait
                     && probe.SharedAnchorLocated && preview.x > 0f;
                 if (awaitingMatch)

@@ -135,6 +135,10 @@ namespace PicoArena
         private const string ManualFloorPrompt = "先把右手柄轻放在真实地面上，短按右手 A 记录地面高度";
         private const float ControllerRestHeight = 0.04f;
         private float? manualFloorHeight;
+        // Keep the floor and raw hits across a transient empty room ID, but never
+        // allow a draft to mark the court as located or transfer to another ID.
+        private string manualDraftAnchor;
+        private bool HasManualDraft => IsManualRoomAlignment && manualDraftAnchor == currentRoomAnchor;
         private int manualCornerCount;
         private bool manualAwaitingConfirmation;
         // A confirmed court stays fixed for this app session, keyed by the referee’s court ID.
@@ -146,6 +150,7 @@ namespace PicoArena
         private float[] manualCornerOffsets;
         internal Vector2 MeasuredCourtSize { get; private set; }
         internal Vector2 ExpectedManualCourtSize { get; set; }
+        internal Vector2 ReplacingCourtSize { get; private set; }
         private bool manualButtonHeld = true;
         private bool manualUndoHeld;
         private double? manualButtonPressedAt;
@@ -212,32 +217,34 @@ namespace PicoArena
             manualCornerCount = 0;
             manualAwaitingConfirmation = false;
             manualFloorHeight = null;
+            manualDraftAnchor = null;
             manualButtonHeld = true;
             manualUndoHeld = false;
             manualButtonPressedAt = null;
             MeasuredCourtSize = Vector2.zero;
+            ReplacingCourtSize = Vector2.zero;
         }
 
         internal bool HasSessionCourt => IsManualRoomAlignment && savedManualAnchor == currentRoomAnchor;
 
         internal void SuspendManualTracking()
         {
-            // Pause input and discard partial recovery samples, never the confirmed survey.
-            // A sleep can include focus, recenter and disconnect events in any order.
+            // Tracking samples and in-flight gestures expire. Explicit floor/corner
+            // measurements remain valid for the current manual court session.
 #if UNITY_ANDROID && !UNITY_EDITOR
             manualTracking = false;
             manualStability.Reset();
             PauseManualInteraction();
 #endif
-            if (!IsManualRoomAlignment || HasSessionCourt) return;
-            ResetManualCapture();
-            SharedAnchorStatus = ManualFloorPrompt;
+            if (HasManualDraft)
+                RefreshDraftPrompt();
         }
 
         private void RestoreManualCourt()
         {
             UnityEngine.Pose pose = ArenaSpace.ApplyCourtCornerOffsets(savedManualPose, savedManualSize, manualCornerOffsets);
             SetTrackedArenaPose(pose.position, pose.rotation);
+            manualDraftAnchor = null;
             MeasuredCourtSize = savedManualSize;
             manualCornerCount = 4;
             manualAwaitingConfirmation = false;
@@ -262,6 +269,8 @@ namespace PicoArena
             savedManualPose = court;
             System.Array.Copy(manualCorners, savedManualPoints, 4);
             savedManualSize = size;
+            // Only an explicit confirmation or edit may replace an old solo-room size.
+            ReplacingCourtSize = ExpectedManualCourtSize;
             savedManualSampleId = Guid.NewGuid().ToString("N");
             RestoreManualCourt();
 #if UNITY_ANDROID && !UNITY_EDITOR
@@ -282,7 +291,8 @@ namespace PicoArena
 #if UNITY_ANDROID && !UNITY_EDITOR
                 ResetManualRuntime();
 #endif
-                ResetManualCapture();
+                if (manualDraftAnchor == null || (currentRoomAnchor.Length != 0 && !HasManualDraft))
+                    ResetManualCapture();
                 manualCornerOffsets = null;
                 SharedAnchorLocated = false;
                 AnchorLocated = false;
@@ -306,6 +316,14 @@ namespace PicoArena
                 {
                     if (HasSessionCourt)
                         RestoreManualCourt();
+                    else if (HasManualDraft)
+                    {
+#if UNITY_ANDROID && !UNITY_EDITOR
+                        // A previous survey on disk must not replace an unfinished re-survey.
+                        manualRecordRead = true;
+#endif
+                        RefreshDraftPrompt();
+                    }
                     else
                         savedManualAnchor = null;
                 }
@@ -1153,9 +1171,8 @@ namespace PicoArena
             {
                 // A deliberate first sample takes priority over an outstanding relocalization.
                 BeginManualSurvey();
-                manualFloorHeight = controllerPosition.y - ControllerRestHeight;
+                RecordManualFloor(controllerPosition.y - ControllerRestHeight);
                 floorPreviewCenter = controllerPosition;
-                SharedAnchorStatus = "地面高度已记录 · 站在蓝方朝向红方，指向蓝左角（1/3），短按右手 A";
                 Debug.Log($"[PicoArena] Manual floor height recorded: {manualFloorHeight.Value:F3} m.");
                 return;
             }

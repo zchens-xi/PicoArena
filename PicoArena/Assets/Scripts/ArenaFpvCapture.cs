@@ -123,9 +123,6 @@ namespace PicoArena
         private void Awake()
         {
             PicoAndroidWifiLock.EnsureNetDefaults();
-#if UNITY_ANDROID && !UNITY_EDITOR
-            Screen.sleepTimeout = SleepTimeout.NeverSleep;
-#endif
             cts = new CancellationTokenSource();
             httpClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1800) };
             rgbaBuf = new byte[ByteCount];

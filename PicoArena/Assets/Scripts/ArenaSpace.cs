@@ -26,7 +26,6 @@ namespace PicoArena
         }
 
         internal const float CourtSizeTolerance = 0.30f;
-        internal const float CornerSnapDistance = 0.50f;
 
         internal static bool TryFitCourt(Vector3[] corners, out Pose pose, out Vector2 size)
         {
@@ -74,82 +73,6 @@ namespace PicoArena
 
             size = new Vector2(width, length);
             pose = new Pose(center - rotation * (Vector3.forward * CourtMidline), rotation);
-            return true;
-        }
-
-        // Complete the next corner of an ordered rectangle (blue-left, blue-right,
-        // red-right, red-left) from the corners already placed.
-        internal static bool TryCompleteCorner(Vector3[] corners, int count, int cornerIndex, out Vector3 target)
-        {
-            target = default;
-            if (corners == null || count < 3 || count > 4 || cornerIndex < 0 || cornerIndex >= 4)
-                return false;
-            if (count == 3 && cornerIndex != 3)
-                return false;
-            int previous = (cornerIndex + 3) % 4;
-            int next = (cornerIndex + 1) % 4;
-            int opposite = (cornerIndex + 2) % 4;
-            target = corners[previous] + corners[next] - corners[opposite];
-            return IsFinite(target);
-        }
-
-        internal static bool TryCourtAxes(Vector3 blueLeft, Vector3 blueRight,
-            out Vector3 right, out Vector3 forward)
-        {
-            right = default;
-            forward = default;
-            Vector3 side = Vector3.ProjectOnPlane(blueRight - blueLeft, Vector3.up);
-            float width = side.magnitude;
-            if (!IsFinite(width) || width < 2f || width > 20f)
-                return false;
-            right = side / width;
-            forward = Vector3.Cross(right, Vector3.up);
-            if (!IsFinite(forward) || forward.sqrMagnitude < .0001f)
-                return false;
-            forward.Normalize();
-            return true;
-        }
-
-        // The red-right corner is constrained to the line perpendicular to the blue side.
-        // When the room already has a known length, the target vertex itself is shown.
-        internal static bool TryGuideRedRight(Vector3 blueLeft, Vector3 blueRight,
-            Vector3 aim, float expectedLength, float floorY,
-            out Vector3 guideEnd, out Vector3 target, out bool hasTarget,
-            out bool snapped, out float lateral, out float along, out Vector3 snappedPoint)
-        {
-            guideEnd = default;
-            target = default;
-            hasTarget = false;
-            snapped = false;
-            lateral = 0f;
-            along = 0f;
-            snappedPoint = default;
-            if (!TryCourtAxes(blueLeft, blueRight, out Vector3 right, out Vector3 forward))
-                return false;
-            Vector3 basePoint = new Vector3(blueRight.x, floorY, blueRight.z);
-            Vector3 aimPoint = new Vector3(aim.x, floorY, aim.z);
-            Vector3 delta = aimPoint - basePoint;
-            lateral = Vector3.Dot(delta, right);
-            along = Vector3.Dot(delta, forward);
-            snappedPoint = aimPoint;
-            hasTarget = expectedLength >= 3f && expectedLength <= 20f;
-            if (hasTarget)
-            {
-                target = basePoint + forward * expectedLength;
-                guideEnd = target;
-                if ((aimPoint - target).sqrMagnitude <= CornerSnapDistance * CornerSnapDistance)
-                {
-                    snapped = true;
-                    snappedPoint = target;
-                }
-                return true;
-            }
-            guideEnd = basePoint + forward * 12f;
-            if (Mathf.Abs(lateral) <= CornerSnapDistance && along >= 3f && along <= 20f)
-            {
-                snapped = true;
-                snappedPoint = basePoint + forward * along;
-            }
             return true;
         }
 

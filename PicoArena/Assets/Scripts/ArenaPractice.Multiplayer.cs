@@ -605,13 +605,23 @@ namespace PicoArena
             bool publish = located && !string.IsNullOrEmpty(publishedAnchor) && string.IsNullOrEmpty(roomAnchor);
             string sample = probe && probe.IsManualRoomAlignment ? probe.ManualCourtSampleId : null;
             lanSync.SendTracking(now, located, publish ? publishedAnchor : roomAnchor, publish,
-                probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision, sample, headsetWorn);
+                probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision, sample, headsetWorn,
+                sample != null && probe.ExpectedManualCourtSize == probe.ReplacingCourtSize
+                    ? probe.ReplacingCourtSize : Vector2.zero);
         }
 
         private void FlushLanOutbound(bool allowPose = true)
         {
             if (probe && !selfTestActive)
-                probe.ExpectedManualCourtSize = lanSync != null ? OnlineCourtSize : Vector2.zero;
+            {
+                var room = lanSync?.CurrentRoom;
+                bool solo = room?.state == "WAITING" && probe.IsManualRoomAlignment;
+                if (solo && room.players != null)
+                    foreach (var p in room.players)
+                        if (p != null && !p.isBot && p.device == "PICO" && p.id != lanSync.LocalId)
+                            solo = false;
+                probe.ExpectedManualCourtSize = solo ? OnlineCourtSize : Vector2.zero;
+            }
             if (lanSync == null)
                 return;
 
@@ -720,7 +730,6 @@ namespace PicoArena
 
             if (!isDesktop && probe)
             {
-                PicoEnterpriseBridge.ExtendRoomSleepTimeout();
                 probe.SetRoomAnchor(room.anchorId);
                 RoomPlayerDto local = System.Array.Find(room.players ?? System.Array.Empty<RoomPlayerDto>(),
                     player => player != null && player.id == lanSync.LocalId);

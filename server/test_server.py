@@ -3158,6 +3158,44 @@ class TestArenaServerV2(unittest.TestCase):
             mtx_srv.stop()
 
     # 57. Offline Enterprise ArUco Marker Anchor (marker:<id>) + Printable Board Route
+    def test_small_court_two_headsets_can_start_and_restore_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.server.court_directory = Path(directory)
+            code = "7942"
+            room = self.server.create_room(code, manual_court=True)
+            anchor = room.anchor_id
+            for team in (0, 1):
+                client = self.make_client(f"small_{team}", f"PICO {team}", "PICO")
+                client.join(code, team=team, requires_arena_alignment=True)
+                client.recv_json(srv.MSG_ROOM_STATE)
+                client.tracking(anchor, True, courtWidth=1.5, courtLength=2.4, courtSampleId=str(team + 1) * 32)
+            state = self.wait_state(code, lambda s: len(s["players"]) == 2 and s["canStart"])
+            self.assertEqual((state["courtWidth"], state["courtLength"]), (1.5, 2.4))
+            self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
+            self.wait_state(code, lambda s: s["state"] == "PLAYING")
+            fresh = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(directory))
+            restored = fresh.create_room(code, manual_court=True)
+            self.assertEqual(restored.anchor_id, anchor)
+            self.assertEqual(restored.court_size, (1.5, 2.4))
+
+    def test_small_court_keeps_valid_bounds(self):
+        room = srv.ArenaRoom("7621")
+        for bad in (0, -1, None, True, float("nan"), float("inf"), 21):
+            self.assertFalse(room.accept_court_measurement({"courtWidth": bad, "courtLength": 1.2}))
+            self.assertFalse(room.accept_court_measurement({"courtWidth": .4, "courtLength": bad}))
+        self.assertIsNone(room.court_size)
+        self.assertTrue(room.accept_court_measurement({"courtWidth": .3, "courtLength": .4}))
+        for team in (0, 1):
+            bot = room.add_or_update_player(f"bot{team}", "bot", "PC", team,
+                                            ("127.0.0.1", 3304 + team), time.monotonic())
+            bot.is_bot = True
+            bot.bot_home_x = 4
+            bot.bot_home_z = -4
+            poses = {p.client_id: tuple(p.head_pos) for p in room.players.values()}
+            srv.ArenaServer._move_bot(room, bot, poses, 1, .25, True)
+            self.assertTrue(room.court_contains(bot.head_pos))
+            self.assertEqual(bot.head_pos[2] > srv.COURT_MID_Z, team == 1)
+
     def test_four_corners_require_matching_dimensions_and_current_revision(self) -> None:
         code = "7625"
         base = f"/api/rooms/{code}"
@@ -3182,7 +3220,11 @@ class TestArenaServerV2(unittest.TestCase):
         red.tracking(first, True, courtWidth=5.0, courtLength=6.1)
         red.list_rooms()
         red.recv_json(srv.MSG_ROOM_LIST)
-        self.assertFalse(self.wait_state(code, lambda s: s["courtWidth"] == 4.2)["canStart"])
+        mismatch = self.wait_state(code, lambda s: s["courtConflict"])
+        self.assertEqual(mismatch["courtWidth"], 4.2)
+        self.assertTrue(all(p["located"] for p in mismatch["players"]))
+        self.assertFalse(mismatch["canStart"])
+        self.assertEqual(self.http_req("POST", base + "/start", {"countdown": 0})[0], 409)
         red.tracking(first, True, **measured)
         self.wait_state(code, lambda s: s["canStart"])
         status, _, raw = self.http_req("POST", base + "/anchor", {"mode": "manual"})
@@ -3265,6 +3307,85 @@ class TestArenaServerV2(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["players"][0]["offsetRevision"], 0)
         self.assertNotIn("courtCornerOffsets", json.loads(raw)["players"][0])
+
+    def test_current_measurements_do_not_oscillate_or_reuse_history(self):
+        room = self.server.create_room("7631", manual_court=True)
+        now = time.monotonic()
+        devices = []
+        for i in range(2):
+            addr = ("127.0.0.1", 3360 + i)
+            player = room.add_or_update_player(f"dev{i}", "PICO", "PICO", i, addr, now)
+            self.server.addr_room[addr] = (room.code, player.client_id)
+            devices.append(player)
+
+        def report(i, sample, size):
+            player = devices[i]
+            body = dict(id=player.client_id, anchorId=room.anchor_id, located=True, headsetWorn=True,
+                        courtSampleId=sample * 32, courtWidth=size[0], courtLength=size[1])
+            with patch.object(self.server, "_dispatch_udp"):
+                self.server._handle_tracking(body, player.addr, time.monotonic())
+
+        old, new = (2.868, 6.496), (3.715, 6.095)
+        report(0, "a", old)
+        report(1, "b", old)
+        report(0, "", (0, 0))
+        report(0, "c", new)
+        for _ in range(3):
+            report(1, "b", old)
+            report(0, "c", new)
+            report(0, "a", old)
+            self.assertEqual(room.court_size, new)
+        self.assertTrue(all(p.is_located(room.anchor_id, time.monotonic()) for p in devices))
+        self.assertFalse(room.ready_to_play(time.monotonic()))
+        report(1, "d", new)
+        self.assertTrue(room.ready_to_play(time.monotonic()))
+
+    def test_resurvey_ignores_saved_dimensions_with_another_headset_in_room(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(directory))
+            room = server.create_room("7623", manual_court=True)
+            now = time.monotonic()
+            addr = ("127.0.0.1", 3334)
+            player = room.add_or_update_player("pico", "PICO", "PICO", 0, addr, now)
+            server.addr_room[addr] = (room.code, "pico")
+            old_size = (2.181, 3.03)
+
+            def measure(sample, size, **extra):
+                report = dict(id="pico", anchorId=room.anchor_id, located=True, headsetWorn=True,
+                              courtSampleId=sample * 32, courtWidth=size[0], courtLength=size[1])
+                report.update(extra)
+                with patch.object(server, "_dispatch_udp"):
+                    server._handle_tracking(report, addr, now)
+
+            measure("a", old_size)
+            room.add_or_update_player("other", "PICO", "PICO", 1, ("127.0.0.1", 3335), now)
+            measure("b", (4.1, 6.1), headsetWorn=False)
+            measure("b", (4.1, 6.1), offsetRevision=3)
+            measure("b", (4.1, 6.1), anchorId="manual:" + "0" * 32)
+            self.assertFalse(player.tracking)
+            self.assertEqual(room.court_size, old_size)
+            measure("b", (4.1, 6.1))
+            self.assertTrue(player.tracking)
+            self.assertEqual(room.court_size, (4.1, 6.1))
+            self.assertTrue(room.court_contains([2.0, 1.6, srv.COURT_MID_Z]))
+            measure("c", (5.0, 7.0), replaceCourt=list(old_size))
+            measure("b", (4.1, 6.1))  # Late packet from a superseded measurement.
+            self.assertEqual(room.court_size, (5.0, 7.0))
+            self.assertEqual(player.court_sample_id, "c" * 32)
+            room.state = srv.STATE_PLAYING
+            measure("d", (4.2, 6.2))
+            self.assertFalse(player.tracking)
+            self.assertEqual(room.court_size, (5.0, 7.0))
+
+            restored = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(directory))
+            room = restored.create_room("7623", manual_court=True)
+            self.assertEqual(room.court_size, (5.0, 7.0))
+            server = restored
+            player = room.add_or_update_player("pico", "PICO", "PICO", 0, addr, now)
+            server.addr_room[addr] = (room.code, "pico")
+            measure("e", (3.715, 6.095))
+            self.assertEqual(room.court_size, (3.715, 6.095))
+            self.assertTrue(room.ready_to_play(now))
 
     def test_calibrated_headset_removal_retains_seat_and_saved_sample(self) -> None:
         code = "7622"
