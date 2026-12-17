@@ -6103,7 +6103,11 @@ class ArenaServer:
                         try:
                             result = eight_point_camera.solve_eight_point(body)
                         except ValueError as err:
-                            self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
+                            payload = {"error": str(err)}
+                            detail = getattr(err, "detail", None)
+                            if detail:
+                                payload["detail"] = detail
+                            self._send_json(payload, HTTPStatus.BAD_REQUEST)
                             return
                         result.update(cameraKey=camera_key, roomCode=str(code)[:32], anchorId=anchor_id,
                                       delayMs=_safe_int(body.get("delayMs"), 0, 0, 500))

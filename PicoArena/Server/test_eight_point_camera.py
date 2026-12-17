@@ -99,6 +99,20 @@ class TestEightPointPose(unittest.TestCase):
         for actual, wanted in zip(result["measurement"]["topUV"], payload["topUV"]):
             self.assertLess(math.hypot(actual[0] - wanted[0], actual[1] - wanted[1]), 1e-6)
 
+    def test_bad_top_click_is_marked_without_technical_jargon(self):
+        from eight_point_camera import CalibrationError
+        for bad in range(4):
+            payload, _ = measured_scene()
+            auto = {k: v for k, v in payload.items() if k not in ("heightM", "horizontalFovDeg")}
+            auto["topUV"] = [list(p) for p in auto["topUV"]]
+            auto["topUV"][bad][0] += .04
+            auto["topUV"][bad][1] += .03
+            with self.subTest(bad=bad), self.assertRaises(CalibrationError) as caught:
+                solve_eight_point(auto)
+            self.assertEqual(caught.exception.detail["badTop"], [bad])
+            self.assertNotIn("重投影", str(caught.exception))
+            self.assertNotIn("均方根", str(caught.exception))
+
     def test_wrong_height_fov_or_order(self):
         payload, _ = measured_scene()
         for changed in ({"heightM": 1.92}, {"horizontalFovDeg": 80},
@@ -171,6 +185,16 @@ class TestEightPointHTTP(unittest.TestCase):
         self.assertEqual(self.request("POST", self.payload)[0], 500)
         self.assertEqual(self.request("GET")[1]["calibration"], state)
         self.assertEqual(self.save_path.read_bytes(), prev)
+
+    def test_bad_top_click_returns_dashboard_detail(self):
+        auto = {k: v for k, v in self.payload.items() if k not in ("heightM", "horizontalFovDeg")}
+        auto["topUV"] = [list(p) for p in auto["topUV"]]
+        auto["topUV"][1][0] += .05
+        auto["topUV"][1][1] += .04
+        code, res = self.request("POST", auto)
+        self.assertEqual(code, 400)
+        self.assertEqual(res["detail"]["badTop"], [1])
+        self.assertNotIn("重投影", res["error"])
 
 
 if __name__ == "__main__":

@@ -783,7 +783,7 @@
             <span class="sideline-floor-help">顺序：<strong>1 蓝左 → 2 蓝右 → 3 红右 → 4 红左</strong>；拖框内可整体移动。</span>
           </div>
           <div class="sideline-eight-actions" id="sidelineEightActions" hidden>
-            <span class="sideline-eight-help"><strong>青色 1–4：拖到地面四角</strong>；点「记录顶部实测点」，再点四个顶部点。顶部点位于对应角正上方且等高，点击顺序不限；服务器会自动匹配。</span>
+            <span class="sideline-eight-help"><strong>青色 1–4：拖到地面四角</strong>；<strong>黄色 1↑–4↑：整体拖动对齐顶部高度</strong>；点「记录顶部实测点」后依次点四个顶部点（顺序不限）。</span>
             <div class="sideline-actions">
               <label title="整个矩形场地的宽度：蓝左到蓝右">场地宽 <input id="sidelineEightWidth" type="number" min=".5" max="20" step="any" value="4" required> 米</label>
               <label title="整个矩形场地的长度：蓝边到红边">场地长 <input id="sidelineEightLength" type="number" min=".5" max="20" step="any" value="5.5" required> 米</label>
@@ -791,7 +791,7 @@
               <label hidden>统一高度 <input id="sidelineEightHeight" type="number" min=".15" max="5" step="any" value="1.5" required> m</label>
               <label hidden><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
             </div>
-            <p class="sideline-eight-help">固定摄像头、不要变焦。宽长是整个矩形场地，不是半场；默认取头显场地校准，可按卷尺实测修改。</p>
+            <p class="sideline-eight-help">固定摄像头、不要变焦。宽长是整块场地（默认取头显校准，可改）。</p>
             <span id="sidelineEightCorners" class="sideline-eight-help"></span>
             <details class="sideline-eight-world" id="sidelineEightWorld" hidden>
               <summary>非矩形场地／编辑实测地面点</summary>
@@ -857,7 +857,7 @@
             <span class="yolo-meta" id="sidelineYoloMeta" aria-live="polite"></span>
           </div>
           </details>
-          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：拖四个地面点，再点四个顶部点，高度和视场角自动解算。</small>
+          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点，自动算好相机。</small>
         </section>
 
         <div class="fpv-layer" id="fpvLayer">
@@ -2706,10 +2706,10 @@
     $("sidelineLive").disabled = !sidelineCalibration;
     if (sidelineCalibration && key) {
       sidelineMessage(savedMethod === "demo-photo" ? "底图机位已载入。" : savedMethod === "4-point-floor" ? "已载入地面框快速标定。相机或场地移动后请重新标定。"
-        : `已载入标定，重投影误差 ${savedError.toFixed(1)} px。相机或场地移动后请重新标定。`);
+        : `已载入标定（误差 ${savedError.toFixed(1)} 像素）。相机或场地移动后请重新标定。`);
       maybeAutoHideSidelineOutput();
     } else if (key) {
-      sidelineMessage(roomState ? "摄像头已连接。请点「八点标定」：拖四个地面点，再点四个顶部点，参数自动解算。" : "摄像头已连接，等待比赛房间。");
+      sidelineMessage(roomState ? "摄像头已连接。点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点。" : "摄像头已连接，等待比赛房间。");
       if (roomState) pullServerSidelineCalibrationIfEmpty(key);
     }
     updateYoloMetaBadge();
@@ -2810,6 +2810,7 @@
     draft.customWorld = true;
     draft.heightConfirmed = false;
     draft.observed = [];
+    draft.badTop = [];
     $("sidelineEightMeasured").checked = false;
   }
 
@@ -2862,6 +2863,7 @@
     draft.customWorld = false;
     $("sidelineEightMeasured").checked = false;
     draft.observed = [];
+    draft.badTop = [];
     updateSidelineEightDimensions();
   }
 
@@ -2871,10 +2873,13 @@
     const floorValid = validEightFloorWorld(draft.world);
     const guideFov = draft.fov >= 20 && draft.fov <= 125 ? draft.fov : 65;
     draft.guideMatrix = floorValid
-      ? fitSidelineFloor(draft.bottom, draft.width, draft.height, guideFov, draft.world) : null;
-    // The upper markers are picked directly from the camera image; their common
-    // height and the lens FOV are solved by the server after all eight clicks.
-    draft.top = [];
+      ? (fitSidelineFloor(draft.bottom, draft.width, draft.height, null, draft.world)
+        || fitSidelineFloor(draft.bottom, draft.width, draft.height, guideFov, draft.world)) : null;
+    // Yellow handles are a visual guide only: dragging any one of them changes the
+    // shared guide height. The server still solves lens FOV and marker height
+    // from the eight actual clicks.
+    draft.top = draft.guideMatrix && draft.heightM >= .15 && draft.heightM <= 5
+      ? draft.world.map(([x, , z]) => eightVector(draft, [x, draft.heightM, z])) : [];
     $("sidelineEightCorners").textContent = floorValid
       ? "地面点顺序：1 蓝左 → 2 蓝右 → 3 红右 → 4 红左"
       : "地面四点必须按环绕顺序排列，不能交叉或重合。";
@@ -2896,12 +2901,12 @@
     sidelineEditorCanvas().toggleAttribute("data-eight-observing", draft.measuring);
     if (draft.saving) sidelineMessage("正在解算八点并保存…");
     else if (draft.measuring && draft.observed.length < 4) {
-      sidelineMessage("点击顶部标记：" + (draft.observed.length + 1) + "/4（顺序不限，服务器会自动匹配）。顶部点需位于对应地面点正上方且等高。");
+      sidelineMessage("点第 " + (draft.observed.length + 1) + " 个顶部点（共 4 个，顺序不限）。");
     } else if (draft.measuring) {
-      sidelineMessage("四个顶部点已记录。点「解算并保存」，服务器会自动求高度、视场角和相机位姿。");
-    } else if (!floorValid) sidelineMessage("地面四点布局无效，请检查四点位置与编号。");
-    else if (!draft.guideMatrix) sidelineMessage("地面布局无效，请把 1–4 分开，保持同号场地角的顺序。");
-    else sidelineMessage("先对齐青色四角；再点「记录顶部实测点」并点击四个实际顶部点。无需填写高度或视场角。");
+      sidelineMessage("四个顶部点已记录，点「解算并保存」。");
+    } else if (!floorValid) sidelineMessage("地面四点没摆好：不要交叉或重叠，按 1→2→3→4 绕场一圈。");
+    else if (!draft.guideMatrix) sidelineMessage("地面四点没摆好，请重新拖一下青色点。");
+    else sidelineMessage("先拖青色 1–4 对地面四角；拖黄点对齐顶部高度；再点「记录顶部实测点」。");
   }
 
   function clearSidelineEight() {
@@ -2950,7 +2955,7 @@
       cameraKey: sidelineKey, roomCode: roomState.code, anchorId: roomState.anchorId || "",
       width: sidelineVideo.videoWidth, height: sidelineVideo.videoHeight,
       fov, heightM, heightConfirmed: true, bottom, world, customWorld,
-      observed: [], measuring: false, saving: false, drag: null, worldDrag: null,
+      observed: [], badTop: [], measuring: false, saving: false, drag: null, worldDrag: null,
     };
     $("sidelineEightWidth").value = String(span[0]);
     $("sidelineEightLength").value = String(span[1]);
@@ -2983,8 +2988,13 @@
     if (!isCurrentSidelineEight(draft) || draft.saving || draft.measuring) return;
     if (!draft.customWorld) {
       const width = Number($("sidelineEightWidth").value), length = Number($("sidelineEightLength").value);
-      draft.world = width >= .5 && width <= 20 && length >= .5 && length <= 20
+      const next = width >= .5 && width <= 20 && length >= .5 && length <= 20
         ? rectangularEightLayout(width, length) : Array.from({length: 4}, () => [NaN, 0, NaN]);
+      if (!next.every((p, i) => p.every((v, j) => v === draft.world[i]?.[j]))) {
+        draft.observed = [];
+        draft.badTop = [];
+      }
+      draft.world = next;
       renderEightWorldFields(draft);
     }
     draft.fov = Number($("sidelineEightFov").value);
@@ -3045,10 +3055,25 @@
 
   function takeSidelineEightObservation(event) {
     const draft = sidelineEightDraft;
-    if (!isCurrentSidelineEight(draft) || !draft.measuring || draft.saving || draft.observed.length >= 4) return;
+    if (!isCurrentSidelineEight(draft) || !draft.measuring || draft.saving) return;
     const { rect, point } = sidelineFloorPointer(event);
     if (!(rect.w > 0 && rect.h > 0) || point.some(v => !Number.isFinite(v) || v < 0 || v > 1)) return;
+    if (draft.observed.length >= 4) {
+      let hit = -1, gap = event.pointerType === "touch" ? 28 : 22;
+      (draft.badTop || []).forEach(index => {
+        const p = draft.observed[index];
+        if (!p) return;
+        const d = Math.hypot((p[0] - point[0]) * rect.w, (p[1] - point[1]) * rect.h);
+        if (d < gap) { gap = d; hit = index; }
+      });
+      if (hit < 0) return;
+      draft.observed.splice(hit, 1);
+      draft.badTop = [];
+      refreshSidelineEight();
+      return;
+    }
     draft.observed.push(point);
+    draft.badTop = [];
     refreshSidelineEight();
   }
 
@@ -3079,14 +3104,20 @@
       $("sidelineLive").disabled = false;
       applySidelineOverlayClass();
       const solved = cal.measurement || {};
-      sidelineMessage("八点标定已保存 · 重投影误差 " + cal.rmsPx.toFixed(1) + " px · 自动解算高度 "
-        + Number(solved.heightM || 0).toFixed(2) + " 米 / 水平视场角 "
-        + Number(solved.horizontalFovDeg || 0).toFixed(1) + "°。请在预监核对叠加位置。");
+      sidelineMessage("八点标定已保存：误差 " + cal.rmsPx.toFixed(1) + " 像素，顶部高 "
+        + Number(solved.heightM || 0).toFixed(2) + " 米，镜头视角 "
+        + Number(solved.horizontalFovDeg || 0).toFixed(1) + "°。请在预监确认对齐。");
     } catch (error) {
       if (!isCurrentSidelineEight(draft)) return;
       draft.saving = false;
+      const detail = error && error.detail;
+      draft.badTop = Array.isArray(detail?.badTop)
+        ? detail.badTop.filter(i => Number.isInteger(i) && i >= 0 && i < 4) : [];
       refreshSidelineEight();
-      sidelineMessage("未保存八点标定：" + error.message + "。上次标定仍保留。");
+      const labels = draft.badTop.map(i => i + 1).join("、");
+      sidelineMessage(labels
+        ? "没保存：红圈的顶部点（" + labels + " 号）没点准，点一下红圈可以重新点。上次标定还在。"
+        : "没保存：" + error.message + " 上次标定还在。");
     }
   }
 
@@ -3113,11 +3144,17 @@
     stroke(top, "#FFDB83", true);
     top.forEach((p, i) => stroke([p, bottom[i]], "#FFDB83"));
     bottom.forEach((p, i) => knob(p, String(i + 1), "#39F5D3"));
-    top.forEach((p, i) => { if (p) knob(p, String(i + 1) + "↑", draft.measuring && i !== draft.observed.length ? "#AE9665" : "#FFDB83"); });
+    top.forEach((p, i) => { if (p) knob(p, String(i + 1) + "↑", "#FFDB83"); });
     draft.observed.map(pixel).forEach(([x, y], i) => {
-      stroke([[x - 9, y], [x + 9, y]], "#F5A6E2");
-      stroke([[x, y - 9], [x, y + 9]], "#F5A6E2");
-      c.fillStyle = "#F5A6E2"; c.fillText(String(i + 1), x + 13, y - 10);
+      const bad = draft.badTop?.includes(i);
+      const color = bad ? "#FF5C7A" : "#F5A6E2", size = bad ? 13 : 9;
+      stroke([[x - size, y], [x + size, y]], color);
+      stroke([[x, y - size], [x, y + size]], color);
+      if (bad) {
+        c.beginPath(); c.arc(x, y, 18, 0, 2 * Math.PI);
+        c.strokeStyle = color; c.lineWidth = 2; c.stroke();
+      }
+      c.fillStyle = color; c.fillText(String(i + 1), x + 13, y - 10);
     });
     c.restore();
   }
@@ -3792,12 +3829,14 @@
       if (!isCurrentSidelineEight(draft) || draft.saving) return;
       draft.measuring = !draft.measuring;
       draft.observed = [];
+      draft.badTop = [];
       refreshSidelineEight();
     });
     $("sidelineEightUndo").addEventListener("click", () => {
       const draft = sidelineEightDraft;
       if (!isCurrentSidelineEight(draft) || !draft.measuring || draft.saving) return;
       draft.observed.pop();
+      draft.badTop = [];
       refreshSidelineEight();
     });
     $("sidelineEightSave").addEventListener("click", saveSidelineEight);
@@ -4031,7 +4070,7 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status, detail: data.detail });
     return data;
   }
 

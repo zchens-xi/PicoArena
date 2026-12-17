@@ -18,6 +18,14 @@ from camera_calibrator import (
 METHOD = "8-point-shared-height"
 
 
+class CalibrationError(ValueError):
+    """ValueError carrying machine-readable hints for the dashboard."""
+
+    def __init__(self, message, detail=None):
+        super().__init__(message)
+        self.detail = detail or {}
+
+
 def _number(value, lower, upper, message):
     if type(value) not in (int, float) or not lower <= value <= upper:
         raise ValueError(message)
@@ -268,6 +276,7 @@ def solve_eight_point(body):
     _check_quad(floor, .18, .06, "场地地面点")
     pixels = lambda a: [(u * width, v * height) for u, v in a]
     _check_quad(pixels(bottom), min(width, height) * .018, .025, "画面地面点")
+    order = None
     if auto_solve:
         best = None
         for permutation in itertools.permutations(range(4)):
@@ -285,11 +294,13 @@ def solve_eight_point(body):
             pose_candidate, projection, errs, hfov_candidate, height_candidate = result
             rms_candidate = math.sqrt(sum(e * e for e in errs) / len(errs))
             if best is None or rms_candidate < best[0]:
-                best = (rms_candidate, ordered_top, pose_candidate, projection, errs,
-                        hfov_candidate, height_candidate)
+                best = (rms_candidate, permutation, ordered_top, pose_candidate, projection,
+                        errs, hfov_candidate, height_candidate)
         if best is None:
-            raise ValueError("无法从八个点求出相机姿态、视场角和高度，请检查地面点顺序和顶部点位置。")
-        _, top, pose, projection, errs, hfov, height_m = best
+            raise CalibrationError(
+                "算不出相机位置：确认四个顶部点都点了，而且没有挤在一起或排成一条线。",
+                {"reason": "no_solution", "badTop": []})
+        _, order, top, pose, projection, errs, hfov, height_m = best
         fx = .5 / math.tan(math.radians(hfov) / 2)
         fy = fx * aspect
         vfov = math.degrees(2 * math.atan(.5 / fy))
@@ -318,9 +329,20 @@ def solve_eight_point(body):
     rms_limit = max(2.5, math.hypot(width, height) * .003)
     max_limit = max(5., math.hypot(width, height) * .006)
     if rms > rms_limit or largest > max_limit:
+        if auto_solve:
+            top_errors = {order[j]: errs[4 + j] for j in range(4)}
+            peak = max(top_errors.values())
+            cut = max(rms_limit, peak * .6)
+            bad_top = sorted(i for i, error in top_errors.items() if error >= cut)
+            if not bad_top:
+                bad_top = [max(top_errors, key=top_errors.get)]
+            raise CalibrationError(
+                "顶部点没对准，标红的点请重新点一下。",
+                {"rmsPx": round(rms, 2), "maxPx": round(largest, 2),
+                 "rmsLimitPx": round(rms_limit, 2), "maxLimitPx": round(max_limit, 2),
+                 "badTop": bad_top})
         raise ValueError(f"八点不匹配（重投影均方根 {rms:.1f}px，最大 {largest:.1f}px）。"
-                         + ("请检查地面点顺序、顶部点是否分别在对应地面点正上方且等高。"
-                            if auto_solve else "请检查高度、视场角和上下点配对。"))
+                         "请检查高度、视场角和上下点配对。")
     if not all(abs(v) <= 60 for v in pose[:3]) or not .08 <= pose[1] <= 25 or abs(pose[3]) >= 88:
         raise ValueError("相机位置或朝向不符合场边机位，请检查实测坐标和点位顺序。")
     camera = (*pose, vfov)

@@ -16,6 +16,17 @@ function section(first, last) {
   assert.ok(start >= 0 && end > start, "dashboard production handler range missing");
   return dashboard.slice(start, end);
 }
+function fn(name) {
+  let start = dashboard.indexOf("  function " + name + "(");
+  if (start < 0) start = dashboard.indexOf("  async function " + name + "(");
+  assert.ok(start >= 0, "dashboard production function missing: " + name);
+  let depth = 0;
+  for (let p = dashboard.indexOf("{", start); p < dashboard.length; p++) {
+    if (dashboard[p] === "{") depth++;
+    else if (dashboard[p] === "}" && --depth === 0) return dashboard.slice(start, p + 1);
+  }
+  throw new Error("unbalanced function " + name);
+}
 const liveCode = [
   section("rectangularEightLayout", "refreshSidelineEight"),
   section("updateSidelineEightDimensions", "grabSidelineEight"),
@@ -101,4 +112,77 @@ test("precise world inputs reject crossing, retain shape, and can restore measur
     assert.equal(JSON.stringify(draft.world), JSON.stringify(sidelineFloorCorners));
     assert.equal(draft.heightConfirmed, false);
   `, {assert});
+});
+
+test("yellow top group is a shared-height guide, re-click redoes a marked point, and save stays auto", () => {
+  const code = [
+    liveCode,
+    fn("eightVector"),
+    fn("solveCalibration"), fn("calibrationPoint"), fn("cameraCoordinates"), fn("floorEdgeSide"),
+    fn("fitSidelineFloor"), fn("vecDot"), fn("vecCross"), fn("vecNorm"),
+    fn("refreshSidelineEight"), fn("moveSidelineEight"), fn("takeSidelineEightObservation"),
+  ].join("\n");
+  const context = {assert};
+  vm.createContext(context);
+  vm.runInContext(code + `
+    const elements = new Map();
+    function $el(id) {
+      if (!elements.has(id)) elements.set(id,
+        {disabled: false, textContent: "", hidden: false, open: false, checked: true, value: ""});
+      return elements.get(id);
+    }
+    const $ = $el;
+    const document = {querySelectorAll: () => []};
+    const sidelineFloorCorners = [[-2, 0, -1.5], [2, 0, -1.5], [2, 0, 4], [-2, 0, 4]];
+    function roomCourtWorld(width, length) {
+      const near = 1.55 - length / 2;
+      return [[-width / 2, 0, near], [width / 2, 0, near],
+        [width / 2, 0, near + length], [-width / 2, 0, near + length]];
+    }
+    const world = roomCourtWorld(4, 5.5);
+    const draft = {
+      width: 1280, height: 720, cameraKey: "k", roomCode: "4829", anchorId: "",
+      fov: 65, heightM: 1.5, heightConfirmed: true, customWorld: false,
+      bottom: [[.83, .86], [.67, .52], [.33, .52], [.17, .86]],
+      world, observed: [], badTop: [], measuring: false, saving: false,
+      drag: null, worldDrag: null, guideMatrix: null, top: [],
+    };
+    const sidelineEightDraft = draft;
+    const isCurrentSidelineEight = d => d === draft;
+    const sidelineEditorCanvas = () => ({toggleAttribute() {}});
+    function sidelineMessage() {}
+    function sidelineFloorPointer(event) {
+      return {rect: {w: draft.width, h: draft.height}, point: event.point};
+    }
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi));
+
+    refreshSidelineEight();
+    assert.equal(draft.top.length, 4);
+    assert.ok(draft.guideMatrix);
+    draft.top.forEach(p => assert.ok(p && p.every(n => Number.isFinite(n) && n >= 0 && n <= 1)));
+    const before = draft.top.map(p => [...p]);
+    const beforeHeight = draft.heightM;
+
+    // Dragging one yellow top handle changes the shared guide height and moves all four.
+    draft.drag = {id: 5, index: 4, pointer: [.5, .5], origin: [...draft.top[0]]};
+    moveSidelineEight({pointerId: 5, point: [.5, .42]});
+    assert.notEqual(draft.heightM, beforeHeight);
+    draft.top.forEach((p, i) => assert.notDeepEqual(p, before[i]));
+    draft.drag = null;
+
+    // With four top points recorded, clicking a red-marked point removes it for re-picking.
+    draft.measuring = true;
+    draft.observed = [[.2, .2], [.8, .2], [.8, .6], [.2, .6]];
+    draft.badTop = [2];
+    takeSidelineEightObservation({pointerType: "mouse", point: [.5, .4]});
+    assert.equal(draft.observed.length, 4);
+    takeSidelineEightObservation({pointerType: "mouse", point: [.79, .61]});
+    assert.equal(draft.observed.length, 3);
+    assert.equal(draft.badTop.length, 0);
+    takeSidelineEightObservation({pointerType: "mouse", point: [.3, .3]});
+    assert.equal(draft.observed.length, 4);
+  `, context);
+  const saveSource = fn("saveSidelineEight");
+  assert.ok(!/\bhorizontalFovDeg\s*:/.test(saveSource), "save must not send a manual FOV");
+  assert.ok(!/\bheightM\s*:/.test(saveSource), "save must not send a manual height");
 });
