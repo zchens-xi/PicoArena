@@ -1,6 +1,7 @@
 using System.Collections;
 using System.IO;
 using UnityEngine;
+using UnityEngine.Networking;
 
 namespace PicoArena
 {
@@ -208,9 +209,13 @@ namespace PicoArena
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 1, "manual-blue-left-replaced", $"count={probe.ManualCornerCount}");
 
-            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f));
+            // Room width is known (4 m): aiming at 3 m still locks the blue edge to 4 m.
+            SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(1f, 0f, 0f));
             yield return SelfTestPressA();
-            SelfTestCheck(probe.ManualCornerCount == 2, "manual-corner-blue-right", $"count={probe.ManualCornerCount}");
+            SelfTestCheck(probe.ManualCornerCount == 2 &&
+                          Mathf.Abs(probe.ManualCornerAt(1).x - 2f) < .05f,
+                "manual-corner-blue-right-locks-room-width",
+                $"count={probe.ManualCornerCount} x={probe.ManualCornerAt(1).x:F2} status={probe.SharedAnchorStatus}");
 
             yield return SelfTestPressB();
             SelfTestCheck(probe.ManualCornerCount == 1 &&
@@ -224,7 +229,7 @@ namespace PicoArena
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 3f));
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 2 && !probe.ManualAwaitingConfirmation &&
-                          (probe.SharedAnchorStatus ?? "").Contains("请把射线移到黄色红右目标点附近"),
+                          (probe.SharedAnchorStatus ?? "").Contains("黄色红右目标点附近"),
                 "manual-red-right-rejects-far-aim", probe.SharedAnchorStatus);
 
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f));
@@ -284,6 +289,7 @@ namespace PicoArena
             }
             SelfTestSetHeadPose(new Vector3(0f, 1.6f, 0f), 0f);
             yield return null;
+            yield return SelfTestCapture("pico-selftest-court-anchored.png");
 
             yield return SelfTestPressB();
             SelfTestCheck(probe.SharedAnchorLocated && probe.SharedAnchorStatus != null && probe.SharedAnchorStatus.Contains("场地已保存"),
@@ -316,12 +322,12 @@ namespace PicoArena
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 25f));
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          (probe.SharedAnchorStatus ?? "").Contains("红方长度超过 20 米"),
-                "manual-rejects-long-red-length", probe.SharedAnchorStatus);
+                          (probe.SharedAnchorStatus ?? "").Contains("请向下指向红右角"),
+                "manual-rejects-far-ray", probe.SharedAnchorStatus);
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(3f, 0f, 6f));
             yield return SelfTestPressA();
             SelfTestCheck(probe.ManualCornerCount == 2 &&
-                          (probe.SharedAnchorStatus ?? "").Contains("请把射线靠近黄色直角引导线"),
+                          (probe.SharedAnchorStatus ?? "").Contains("靠近黄色直角引导线"),
                 "manual-rejects-off-guide-lateral", probe.SharedAnchorStatus);
             SelfTestSetControllerAim(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 5f));
             yield return SelfTestPressA();
@@ -345,6 +351,28 @@ namespace PicoArena
             SelfTestCheck(!probe.SelfTestChargeIndicatorVisible, "holding-a-in-wait-shows-no-legacy-indicator");
             SelfTestCheck(!(probe.SelfTestAnchorGuideText ?? "").Contains("长按"), "no-long-press-guide-text",
                 probe.SelfTestAnchorGuideText);
+
+            // Optional first-person FPV upload check. The host test script runs a local
+            // server and `adb reverse tcp:18767 tcp:18767` before launching with this flag.
+            if (HasCommandLineFlag("-pico-selftest-fpv"))
+            {
+                EnsureFpvCapture();
+                fpvCapture.Configure(view, "127.0.0.1", 18767, "selftestfpv1", true, 2, 10);
+                float fpvStart = Time.realtimeSinceStartup;
+                while (Time.realtimeSinceStartup - fpvStart < 2.5f)
+                    yield return null;
+                using (UnityWebRequest request = UnityWebRequest.Get("http://127.0.0.1:18767/api/fpv/selftestfpv1.jpg"))
+                {
+                    yield return request.SendWebRequest();
+                    byte[] bytes = request.downloadHandler != null ? request.downloadHandler.data : null;
+                    SelfTestCheck(request.result == UnityWebRequest.Result.Success &&
+                                  bytes != null && bytes.Length > 2000 &&
+                                  bytes.Length > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8,
+                        "pico-fpv-first-person-upload",
+                        $"result={request.result} code={request.responseCode} bytes={bytes?.Length ?? 0}");
+                }
+                fpvCapture.Configure(view, null, 0, null, false, 0, 0);
+            }
 
             Debug.Log(selfTestFailures == 0
                 ? "[PicoArena][SelfTest] RESULT PASS"

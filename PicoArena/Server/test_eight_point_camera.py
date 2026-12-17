@@ -131,6 +131,65 @@ class TestEightPointPose(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 solve_eight_point({**payload, **changed})
 
+    def test_random_pose_sweep_recovers_exact_camera_pose(self):
+        rng = random.Random(20261217)
+        floor = [[-2., -1.5], [2., -1.7], [1.8, 4.], [-2.2, 3.8]]
+        for case in range(12):
+            width, height = 1280, 720
+            for _attempt in range(200):
+                location = (2.25 + rng.uniform(-1, 1), 2.9 + rng.uniform(-.6, .6),
+                            -7.4 + rng.uniform(-1, 1))
+                pitch = 14 + rng.uniform(-4, 4)
+                yaw = -12 + rng.uniform(-8, 8)
+                roll = 4 + rng.uniform(-2, 2)
+                hfov = 67 + rng.uniform(-5, 5)
+                shared_height = 1.52 + rng.uniform(-.25, .25)
+                a, b, c = map(math.radians, (pitch, yaw, roll))
+                focal_px = width / (2 * math.tan(math.radians(hfov) / 2))
+
+                def image(y):
+                    uv = []
+                    for x, z in floor:
+                        dx, dy, dz = (x - location[0], y - location[1], z - location[2])
+                        vx = math.cos(b) * dx - math.sin(b) * dz
+                        vz = math.sin(b) * dx + math.cos(b) * dz
+                        vy = math.cos(a) * dy + math.sin(a) * vz
+                        depth = -math.sin(a) * dy + math.cos(a) * vz
+                        right = math.cos(c) * vx + math.sin(c) * vy
+                        up = -math.sin(c) * vx + math.cos(c) * vy
+                        uv.append([.5 + right * focal_px / depth / width,
+                                   .5 - up * focal_px / depth / height])
+                    return uv
+
+                bottom, top = image(0.), image(shared_height)
+                def min_edge(pts):
+                    return min(math.hypot((pts[(i + 1) % 4][0] - pts[i][0]) * width,
+                                          (pts[(i + 1) % 4][1] - pts[i][1]) * height)
+                               for i in range(4))
+
+                if (all(.02 <= u <= .98 and .02 <= v <= .98 for u, v in bottom + top)
+                        and min_edge(bottom) > 30 and min_edge(top) > 30):
+                    break
+            else:
+                self.fail(f"could not generate an in-frame scene for case {case}")
+
+            payload = {
+                "method": METHOD, "width": width, "height": height,
+                "floorXZ": floor, "bottomUV": bottom, "topUV": top,
+                "heightM": shared_height, "horizontalFovDeg": hfov,
+                "roomCode": "4829", "anchorId": "marker:0", "cameraKey": f"camera-{case}",
+            }
+            result = solve_eight_point(payload)
+            expected = dict(zip(("posX", "posY", "posZ", "pitch", "yaw", "roll"),
+                                (*location, pitch, yaw, roll)))
+            with self.subTest(case=case):
+                self.assertLess(math.dist(
+                    [result["unity"][key] for key in ("posX", "posY", "posZ")],
+                    [expected[key] for key in ("posX", "posY", "posZ")]), 1e-5)
+                for key in ("pitch", "yaw", "roll"):
+                    self.assertAlmostEqual(result["unity"][key], expected[key], delta=1e-4)
+                self.assertLess(result["rmsPx"], 1e-6)
+
 
 class TestEightPointHTTP(unittest.TestCase):
     def setUp(self):

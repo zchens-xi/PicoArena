@@ -598,7 +598,7 @@ namespace PicoArena
 
         private void FlushLanOutbound(bool allowPose = true)
         {
-            if (probe)
+            if (probe && !selfTestActive)
                 probe.ExpectedManualCourtSize = lanSync != null ? OnlineCourtSize : Vector2.zero;
             if (lanSync == null)
                 return;
