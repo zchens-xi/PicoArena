@@ -63,6 +63,19 @@ jobs:
             diff -u "server/$f" "PicoArena/Server/$f"
           done
 
+      - name: Run dashboard Node UI tests
+        working-directory: server
+        run: node --test test_eight_floor_ui.js test_fpv_capture_ui.js test_hand_contact_ui.js
+
+      - name: Install browser UI test dependencies
+        run: python3 -m pip install --disable-pip-version-check playwright pillow numpy opencv-contrib-python-headless
+
+      - name: Run real-browser eight-point UI test
+        working-directory: server
+        env:
+          CHROME: /usr/bin/google-chrome
+        run: python tests/eight_point_ui/browser_eight.py --server . --out "$RUNNER_TEMP/eight-point-browser"
+
   unity-editmode-tests:
     name: Unity EditMode Tests (2022.3.62f1)
     runs-on: ubuntu-latest
