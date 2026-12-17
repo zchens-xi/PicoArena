@@ -47,6 +47,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install ffmpeg for systemcast tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
       - name: Run Python server unit & protocol tests
         run: python3 -m unittest discover -s server -p "test_*.py" -v
 
