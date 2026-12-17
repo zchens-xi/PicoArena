@@ -226,7 +226,7 @@ namespace PicoArena
             TickCrew(paused);
             ShowRecoveryMessage(paused,
                 lanSync != null && lanSync.HasRoomTraffic
-                    ? "比赛已暂停\n等待设备恢复定位"
+                    ? "比赛已暂停\n等待所有设备就绪"
                     : "连接已中断\n正在重新连接");
             if (paused)
             {
@@ -449,8 +449,6 @@ namespace PicoArena
 
         private bool UpdateTrackingReadiness()
         {
-            bool headTracked = IsTracked(InputDevices.GetDeviceAtXRNode(XRNode.Head));
-            bool focused = !systemPaused && Application.isFocused;
             if (IsTrackingReady())
             {
                 if (trackingReadySince < 0f)
@@ -461,14 +459,28 @@ namespace PicoArena
                 trackingReadySince = -1f;
             }
 
-            bool ready = trackingReadySince >= 0f && Time.unscaledTime - trackingReadySince >= TrackingSettleTime;
+            // The normal post-wake settling interval is not an anchor search.
+            if (trackingReadySince >= 0f)
+            {
+                ShowRecoveryMessage(false);
+                return Time.unscaledTime - trackingReadySince >= TrackingSettleTime;
+            }
+            var headset = InputDevices.GetDeviceAtXRNode(XRNode.Head);
+            if (!hasLocatedArena || systemPaused || !Application.isFocused || !IsTracked(headset)
+                || ReadHeadsetWorn(headset) == false || probe.HasSessionCourt)
+            {
+                ShowRecoveryMessage(false);
+                return false;
+            }
             string roomAnchorStr = (selectedMode == ArenaMode.LanDuel && lanSync != null && lanSync.CurrentRoom != null)
                 ? (lanSync.CurrentRoom.anchorId ?? "")
                 : "";
             bool hasRoomAnchor = !string.IsNullOrEmpty(roomAnchorStr);
             bool isMarkerAnchor = ArenaMarkerAligner.TryParseMarkerAnchorId(roomAnchorStr, out int markerId);
             bool isLbeOrigin = ArenaMarkerAligner.IsLbeOriginAnchorId(roomAnchorStr) || probe.IsLbeOriginMode;
-            string message = isLbeOrigin
+            string message = selectedMode == ArenaMode.LanDuel && lanSync?.JoiningRoom == true && !hasRoomAnchor
+                ? "正在重新连接房间"
+                : isLbeOrigin
                 ? "正在恢复大空间定位\n请确认 PICO 已启用同一份场馆地图"
                 : ArenaProbe.IsManualAnchor(roomAnchorStr) ? probe.SharedAnchorStatus
                 : isMarkerAnchor
@@ -476,8 +488,8 @@ namespace PicoArena
                 : (hasRoomAnchor
                     ? "正在恢复共享空间锚点\n请面向游戏区域"
                     : "正在重新定位空间锚点\n请面向游戏区域");
-            ShowRecoveryMessage(hasLocatedArena && focused && headTracked && !ready, message);
-            return ready;
+            ShowRecoveryMessage(true, message);
+            return false;
         }
 
         private void ShowRecoveryMessage(bool show, string message = null)

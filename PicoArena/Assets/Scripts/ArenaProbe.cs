@@ -137,7 +137,7 @@ namespace PicoArena
         private float? manualFloorHeight;
         private int manualCornerCount;
         private bool manualAwaitingConfirmation;
-        // Only valid while the current tracking origin is continuous.
+        // A confirmed court stays fixed for this app session, keyed by the referee’s court ID.
         private string savedManualAnchor;
         private UnityEngine.Pose savedManualPose;
         private Vector2 savedManualSize;
@@ -218,17 +218,19 @@ namespace PicoArena
             MeasuredCourtSize = Vector2.zero;
         }
 
-        internal void InvalidateManualTrackingOrigin()
+        internal bool HasSessionCourt => IsManualRoomAlignment && savedManualAnchor == currentRoomAnchor;
+
+        internal void SuspendManualTracking()
         {
-            savedManualAnchor = null;
+            // Pause input and discard partial recovery samples, never the confirmed survey.
+            // A sleep can include focus, recenter and disconnect events in any order.
 #if UNITY_ANDROID && !UNITY_EDITOR
-            ResetManualRuntime();
+            manualTracking = false;
+            manualStability.Reset();
+            PauseManualInteraction();
 #endif
-            if (!IsManualRoomAlignment)
-                return;
+            if (!IsManualRoomAlignment || HasSessionCourt) return;
             ResetManualCapture();
-            SharedAnchorLocated = false;
-            hasTrackedPose = false;
             SharedAnchorStatus = ManualFloorPrompt;
         }
 
@@ -279,8 +281,6 @@ namespace PicoArena
             {
 #if UNITY_ANDROID && !UNITY_EDITOR
                 ResetManualRuntime();
-                // A room disconnect may span a tracking reset without a Unity pause event.
-                savedManualAnchor = null;
 #endif
                 ResetManualCapture();
                 manualCornerOffsets = null;
@@ -304,7 +304,7 @@ namespace PicoArena
                     ClearLbeAlignment();
                 if (previousAnchor != currentRoomAnchor)
                 {
-                    if (savedManualAnchor == currentRoomAnchor)
+                    if (HasSessionCourt)
                         RestoreManualCourt();
                     else
                         savedManualAnchor = null;
@@ -691,7 +691,7 @@ namespace PicoArena
                     build.GetStatic<string>("MODEL"), PXR_Plugin.System.ProductName);
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
-            PXR_Plugin.System.RecenterSuccess += InvalidateManualTrackingOrigin;
+            PXR_Plugin.System.RecenterSuccess += SuspendManualTracking;
             PXR_Plugin.System.UserPresenceChangedAction += ManualPresenceChanged;
             SubsystemManager.GetSubsystems(manualInputs);
             foreach (var input in manualInputs) input.trackingOriginUpdated += ManualOriginChanged;
@@ -838,8 +838,11 @@ namespace PicoArena
         private void OnApplicationPause(bool paused)
         {
             manualPaused = paused;
-            InvalidateManualTrackingOrigin();
-            if (paused) return;
+            if (paused)
+            {
+                SuspendManualTracking();
+                return;
+            }
             manualRemoved = false;
             ApplyPassthrough();
             reapplyPassthroughAt = Time.unscaledTime + 0.25f;
@@ -847,8 +850,11 @@ namespace PicoArena
 
         private void OnApplicationFocus(bool focused)
         {
-            InvalidateManualTrackingOrigin();
-            if (!focused) return;
+            if (!focused)
+            {
+                SuspendManualTracking();
+                return;
+            }
             manualRemoved = false;
             if (lbeStatusRead)
             {
@@ -1984,7 +1990,7 @@ namespace PicoArena
         {
             DisposeManualVisuals();
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
-            PXR_Plugin.System.RecenterSuccess -= InvalidateManualTrackingOrigin;
+            PXR_Plugin.System.RecenterSuccess -= SuspendManualTracking;
             PXR_Plugin.System.UserPresenceChangedAction -= ManualPresenceChanged;
             foreach (var input in manualInputs) input.trackingOriginUpdated -= ManualOriginChanged;
             manualInputs.Clear();

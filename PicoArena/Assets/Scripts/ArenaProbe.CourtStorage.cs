@@ -52,10 +52,10 @@ namespace PicoArena
         {
             if (manualRemoved == !worn) return;
             manualRemoved = !worn;
-            InvalidateManualTrackingOrigin();
+            if (!worn) SuspendManualTracking();
         }
 
-        private void ManualOriginChanged(XRInputSubsystem _) => InvalidateManualTrackingOrigin();
+        private void ManualOriginChanged(XRInputSubsystem _) => SuspendManualTracking();
 
         private static Vector3[] CustomBoundary()
         {
@@ -126,7 +126,7 @@ namespace PicoArena
             float now = Time.unscaledTime;
             if (lifetime == null || !ManualHeadTracked())
             {
-                if (manualTracking) InvalidateManualTrackingOrigin();
+                if (manualTracking) SuspendManualTracking();
                 return;
             }
             if (!manualTracking)
@@ -135,10 +135,13 @@ namespace PicoArena
                 manualStarted = now;
                 Debug.Log($"[PicoArena] Court tracking started: {PXR_Plugin.System.ProductName}, legacy={PXR_Plugin.MixedReality.UPxr_UseMRLegacyApi()}");
             }
+            // Once confirmed, even an unavailable or moved SDK anchor must not
+            // replace the live court. Pending saves still run for future launches.
+            if (HasSessionCourt && !manualSaveNeeded) return;
             if (!manualRecordRead) ReadManualRecord();
             // Avoid a JNI permission call on every render frame.
             if (now < manualCheckAt) return;
-            manualCheckAt = now + (SharedAnchorLocated ? .5f : .2f);
+            manualCheckAt = now + (manualSaveNeeded ? .5f : .2f);
             // Match PXR_MixedReality.StartSenseDataProvider. PICO 4 uses AnchorEntity,
             // and its OS may not even define the newer provider's Android permission.
             bool authorized = PXR_Plugin.MixedReality.UPxr_UseMRLegacyApi() ||
@@ -156,7 +159,7 @@ namespace PicoArena
                 manualBusy = false;
                 Debug.LogWarning("[PicoArena] Court anchor request timed out, retrying.");
             }
-            if (SharedAnchorLocated && manualSaveNeeded)
+            if (manualSaveNeeded)
             {
                 if (!authorized)
                     SharedAnchorStatus = manualRecord.HasBoundary ? "已随边界保存 · 空间数据权限未开启" :
@@ -183,17 +186,8 @@ namespace PicoArena
                 manualRecord.TryProject(change, true, recoveredPoints, out fitted)))
             {
                 manualStability.Reset();
-                if (SharedAnchorLocated) InvalidateManualTrackingOrigin();
                 if (now - manualStarted > 5f)
                     SharedAnchorStatus = "未找回原场地 · 请环顾四周，确认空间权限和原边界，短按 A 可重测";
-                return;
-            }
-            if (SharedAnchorLocated)
-            {
-                // Mapping can settle late after wake, even without a recenter callback.
-                if (Vector3.Distance(fitted.position, savedManualPose.position) > .05f ||
-                    Quaternion.Angle(fitted.rotation, savedManualPose.rotation) > 1f)
-                    InvalidateManualTrackingOrigin();
                 return;
             }
             if (usingBoundary != boundary) manualStability.Reset();

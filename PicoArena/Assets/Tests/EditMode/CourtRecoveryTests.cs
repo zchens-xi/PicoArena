@@ -79,8 +79,9 @@ namespace PicoArena.Tests.EditMode
             Assert.IsFalse(filter.Accept(final, 15));
         }
 
-        [Test]
-        public void RecenterWhileDisconnectedInvalidatesInMemoryCourt()
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RepeatedTrackingInterruptionsKeepConfirmedCourtOnlyForSameId(bool disconnect)
         {
             var root = new GameObject("Court recovery");
             try
@@ -91,10 +92,36 @@ namespace PicoArena.Tests.EditMode
                 serialized.ApplyModifiedPropertiesWithoutUndo();
                 const string id = "manual:0f524426393843659ec7fb775ced7661";
                 probe.SetRoomAnchor(id);
-                probe.SaveManualCourt(Pose.identity, new Vector2(4, 6));
-                probe.ClearRoomAnchor();
-                probe.InvalidateManualTrackingOrigin();
-                probe.SetRoomAnchor(id);
+                var pose = new Pose(new Vector3(3, -.42f, 7), Quaternion.Euler(0, 71, 0));
+                var size = new Vector2(4, 6);
+                probe.SaveManualCourt(pose, size);
+                var sample = probe.ManualCourtSampleId;
+                probe.SetDirectorAdjustment(.12f, -.2f, 3f);
+                var adjusted = root.transform.position;
+                var heading = root.transform.rotation;
+
+                for (int i = 0; i < 3; i++)
+                {
+                    probe.SuspendManualTracking();
+                    if (disconnect)
+                    {
+                        probe.ClearRoomAnchor();
+                        Assert.IsFalse(probe.HasSessionCourt);
+                        root.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+                    }
+                    probe.SuspendManualTracking();
+                    probe.SetRoomAnchor(id);
+                    probe.SetDirectorAdjustment(.12f, -.2f, 3f);
+                    Assert.IsTrue(probe.HasSessionCourt);
+                    Assert.IsTrue(probe.RoomAlignmentSettled);
+                    Assert.AreEqual(sample, probe.ManualCourtSampleId);
+                    Assert.AreEqual(size, probe.MeasuredCourtSize);
+                    Assert.AreEqual(adjusted, root.transform.position);
+                    Assert.Less(Quaternion.Angle(heading, root.transform.rotation), .05f);
+                }
+
+                probe.SetRoomAnchor("manual:fd9609c02ddb465981dfea05ac38749d");
+                Assert.IsFalse(probe.HasSessionCourt);
                 Assert.IsFalse(probe.RoomAlignmentSettled);
                 Assert.IsEmpty(probe.ManualCourtSampleId);
             }
