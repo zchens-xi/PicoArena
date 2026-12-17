@@ -421,5 +421,28 @@ namespace PicoArena
                 floorPosition = Vector3.zero;
             floorRotation = SafeLookRotation(fwd, Vector3.up);
         }
+
+        internal const float MenuBoardDepth = 2.45f;
+        internal const float MenuEyeHeight = 1.60f;
+
+        // Shared by VR menu positioning and EditMode tests. The menu root is placed so its
+        // content (authored around local z = MenuBoardDepth) ends up at the requested
+        // distance in front of the viewer, with yaw following the flat view direction.
+        internal static void ComputeMenuLocalPose(Vector3 playerLocal, Vector3 forwardLocal,
+            float distance, bool eyeHeightRelative, out Vector3 localPosition, out Quaternion localRotation)
+        {
+            float fx = IsFinite(forwardLocal.x) ? forwardLocal.x : 0f;
+            float fz = IsFinite(forwardLocal.z) ? forwardLocal.z : 0f;
+            Vector3 flatFwd = new Vector3(fx, 0f, fz);
+            if (flatFwd.sqrMagnitude < 0.0001f || !IsFinite(flatFwd.sqrMagnitude))
+                flatFwd = Vector3.forward;
+            else
+                flatFwd.Normalize();
+
+            localRotation = SafeLookRotation(flatFwd, Vector3.up);
+            float heightOffset = eyeHeightRelative ? playerLocal.y - MenuEyeHeight : 0f;
+            localPosition = new Vector3(playerLocal.x, heightOffset, playerLocal.z)
+                + flatFwd * (distance - MenuBoardDepth);
+        }
     }
 }

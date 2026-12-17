@@ -150,12 +150,19 @@ namespace PicoArena
             }
             wifiLock = new PicoAndroidWifiLock();
             InitLanIfRequested();
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!isCapturing && HasCommandLineFlag("-pico-selftest"))
+                StartCoroutine(RunPicoSelfTest());
+#endif
         }
 
         private void Update()
         {
             if (stage == null)
                 return;
+
+            if (selfTestActive)
+                ApplySelfTestPose();
 
             stage.SetPracticeLaunchPadsVisible(selectedMode != ArenaMode.LanDuel);
             bool ready = isDesktop || UpdateTrackingReadiness();
@@ -401,6 +408,8 @@ namespace PicoArena
 
         private bool IsTrackingReady()
         {
+            if (selfTestForceReady)
+                return true;
             InputDevice headset = InputDevices.GetDeviceAtXRNode(XRNode.Head);
             bool focused = !systemPaused && Application.isFocused;
             if (!focused || !IsTracked(headset) || ReadHeadsetWorn(headset) == false)

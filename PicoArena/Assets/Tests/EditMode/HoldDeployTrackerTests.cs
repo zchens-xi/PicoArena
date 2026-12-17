@@ -90,5 +90,24 @@ namespace PicoArena.Tests.EditMode
             Assert.AreEqual(HoldDeployAction.Canceled, tracker.Advance(true, anchored: false, combatActive: false, requestInFlight: true, 0.05f));
             Assert.IsFalse(tracker.IsCharging);
         }
+
+        [Test]
+        public void IndicatorVisibility_RequiresAnActiveHoldNotJustAnUnanchoredRoom()
+        {
+            Assert.IsFalse(HoldDeployTracker.ShouldShowIndicator(false, true, false, false, 0f));
+            Assert.IsFalse(HoldDeployTracker.ShouldShowIndicator(false, false, true, false, 0f));
+            Assert.IsTrue(HoldDeployTracker.ShouldShowIndicator(false, false, false, false, 0f));
+            Assert.IsTrue(HoldDeployTracker.ShouldShowIndicator(true, true, true, false, 0f));
+            Assert.IsTrue(HoldDeployTracker.ShouldShowIndicator(false, true, true, true, 0f));
+            Assert.IsTrue(HoldDeployTracker.ShouldShowIndicator(false, true, true, false, 0.01f));
+        }
+
+        [Test]
+        public void LongPressBoundary_IsExactlyInitialHoldSeconds()
+        {
+            Assert.IsFalse(HoldDeployTracker.IsLongPress(10.0, 10.799));
+            Assert.IsTrue(HoldDeployTracker.IsLongPress(10.0, 10.81));
+            Assert.IsTrue(HoldDeployTracker.IsLongPress(10.0, 11.5));
+        }
     }
 }

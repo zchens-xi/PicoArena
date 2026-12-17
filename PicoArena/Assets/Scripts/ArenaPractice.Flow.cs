@@ -184,14 +184,10 @@ namespace PicoArena
             }
             Vector3 playerLocal = stage.Root.InverseTransformPoint(view.transform.position);
             Vector3 fwdLocal = stage.Root.InverseTransformDirection(view.transform.forward);
-            Vector3 flatFwd = new Vector3(fwdLocal.x, 0f, fwdLocal.z);
-            if (flatFwd.sqrMagnitude < 0.0001f)
-                flatFwd = Vector3.forward;
-            flatFwd.Normalize();
-
-            menuRoot.localRotation = ArenaSpace.SafeLookRotation(flatFwd, Vector3.up);
-            float heightOffset = frontMenu ? playerLocal.y - 1.60f : 0f;
-            menuRoot.localPosition = new Vector3(playerLocal.x, heightOffset, playerLocal.z) + flatFwd * (distance - 2.45f);
+            ArenaSpace.ComputeMenuLocalPose(playerLocal, fwdLocal, distance, frontMenu,
+                out Vector3 localPosition, out Quaternion localRotation);
+            menuRoot.localRotation = localRotation;
+            menuRoot.localPosition = localPosition;
         }
 
         private void PositionPracticeSetupPanel()

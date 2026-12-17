@@ -482,5 +482,94 @@ namespace PicoArena.Tests.EditMode
             Assert.IsFalse(ArenaSpace.InOnlineOrbBounds(new Vector3(4.6f, 0.05f, 5.81f)));
         }
 
+        [Test]
+        public void MenuLocalPosePlacesBoardAtRequestedDistanceAndFollowsFlatViewYaw()
+        {
+            Vector3 arenaPos = new Vector3(2f, 0f, 3f);
+            Quaternion arenaRot = Quaternion.Euler(0f, 40f, 0f);
+            Vector3 viewPos = new Vector3(1f, 1.7f, 1f);
+            Quaternion viewRot = Quaternion.Euler(12f, 100f, 0f);
+            Vector3 playerLocal = Quaternion.Inverse(arenaRot) * (viewPos - arenaPos);
+            Vector3 forwardLocal = Quaternion.Inverse(arenaRot) * (viewRot * Vector3.forward);
+
+            ArenaSpace.ComputeMenuLocalPose(playerLocal, forwardLocal, 1.95f, false,
+                out Vector3 localPos, out Quaternion localRot);
+            Vector3 boardWorld = arenaPos + arenaRot * (localPos + localRot * new Vector3(0f, 0f, ArenaSpace.MenuBoardDepth));
+            Vector3 flatView = Vector3.ProjectOnPlane(viewRot * Vector3.forward, Vector3.up).normalized;
+            Vector3 flatToBoard = Vector3.ProjectOnPlane(boardWorld - viewPos, Vector3.up);
+            Assert.That(Vector3.Dot(flatToBoard.normalized, flatView), Is.GreaterThan(0.9999f));
+            Assert.That(flatToBoard.magnitude, Is.EqualTo(1.95f).Within(1e-3f));
+            Assert.That(Quaternion.Angle(arenaRot * localRot, Quaternion.LookRotation(flatView, Vector3.up)),
+                Is.LessThan(0.05f));
+        }
+
+        [Test]
+        public void MenuLocalPoseEyeHeightModeMovesWithViewerButFloorModeDoesNot()
+        {
+            Vector3 forward = new Vector3(0f, 0f, 1f);
+            ArenaSpace.ComputeMenuLocalPose(new Vector3(1f, 1.7f, 2f), forward, 1.95f, false,
+                out Vector3 floorPos, out _);
+            ArenaSpace.ComputeMenuLocalPose(new Vector3(1f, 1.7f, 2f), forward, 1.95f, true,
+                out Vector3 eyePos, out _);
+            Assert.That(floorPos.y, Is.EqualTo(0f).Within(1e-5f));
+            Assert.That(eyePos.y, Is.EqualTo(0.1f).Within(1e-5f));
+
+            // Degenerate vertical view direction must still produce a stable forward-facing pose.
+            ArenaSpace.ComputeMenuLocalPose(Vector3.zero, Vector3.up, 1.95f, false,
+                out Vector3 fallbackPos, out Quaternion fallbackRot);
+            Assert.That(fallbackRot, Is.EqualTo(Quaternion.identity));
+            Assert.That(fallbackPos.z, Is.EqualTo(1.95f - ArenaSpace.MenuBoardDepth).Within(1e-4f));
+        }
+
+        [Test]
+        public void ManualCourtSurvey_PlacesSnapsUndoesAndConfirmsExpectedSize()
+        {
+            var root = new GameObject("Manual survey state test");
+            try
+            {
+                var probe = root.AddComponent<ArenaProbe>();
+                var serialized = new SerializedObject(probe);
+                serialized.FindProperty("arenaRoot").objectReferenceValue = root.transform;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+
+                probe.ResetManualSurveyStateForTests();
+                probe.ExpectedManualCourtSize = new Vector2(4f, 6f);
+                probe.SetManualFloorHeightForTests(0f);
+
+                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(-2f, 0f, 0f)));
+                Assert.AreEqual(1, probe.ManualCornerCount);
+                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 0f)));
+                Assert.AreEqual(2, probe.ManualCornerCount);
+                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f)));
+                Assert.AreEqual(4, probe.ManualCornerCount);
+                Assert.IsTrue(probe.ManualAwaitingConfirmation);
+                Vector2 measuredBeforeConfirm = probe.MeasureManualRectangle();
+                Assert.That(measuredBeforeConfirm.x, Is.EqualTo(4f).Within(1e-3f));
+                Assert.That(measuredBeforeConfirm.y, Is.EqualTo(6f).Within(1e-3f));
+
+                Assert.IsTrue(probe.TryUndoManualCorner());
+                Assert.AreEqual(2, probe.ManualCornerCount);
+                Assert.IsFalse(probe.ManualAwaitingConfirmation);
+                Assert.That(probe.SharedAnchorStatus, Does.Contain("已撤回红右角"));
+
+                probe.PlaceManualCorner(MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(2f, 0f, 6f)));
+                Assert.IsTrue(probe.ManualAwaitingConfirmation);
+                probe.ConfirmManualCourt();
+                Assert.IsTrue(probe.SharedAnchorLocated);
+                Assert.IsFalse(probe.ManualAwaitingConfirmation);
+                Assert.That(probe.MeasuredCourtSize.x, Is.EqualTo(4f).Within(1e-3f));
+                Assert.That(probe.MeasuredCourtSize.y, Is.EqualTo(6f).Within(1e-3f));
+
+                Assert.IsFalse(probe.TryUndoManualCorner());
+                Assert.That(probe.SharedAnchorStatus, Does.Contain("场地已保存"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+            }
+        }
+
+        private static Ray MakeRay(Vector3 origin, Vector3 target) =>
+            new Ray(origin, (target - origin).normalized);
     }
 }
