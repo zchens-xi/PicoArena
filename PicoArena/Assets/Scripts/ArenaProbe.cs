@@ -143,6 +143,9 @@ namespace PicoArena
             anchorId != null && anchorId.StartsWith("manual:", System.StringComparison.Ordinal);
         internal System.Func<bool> PracticeTrackingAllowed { private get; set; }
         internal System.Func<bool> ManualDeploymentAllowed { private get; set; }
+        // Drag/re-measure of an already placed four-corner court is also allowed while
+        // waiting in a room, without enabling the legacy hold-A deployment flow there.
+        internal System.Func<bool> ManualCourtEditAllowed { private get; set; }
         internal bool SharedAnchorLocated { get; private set; }
         internal bool RoomAlignmentSettled => SharedAnchorLocated && (!markerFilter.IsLocked || !isAligning);
         internal string PublishedAnchorId { get; private set; } = "";
@@ -1052,7 +1055,7 @@ namespace PicoArena
         {
             UpdateManualStorage();
             InputDevice right = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
-            if (!manualTracking || IsCombatActive || (SharedAnchorLocated && ManualDeploymentAllowed?.Invoke() != true) ||
+            if (!manualTracking || IsCombatActive || (SharedAnchorLocated && ManualCourtEditAllowed?.Invoke() != true) ||
                 !Application.isFocused || !mainCam || !mainCam.transform.parent ||
                 !right.TryGetFeatureValue(CommonUsages.primaryButton, out bool pressed) ||
                 !right.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) || !tracked ||

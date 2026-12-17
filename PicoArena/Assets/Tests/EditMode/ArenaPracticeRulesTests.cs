@@ -227,5 +227,19 @@ namespace PicoArena.Tests.EditMode
             practice.CyclePracticeExtraDistance();
             Assert.AreEqual(0, practice.practiceExtraDistance);
         }
+
+        [Test]
+        public void MultiplayerWait_NeverShowsLegacyHoldDeployWhileManualCourtEditStillWorks()
+        {
+            Assert.IsFalse(ArenaPractice.AllowsLegacyHoldDeploy(FlowState.OnlineRoomWait, ArenaMode.LanDuel));
+            Assert.IsFalse(ArenaPractice.AllowsLegacyHoldDeploy(FlowState.OnlineRoomBrowse, ArenaMode.LanDuel));
+            Assert.IsFalse(ArenaPractice.AllowsLegacyHoldDeploy(FlowState.PracticeSetup, ArenaMode.LanDuel));
+            Assert.IsTrue(ArenaPractice.AllowsLegacyHoldDeploy(FlowState.PracticeSetup, ArenaMode.PveCampaign));
+
+            // Manual court editing (short-press A / corner drag) still works while waiting.
+            Assert.IsTrue(ArenaPractice.AllowsManualCourtEdit(FlowState.OnlineRoomWait));
+            Assert.IsTrue(ArenaPractice.AllowsManualCourtEdit(FlowState.PracticeSetup));
+            Assert.IsFalse(ArenaPractice.AllowsManualCourtEdit(FlowState.OnlineRoomBrowse));
+        }
     }
 }

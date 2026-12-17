@@ -112,7 +112,8 @@ namespace PicoArena
             }
             probe.CombatActiveProvider = () => flowState == FlowState.Countdown || flowState == FlowState.Playing;
             probe.PracticeTrackingAllowed = () => selectedMode != ArenaMode.LanDuel;
-            probe.ManualDeploymentAllowed = () => flowState == FlowState.PracticeSetup || flowState == FlowState.OnlineRoomWait;
+            probe.ManualDeploymentAllowed = () => AllowsLegacyHoldDeploy(flowState, selectedMode);
+            probe.ManualCourtEditAllowed = () => AllowsManualCourtEdit(flowState);
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
@@ -200,6 +201,7 @@ namespace PicoArena
                 {
                     RefreshDirectorPanel();
                     AnimateSpatialButtons();
+                    RepositionActiveMenuForPlayer();
                     ReadControllerInput();
                 }
                 return;
@@ -316,6 +318,11 @@ namespace PicoArena
 
             // Phase 4: Flush outbound POSE, PING, staggered FIRE retries, TRACKING, and on-demand FPV
             FlushLanOutbound(allowPose: true);
+
+            // Keep every interactive VR panel (menus, room board, calibration instructions)
+            // framed in front of the viewer even after an anchor or manual court locks the arena.
+            if (!isDesktop && !isCapturing)
+                RepositionActiveMenuForPlayer();
 
             stage.UpdateHudPose(view.transform, DamageFeedback);
             stage.SetScore(Score, Seconds, ActiveChain, HitFeedback, shieldHp, IsOverdrive, stageTime, BuildHudExtraLine(), detectShieldBreak: !AuthoritativeCombat, lessonHud: parryLesson != ParryLesson.Off);
@@ -1217,6 +1224,14 @@ namespace PicoArena
 
         // Same inclusive shield-up window as PARRY_WINDOW_SEC on the authoritative LAN server.
         internal static bool IsTimedParry(float shieldAge) => shieldAge >= 0f && shieldAge <= 0.38f;
+
+        // Multiplayer rooms calibrate with the four-corner survey (short press A). The old
+        // hold-A local-anchor prompt must stay out of every online flow state.
+        internal static bool AllowsLegacyHoldDeploy(FlowState state, ArenaMode mode) =>
+            mode != ArenaMode.LanDuel && state == FlowState.PracticeSetup;
+
+        internal static bool AllowsManualCourtEdit(FlowState state) =>
+            state == FlowState.PracticeSetup || state == FlowState.OnlineRoomWait;
 
         private void AdvanceEnemyShots(float deltaTime)
         {

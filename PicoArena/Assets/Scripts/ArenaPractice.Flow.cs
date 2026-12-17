@@ -156,6 +156,8 @@ namespace PicoArena
                 case FlowState.Summary:
                     if (summaryRoot && summaryRoot.gameObject.activeSelf)
                         PositionMenuInFrontOfPlayer(summaryRoot);
+                    if (crewReceipt && crewReceipt.gameObject.activeSelf)
+                        PositionMenuInFrontOfPlayer(crewReceipt);
                     break;
             }
         }
