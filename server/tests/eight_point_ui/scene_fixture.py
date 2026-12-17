@@ -9,7 +9,8 @@ W,H=1280,720
 POS=(1.0,2.4,-6.5)
 ANGLES=(12.,-6.,2.)
 HFOV,HEIGHT=67.,1.5
-FLOOR=[(-2,-1.5),(2,-1.5),(2,4),(-2,4)]
+# Must match the dashboard's room court layout: width 4 m, length 5.5 m, centred on z=1.55.
+FLOOR=[(-2,-1.2),(2,-1.2),(2,4.3),(-2,4.3)]
 def project(x,y,z):
     p,a,r=np.radians(ANGLES); cp,sp=np.cos(p),np.sin(p); ca,sa=np.cos(a),np.sin(a); cr,sr=np.cos(r),np.sin(r)
     # Construct Earth→camera axes explicitly; no dashboard/solver functions involved.
