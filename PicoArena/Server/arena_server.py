@@ -285,7 +285,7 @@ UDP_DSCP_EF_TOS = 0xB8         # DSCP EF (46) -> WMM AC_VO low-latency Wi-Fi que
 COURT_MIN_X = -3.45
 COURT_MAX_X = 3.45
 COURT_MID_Z = 1.55
-COURT_SIZE_TOLERANCE = 0.30
+LIVE_COURT_TOLERANCE = 0.30
 BLUE_MIN_Z = -2.2
 BLUE_MAX_Z = 1.15
 RED_MIN_Z = 1.95
@@ -776,6 +776,9 @@ class PlayerState:
     calibration_revision: int = 0
     court_corner_offsets: Tuple[float, ...] = ()
     court_sample_id: str = ""
+    measured_court: Optional[Tuple[float, float]] = None
+    last_valid_sample: str = ""
+    retired_samples: Deque[str] = field(default_factory=lambda: collections.deque(maxlen=32))
     headset_worn: Optional[bool] = None
 
     head_pos: List[float] = field(default_factory=lambda: [0.0, 1.60, 0.0])
@@ -1892,6 +1895,7 @@ class ArenaRoom:
         self.state = STATE_WAITING
         self.anchor_id = ""
         self.court_size: Optional[Tuple[float, float]] = None
+        self.court_source = ""
         self.manual_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
         # A client ID lasts one process. Only a recovered survey can identify its corrections after restart.
         self.sample_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
@@ -1955,28 +1959,44 @@ class ArenaRoom:
             and abs(position[2] - COURT_MID_Z) <= self.court_size[1] / 2
         )
 
-    def accept_court_measurement(self, body: Dict[str, Any], *, allow_resize: bool = False) -> bool:
+    def accept_court_measurement(self, body: Dict[str, Any], *,
+                                 player: Optional[PlayerState] = None) -> bool:
         width, length = body.get("courtWidth"), body.get("courtLength")
         if type(width) not in (float, int) or type(length) not in (float, int):
             return False
         if not (2.0 <= width <= 20.0 and 3.0 <= length <= 20.0):
             return False
-        # A deliberate solo re-survey may replace a persisted size. Compare the
-        # previous dimensions so delayed tracking packets cannot undo a newer edit.
-        old = body.get("replaceCourt")
-        resize = (allow_resize and self.state == STATE_WAITING and self.court_size is not None
-                  and isinstance(old, list) and len(old) == 2
-                  and all(type(v) in (int, float) and abs(v - ref) <= .00051
-                          for v, ref in zip(old, self.court_size))
-                  and (width, length) != self.court_size
-                  and sum(p.device == "PICO" and not p.is_bot for p in self.players.values()) == 1)
-        if self.court_size is None or resize:
-            if self.state != STATE_WAITING:
-                return False
-            self.court_size = (width, length)
-            self.push_event(f"四角实测场地尺寸已更新为 {width:.2f} × {length:.2f} 米", "info")
-        return all(abs(value - reference) <= COURT_SIZE_TOLERANCE + 1e-6
-                   for value, reference in zip((width, length), self.court_size))
+        size = (width, length)
+        if self.state != STATE_WAITING:
+            # Freeze the playing area during a match, including pauses.
+            return self.court_size is not None and all(
+                abs(v - ref) <= LIVE_COURT_TOLERANCE + 1e-6 for v, ref in zip(size, self.court_size))
+
+        if player is not None:
+            # A saved size has no live owner. The first valid report replaces it.
+            # Later heartbeats from other headsets must never alternate the bounds.
+            source = self.players.get(self.court_source)
+            sample = body.get("courtSampleId")
+            resurvey = (sample != player.last_valid_sample if sample else player.measured_court != size)
+            resurvey = player.measured_court is not None and resurvey
+            player.measured_court = size
+            if source is not None and source is not player and source.tracking and not resurvey:
+                return True
+            self.court_source = player.client_id
+
+        if self.court_size != size:
+            self.court_size = size
+            if player is not None:
+                self.push_event(f"四角实测场地尺寸已更新为 {width:.2f} × {length:.2f} 米", "info", actor=player)
+        return True
+
+    def live_court_conflict(self, now: float) -> bool:
+        if not self.anchor_id.startswith("manual:"):
+            return False
+        sizes = [p.measured_court for p in self.players.values()
+                 if p.device == "PICO" and not p.is_bot and p.measured_court is not None
+                 and p.is_located(self.anchor_id, now)]
+        return any(max(axis) - min(axis) > LIVE_COURT_TOLERANCE + 1e-6 for axis in zip(*sizes))
 
     def ready_to_play(self, now: float) -> bool:
         if self.anchor_id.startswith("manual:") and (self.court_size is None or not self.players):
@@ -1985,7 +2005,8 @@ class ArenaRoom:
             return False
         if not self.players:
             return True
-        return all(p.is_located(self.anchor_id, now) for p in self.players.values())
+        return (all(p.is_located(self.anchor_id, now) for p in self.players.values())
+                and not self.live_court_conflict(now))
 
     def push_event(self, text: str, kind: str = "info", *, actor: Optional[PlayerState] = None,
                    team: Optional[int] = None) -> None:
@@ -2152,6 +2173,14 @@ class ArenaRoom:
         cid = normalize_client_id(client_id)
         player = self.players.pop(cid, None)
         if player is not None:
+            if self.court_source == cid:
+                self.court_source = ""
+                if self.state == STATE_WAITING:
+                    for other in self.players.values():
+                        if other.tracking and other.measured_court is not None:
+                            self.court_source = other.client_id
+                            self.court_size = other.measured_court
+                            break
             self.push_event(f"{player.name} left room {self.code}", "leave")
         return player
 
@@ -2565,6 +2594,7 @@ class ArenaRoom:
             "courtWidth": self.court_size[0] if self.court_size else 0,
             "courtLength": self.court_size[1] if self.court_size else 0,
             "canStart": self.ready_to_play(now),
+            "courtConflict": self.live_court_conflict(now),
             "serverTime": round(time.time(), 3),
             "players": players_out,
             "orbs": [o.to_dict() for o in self.orbs],
@@ -4400,6 +4430,9 @@ class ArenaServer:
             room, player = self._resolve_tracking_sender(body.get("id"), addr)
             if room is None or player is None:
                 return
+            sample = body.get("courtSampleId")
+            if isinstance(sample, str) and sample in player.retired_samples:
+                return  # A late UDP report cannot restore a superseded survey.
             prev_located = player.is_located(room.anchor_id, now)
             player.last_seen = now
             player.tracking = body.get("located") is True
@@ -4415,7 +4448,6 @@ class ArenaServer:
             previous_court = room.court_size
             restored_offset = False
             if room.anchor_id.startswith("manual:") and player.device == "PICO":
-                sample = body.get("courtSampleId")
                 valid_sample = isinstance(sample, str) and re.fullmatch(r"[0-9a-f]{32}", sample)
                 if (player.tracking and anchor_id == room.anchor_id and valid_sample
                         and not player.calibration_revision and sample in room.sample_offsets):
@@ -4427,12 +4459,14 @@ class ArenaServer:
                 revision = body.get("offsetRevision", 0)
                 player.tracking = (player.tracking and anchor_id == room.anchor_id
                                    and type(revision) is int and revision == player.calibration_revision
-                                   and room.accept_court_measurement(body, allow_resize=bool(
-                                       valid_sample and sample != player.court_sample_id and not player.is_bot)))
-                if anchor_id == room.anchor_id and sample == "":
-                    player.court_sample_id = ""
-                elif player.tracking and valid_sample:
+                                   and (sample is None or bool(valid_sample))
+                                   and room.accept_court_measurement(body, player=player))
+                if anchor_id == room.anchor_id and (sample == "" or (player.tracking and valid_sample)):
                     player.court_sample_id = sample
+                if player.tracking and valid_sample:
+                    if player.last_valid_sample and player.last_valid_sample != sample:
+                        player.retired_samples.append(player.last_valid_sample)
+                    player.last_valid_sample = sample
                     if player.calibration_revision and sample not in room.sample_offsets:
                         room.sample_offsets[sample] = room.manual_offsets[player.client_id]
                         self._save_court(room)
@@ -6365,7 +6399,9 @@ class ArenaServer:
                                 cd_val = DEFAULT_COUNTDOWN_SEC
                             if err_resp is None and (room.has_pico_players() or room.anchor_id.startswith("manual:")) and not room.ready_to_play(now):
                                 err_resp = (
-                                    {"error": "场地或头显尚未就绪，请查看候场列表中的头显状态"
+                                    {"error": "当前头显实测尺寸不一致，请核对四角地贴"
+                                              if room.live_court_conflict(now)
+                                              else "场地或头显尚未就绪，请查看候场列表中的头显状态"
                                               if room.anchor_id.startswith("manual:")
                                               else "有头显尚未完成同场定位，请让每台头显扫描同一张场地标定纸"
                                               if not room.anchor_id or room.anchor_id.startswith("marker:")
@@ -6481,6 +6517,7 @@ class ArenaServer:
                                     else:
                                         if room.anchor_id != norm_anchor:
                                             room.court_size = None
+                                            room.court_source = ""
                                             room.manual_offsets.clear()
                                             room.sample_offsets.clear()
                                             room.manual_confirmations.clear()
@@ -6493,6 +6530,9 @@ class ArenaServer:
                                                     participant.calibration_revision = 0
                                                     participant.court_corner_offsets = ()
                                                     participant.court_sample_id = ""
+                                                    participant.measured_court = None
+                                                    participant.last_valid_sample = ""
+                                                    participant.retired_samples.clear()
                                         room.anchor_id = norm_anchor
                                         server_ref._save_court(room)
                                         if norm_anchor == LBE_ORIGIN_ANCHOR_ID:

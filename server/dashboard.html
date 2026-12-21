@@ -783,7 +783,7 @@
             <span class="sideline-floor-help">顺序：<strong>1 蓝左 → 2 蓝右 → 3 红右 → 4 红左</strong>；拖框内可整体移动。</span>
           </div>
           <div class="sideline-eight-actions" id="sidelineEightActions" hidden>
-            <span class="sideline-eight-help"><strong>青色 1–4：拖到地面四角</strong>；<strong>黄色 1↑–4↑：整体拖动对齐顶部高度</strong>；点「记录顶部实测点」后依次点四个顶部点（顺序不限）。</span>
+            <span class="sideline-eight-help"><strong>青色 1–4 对齐地贴中心。</strong>没有等高标杆时，可仅用地面四点保存。<em>黄圈是预测位置。</em>八点标定请点击各地贴正上方同一高度的实体标记，顺序不限。</span>
             <div class="sideline-actions">
               <label title="整个矩形场地的宽度：蓝左到蓝右">场地宽 <input id="sidelineEightWidth" type="number" min=".5" max="20" step="any" value="4" required> 米</label>
               <label title="整个矩形场地的长度：蓝边到红边">场地长 <input id="sidelineEightLength" type="number" min=".5" max="20" step="any" value="5.5" required> 米</label>
@@ -792,6 +792,7 @@
               <label hidden><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
             </div>
             <p class="sideline-eight-help">固定摄像头、不要变焦。宽长是整块场地（默认取头显校准，可改）。</p>
+            <span class="sideline-eight-help" style="color:#ffdb83" id="sidelineEightSizeNote" hidden></span>
             <span id="sidelineEightCorners" class="sideline-eight-help"></span>
             <details class="sideline-eight-world" id="sidelineEightWorld" hidden>
               <summary>非矩形场地／编辑实测地面点</summary>
@@ -821,6 +822,7 @@
               <button class="btn btn-xs" id="sidelineEightMeasure" type="button">记录顶部实测点</button>
               <button class="btn btn-xs" id="sidelineEightUndo" type="button" hidden>撤销最后一项实测</button>
               <button class="btn btn-xs btn-primary" id="sidelineEightSave" type="button" disabled>解算并保存</button>
+              <button class="btn btn-xs" id="sidelineEightFloorOnly" type="button" title="仅对齐地面，离地高度为估算值">仅用地面四点保存</button>
               <button class="btn btn-xs" id="sidelineEightCancel" type="button">取消八点</button>
             </div>
           </div>
@@ -857,7 +859,7 @@
             <span class="yolo-meta" id="sidelineYoloMeta" aria-live="polite"></span>
           </div>
           </details>
-          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点，自动算好相机。</small>
+          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：先对齐四个地贴，有等高标杆再点四个真实杆顶，自动算好相机。</small>
         </section>
 
         <div class="fpv-layer" id="fpvLayer">
@@ -2605,9 +2607,9 @@
 
   function isSidelineCalibrationCompatible(cal) {
     if (cal?.method === "aruco-origin" && cal?.verification?.status !== "verified") return false;
-    if (cal?.method === "8-point-shared-height" && sidelineKey && (cal.width !== sidelineVideo.videoWidth
+    if (["8-point-shared-height", "4-point-floor"].includes(cal?.method) && sidelineKey && (cal.width !== sidelineVideo.videoWidth
         || cal.height !== sidelineVideo.videoHeight)) return false;
-    if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin", "8-point-shared-height"].includes(cal?.method)) {
+    if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin", "8-point-shared-height", "4-point-floor"].includes(cal?.method)) {
       return cal.roomCode === roomState?.code && (cal.anchorId || "") === (roomState?.anchorId || "")
         && (!sidelineKey || cal.cameraKey === sidelineKey);
     }
@@ -2709,7 +2711,7 @@
         : `已载入标定（误差 ${savedError.toFixed(1)} 像素）。相机或场地移动后请重新标定。`);
       maybeAutoHideSidelineOutput();
     } else if (key) {
-      sidelineMessage(roomState ? "摄像头已连接。点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点。" : "摄像头已连接，等待比赛房间。");
+      sidelineMessage(roomState ? "摄像头已连接。点「八点标定」：先对齐四个地贴，有等高标杆再点四个真实杆顶。" : "摄像头已连接，等待比赛房间。");
       if (roomState) pullServerSidelineCalibrationIfEmpty(key);
     }
     updateYoloMetaBadge();
@@ -2884,6 +2886,14 @@
       ? "地面点顺序：1 蓝左 → 2 蓝右 → 3 红右 → 4 红左"
       : "地面四点必须按环绕顺序排列，不能交叉或重合。";
     const valid = floorValid;
+    $("sidelineEightFloorOnly").disabled = !valid || !draft.guideMatrix || draft.saving || !!draft.drag || !!draft.worldDrag;
+    const sizeNote = $("sidelineEightSizeNote");
+    const room = typeof roomState === "undefined" ? null : roomState;
+    sizeNote.hidden = !room?.courtWidth || !room?.courtLength || draft.customWorld || !floorValid ||
+      (Math.abs(draft.world[1][0] - draft.world[0][0] - room.courtWidth) < .01 &&
+       Math.abs(draft.world[2][2] - draft.world[1][2] - room.courtLength) < .01);
+    sizeNote.textContent = sizeNote.hidden ? "" : "头显场地为 " + room.courtWidth.toFixed(3) + " × " +
+      room.courtLength.toFixed(3) + " 米。请核对 1 到 2 的宽和 2 到 3 的长，避免叠加错位。";
     for (const id of ["sidelineEightHeight", "sidelineEightFov", "sidelineEightWidth", "sidelineEightLength", "sidelineEightMeasured"])
       $(id).disabled = draft.saving || draft.measuring;
     $("sidelineEightWidth").disabled ||= draft.customWorld;
@@ -2901,12 +2911,12 @@
     sidelineEditorCanvas().toggleAttribute("data-eight-observing", draft.measuring);
     if (draft.saving) sidelineMessage("正在解算八点并保存…");
     else if (draft.measuring && draft.observed.length < 4) {
-      sidelineMessage("点第 " + (draft.observed.length + 1) + " 个顶部点（共 4 个，顺序不限）。");
+      sidelineMessage("请点第 " + (draft.observed.length + 1) + " 个真实杆顶。黄圈仅供参考，共 4 个，顺序不限。");
     } else if (draft.measuring) {
       sidelineMessage("四个顶部点已记录，点「解算并保存」。");
     } else if (!floorValid) sidelineMessage("地面四点没摆好：不要交叉或重叠，按 1→2→3→4 绕场一圈。");
     else if (!draft.guideMatrix) sidelineMessage("地面四点没摆好，请重新拖一下青色点。");
-    else sidelineMessage("先拖青色 1–4 对地面四角；拖黄点对齐顶部高度；再点「记录顶部实测点」。");
+    else sidelineMessage("先对齐青色四角。有等高标杆可继续八点标定，只有地贴可选「仅用地面四点保存」。");
   }
 
   function clearSidelineEight() {
@@ -3077,6 +3087,45 @@
     refreshSidelineEight();
   }
 
+  async function saveEightFloorOnly() {
+    const draft = sidelineEightDraft;
+    if (!isCurrentSidelineEight(draft) || !draft.guideMatrix || $("sidelineEightFloorOnly").disabled ||
+        draft.saving || !validEightFloorWorld(draft.world)) return;
+    const note = $("sidelineEightSizeNote").textContent;
+    if (!window.confirm((note ? note + "\n" : "") +
+        "只使用青色四角对齐地面，人物和特效的离地高度可能有偏差。保存会替换当前机位标定。继续吗？")) return;
+    if (!isCurrentSidelineEight(draft)) return;
+    draft.saving = true;
+    refreshSidelineEight();
+    sidelineMessage("正在保存地面四点…");
+    try {
+      const result = await api("POST", "/api/sideline/calibration", {
+        method: "4-point-floor", quality: "APPROXIMATE", matrix: draft.guideMatrix,
+        width: draft.width, height: draft.height, cameraKey: draft.cameraKey,
+        roomCode: draft.roomCode, anchorId: draft.anchorId,
+        delayMs: clamp(Number($("sidelineDelay").value || 0), 0, 500)
+      });
+      if (!isCurrentSidelineEight(draft)) return;
+      const cal = result.calibration;
+      if (result.ok !== true || cal?.method !== "4-point-floor" || !isSidelineCalibrationCompatible(cal)
+          || cal.matrix?.length !== 3 || !cal.matrix.every(row => row.length === 4 && row.every(Number.isFinite)))
+        throw new Error("服务器未确认地面四点");
+      sidelineEightSaved = null;
+      sidelineCalibration = cal.matrix;
+      sidelineCalibDims = [draft.width, draft.height];
+      try { localStorage.setItem("pico-sideline-v1:" + draft.cameraKey, JSON.stringify(cal)); } catch (_) {}
+      clearSidelineEight();
+      $("sidelineLive").disabled = false;
+      applySidelineOverlayClass();
+      sidelineMessage("已保存地面四点近似标定。请在预监核对地贴和离地特效的高度。");
+    } catch (error) {
+      if (!isCurrentSidelineEight(draft)) return;
+      draft.saving = false;
+      refreshSidelineEight();
+      sidelineMessage("地面四点未确认保存。" + error.message);
+    }
+  }
+
   async function saveSidelineEight() {
     const draft = sidelineEightDraft;
     if (!isCurrentSidelineEight(draft) || $("sidelineEightSave").disabled) return;
@@ -3115,9 +3164,12 @@
         ? detail.badTop.filter(i => Number.isInteger(i) && i >= 0 && i < 4) : [];
       refreshSidelineEight();
       const labels = draft.badTop.map(i => i + 1).join("、");
-      sidelineMessage(labels
-        ? "没保存：红圈的顶部点（" + labels + " 号）没点准，点一下红圈可以重新点。上次标定还在。"
-        : "没保存：" + error.message + " 上次标定还在。");
+      const errorPx = Number.isFinite(detail?.rmsPx) && Number.isFinite(detail?.rmsLimitPx)
+        ? "整体误差 " + detail.rmsPx + " 像素，要求不超过 " + detail.rmsLimitPx + " 像素。" : "";
+      const hint = draft.badTop.length >= 3
+        ? "多点不匹配。核对场地宽长、四个地贴中心和标杆等高。别照着黄圈点。没有标杆可仅用地面四点保存。"
+        : labels ? "请核对红圈（第 " + labels + " 次点击）对应的真实杆顶。点红圈可重选。" : error.message;
+      sidelineMessage("没保存。" + errorPx + hint + (sidelineCalibration ? "原标定已保留。" : ""));
     }
   }
 
@@ -3840,6 +3892,7 @@
       refreshSidelineEight();
     });
     $("sidelineEightSave").addEventListener("click", saveSidelineEight);
+    $("sidelineEightFloorOnly").addEventListener("click", saveEightFloorOnly);
     $("sidelineEightCancel").addEventListener("click", cancelSidelineEight);
     $("sidelineLive").addEventListener("click", () => {
       $("sidelineControls").hidden = true;
@@ -3923,7 +3976,9 @@
     hint.hidden = !pending;
     if (pending) {
       const missing = snap.players.filter(p => p.device === "PICO" && !p.isBot && !p.located);
-      hint.textContent = missing.length
+      hint.textContent = snap.courtConflict
+        ? "当前头显实测尺寸相差超过 30 厘米，请核对各台头显的四角地贴。"
+        : missing.length
         ? missing.map(p => `${p.name || p.id} · ${headsetWaitMessage(p)}`).join("；")
         : snap.players.some(p => !p.online && !p.isBot)
           ? "等待离线选手重新连接：" + snap.players.filter(p => !p.online && !p.isBot).map(p => p.name || p.id).join("、")
