@@ -3158,7 +3158,7 @@ class TestArenaServerV2(unittest.TestCase):
             mtx_srv.stop()
 
     # 57. Offline Enterprise ArUco Marker Anchor (marker:<id>) + Printable Board Route
-    def test_small_court_two_headsets_can_start_and_restore_after_restart(self):
+    def test_minimum_court_two_headsets_can_start_and_restore_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             self.server.court_directory = Path(directory)
             code = "7942"
@@ -3168,23 +3168,25 @@ class TestArenaServerV2(unittest.TestCase):
                 client = self.make_client(f"small_{team}", f"PICO {team}", "PICO")
                 client.join(code, team=team, requires_arena_alignment=True)
                 client.recv_json(srv.MSG_ROOM_STATE)
-                client.tracking(anchor, True, courtWidth=1.5, courtLength=2.4, courtSampleId=str(team + 1) * 32)
+                client.tracking(anchor, True, courtWidth=2.0, courtLength=3.0, courtSampleId=str(team + 1) * 32)
             state = self.wait_state(code, lambda s: len(s["players"]) == 2 and s["canStart"])
-            self.assertEqual((state["courtWidth"], state["courtLength"]), (1.5, 2.4))
+            self.assertEqual((state["courtWidth"], state["courtLength"]), (2.0, 3.0))
             self.assertEqual(self.http_req("POST", f"/api/rooms/{code}/start", {"countdown": 0})[0], 200)
             self.wait_state(code, lambda s: s["state"] == "PLAYING")
             fresh = srv.ArenaServer(default_room=None, quiet=True, court_directory=Path(directory))
             restored = fresh.create_room(code, manual_court=True)
             self.assertEqual(restored.anchor_id, anchor)
-            self.assertEqual(restored.court_size, (1.5, 2.4))
+            self.assertEqual(restored.court_size, (2.0, 3.0))
 
-    def test_small_court_keeps_valid_bounds(self):
+    def test_c6e19191_court_bounds_and_bot_positions(self):
         room = srv.ArenaRoom("7621")
         for bad in (0, -1, None, True, float("nan"), float("inf"), 21):
-            self.assertFalse(room.accept_court_measurement({"courtWidth": bad, "courtLength": 1.2}))
-            self.assertFalse(room.accept_court_measurement({"courtWidth": .4, "courtLength": bad}))
+            self.assertFalse(room.accept_court_measurement({"courtWidth": bad, "courtLength": 3.0}))
+            self.assertFalse(room.accept_court_measurement({"courtWidth": 2.0, "courtLength": bad}))
+        self.assertFalse(room.accept_court_measurement({"courtWidth": 1.99, "courtLength": 3.0}))
+        self.assertFalse(room.accept_court_measurement({"courtWidth": 2.0, "courtLength": 2.99}))
         self.assertIsNone(room.court_size)
-        self.assertTrue(room.accept_court_measurement({"courtWidth": .3, "courtLength": .4}))
+        self.assertTrue(room.accept_court_measurement({"courtWidth": 2.0, "courtLength": 3.0}))
         for team in (0, 1):
             bot = room.add_or_update_player(f"bot{team}", "bot", "PC", team,
                                             ("127.0.0.1", 3304 + team), time.monotonic())
