@@ -99,27 +99,58 @@ class TestEightPointPose(unittest.TestCase):
         for actual, wanted in zip(result["measurement"]["topUV"], payload["topUV"]):
             self.assertLess(math.hypot(actual[0] - wanted[0], actual[1] - wanted[1]), 1e-6)
 
-    def test_bad_top_click_is_marked_without_technical_jargon(self):
-        from eight_point_camera import CalibrationError
+    def test_bad_top_click_returns_warning_but_keeps_solution(self):
         for bad in range(4):
             payload, _ = measured_scene()
             auto = {k: v for k, v in payload.items() if k not in ("heightM", "horizontalFovDeg")}
             auto["topUV"] = [list(p) for p in auto["topUV"]]
             auto["topUV"][bad][0] += .04
             auto["topUV"][bad][1] += .03
-            with self.subTest(bad=bad), self.assertRaises(CalibrationError) as caught:
-                solve_eight_point(auto)
-            self.assertEqual(caught.exception.detail["badTop"], [bad])
-            self.assertNotIn("重投影", str(caught.exception))
-            self.assertNotIn("均方根", str(caught.exception))
+            result = solve_eight_point(auto)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["quality"], "WARN")
+            self.assertTrue(result["warning"])
 
-    def test_wrong_height_fov_or_order(self):
+    def test_multiple_residuals_report_warning_without_rejecting(self):
+        def uv(points):
+            return [[(x - 389.55) / 805.903, (y + 66.719) / 453.316] for x, y in points]
+        body = dict(width=1920, height=1080,
+                    floorXZ=[[-1.554, -.109], [1.554, -.109], [1.554, 3.209], [-1.554, 3.209]],
+                    bottomUV=uv([(1166, 371), (921, 231), (626, 218), (436, 344)]))
+        for points in ([(1183, 201), (925, 164), (629, 146), (438, 172)],
+                       [(1181.45, 203.54), (925.36, 162.33), (628.14, 148.12), (437.68, 169.17)]):
+            result = solve_eight_point(dict(body, topUV=uv(points)))
+            detail = result["diagnostics"]
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["quality"], "WARN")
+            self.assertEqual(detail["badTop"], [])
+            self.assertEqual(detail["badBottom"], [])
+            self.assertGreater(result["rmsPx"], detail["rmsLimitPx"])
+            self.assertEqual(len(detail["bottomPx"]), 4)
+            self.assertEqual(len(detail["topPx"]), 4)
+
+    def test_independent_floor_and_shuffled_upper_click_diagnostics(self):
+        scene, _ = measured_scene()
+        body = {k: v for k, v in scene.items() if k not in ("heightM", "horizontalFovDeg")}
+        body["topUV"] = [body["topUV"][i] for i in [1, 2, 0, 3]]
+        body["bottomUV"] = [list(point) for point in body["bottomUV"]]
+        body["bottomUV"][0][0] += .04
+        body["bottomUV"][0][1] += .03
+        result = solve_eight_point(body)
+        detail = result["diagnostics"]
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["quality"], "WARN")
+        self.assertEqual(detail["topClickByCorner"], [2, 0, 1, 3])
+        self.assertEqual(detail["badBottom"], [0])
+        self.assertEqual(detail["badTop"], [])
+
+    def test_wrong_height_fov_or_order_reports_or_rejects(self):
         payload, _ = measured_scene()
-        for changed in ({"heightM": 1.92}, {"horizontalFovDeg": 80},
-                        {"topUV": payload["topUV"][1:] + payload["topUV"][:1]},
-                        {"topUV": payload["bottomUV"]}):
-            with self.subTest(changed=changed), self.assertRaises(ValueError):
-                solve_eight_point({**payload, **changed})
+        for changed in ({"heightM": 1.92}, {"horizontalFovDeg": 80}):
+            result = solve_eight_point({**payload, **changed})
+            self.assertTrue(result["ok"])
+        with self.assertRaises(ValueError):
+            solve_eight_point({**payload, "topUV": payload["bottomUV"]})
 
     def test_malformed_and_degenerate_geometry(self):
         payload, _ = measured_scene()
@@ -236,7 +267,7 @@ class TestEightPointHTTP(unittest.TestCase):
         self.assertEqual(self.request("POST", self.payload)[0], 200)
         prev = self.save_path.read_bytes()
         state = self.request("GET")[1]["calibration"]
-        for mutated in ({"heightM": 2.3}, {"topUV": []}, {"anchorId": "marker:1"},
+        for mutated in ({"topUV": []}, {"anchorId": "marker:1"},
                         {"roomCode": "0000"}, {"cameraKey": ""}):
             self.assertEqual(self.request("POST", {**self.payload, **mutated})[0], 400)
             self.assertEqual(self.save_path.read_bytes(), prev)
@@ -251,9 +282,9 @@ class TestEightPointHTTP(unittest.TestCase):
         auto["topUV"][1][0] += .05
         auto["topUV"][1][1] += .04
         code, res = self.request("POST", auto)
-        self.assertEqual(code, 400)
-        self.assertEqual(res["detail"]["badTop"], [1])
-        self.assertNotIn("重投影", res["error"])
+        self.assertEqual(code, 200)
+        self.assertEqual(res["calibration"]["quality"], "WARN")
+        self.assertTrue(res["calibration"]["warning"])
 
 
 if __name__ == "__main__":

@@ -6257,6 +6257,12 @@ class ArenaServer:
                         "roomCode": str(body.get("roomCode") or "")[:32],
                         "anchorId": str(body.get("anchorId") or "")[:80],
                     }
+                    if isinstance(body.get("floorXZ"), list) and len(body["floorXZ"]) == 4:
+                        payload_floor = body["floorXZ"]
+                        if all(isinstance(point, list) and len(point) == 2 and
+                               all(isinstance(value, (int, float)) and math.isfinite(float(value))
+                                   for value in point) for point in payload_floor):
+                            saved_payload["floorXZ"] = [[float(point[0]), float(point[1])] for point in payload_floor]
                     if saved_payload["method"] == "aruco-origin":
                         saved_payload["verification"] = body["verification"]
                         saved_payload["deployable"] = True

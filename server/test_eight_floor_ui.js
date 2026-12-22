@@ -133,6 +133,7 @@ test("yellow top group is a shared-height guide, re-click redoes a marked point,
     }
     const $ = $el;
     const document = {querySelectorAll: () => []};
+    const roomState = null;
     const sidelineFloorCorners = [[-2, 0, -1.5], [2, 0, -1.5], [2, 0, 4], [-2, 0, 4]];
     function roomCourtWorld(width, length) {
       const near = 1.55 - length / 2;
@@ -185,4 +186,14 @@ test("yellow top group is a shared-height guide, re-click redoes a marked point,
   const saveSource = fn("saveSidelineEight");
   assert.ok(!/\bhorizontalFovDeg\s*:/.test(saveSource), "save must not send a manual FOV");
   assert.ok(!/\bheightM\s*:/.test(saveSource), "save must not send a manual height");
+});
+
+test("saved calibration retains its measured floor corners", () => {
+  vm.runInNewContext(fn("savedSidelineFloorWorld") + `
+    const points = [[-1.2, 0, -.6], [1.7, 0, -.6], [1.35, 0, 2.1], [-1.1, 0, 2.1]];
+    const calibration = {method: "4-point-floor", floorXZ: points.map(p => [p[0], p[2]])};
+    assert.deepEqual(savedSidelineFloorWorld(calibration), points);
+    assert.deepEqual(savedSidelineFloorWorld({measurement: {floorXZ: calibration.floorXZ}}), points);
+    assert.equal(savedSidelineFloorWorld({method: "4-point-floor", matrix: []}), null);
+  `, {assert});
 });

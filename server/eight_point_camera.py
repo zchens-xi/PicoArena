@@ -171,7 +171,7 @@ def _height_seed(pose, hfov, aspect, floor, top, width):
     return heights[len(heights) // 2]
 
 
-def _refine_free(init, floor, observed, width, height, aspect):
+def _refine_free(init, floor, observed, width, height, aspect, *, omit=None):
     """Jointly refine pose, horizontal FOV and shared marker height."""
     fit = list(init)
 
@@ -189,6 +189,9 @@ def _refine_free(init, floor, observed, width, height, aspect):
         errors = []
         for (u, v, _), (x, y) in zip(projected, observed):
             errors.extend(((u - x) * width, (v - y) * height))
+        if omit is not None:
+            # Diagnostic fits only. Never save a seven-point solution.
+            errors[2*omit:2*omit+2] = [0., 0.]
         return errors, projected
 
     err, projected = evaluate(fit)
@@ -256,6 +259,35 @@ def _solve_auto(floor, bottom, top, width, height, aspect):
             best_rms = rms
             best = (pose[:6], projection, errs, pose[6], pose[7])
     return best
+
+
+def _diagnose_fit(initial, floor, observed, order, errs, width, height, rms, rms_limit, max_limit):
+    """Compare leave-one-out fits with pairing fixed, reporting original click indices."""
+    top_errors = [0.] * 4
+    for corner, click in enumerate(order):
+        top_errors[click] = errs[4 + corner]
+    result = dict(bottomPx=[round(v, 2) for v in errs[:4]],
+                  topPx=[round(v, 2) for v in top_errors], topClickByCorner=list(order),
+                  badBottom=[], badTop=[], reason="joint_mismatch")
+    candidates = []
+    for i in range(8):
+        trial = _refine_free(initial, floor, observed, width, height, width / height, omit=i)
+        if trial is not None:
+            residuals = trial[2]
+            candidates.append((math.sqrt(sum(v*v for v in residuals) / 7), max(residuals), i))
+    # A large residual can be caused by another point. Suggest an individual edit
+    # only if one omission clearly stands out and the other seven are consistent.
+    if len(candidates) == 8:
+        candidates.sort()
+        best, worst, i = candidates[0]
+        if (best <= rms_limit and worst <= max_limit and best < .5*rms
+                and best < .65*candidates[1][0]):
+            result["reason"] = "single_point"
+            if i < 4:
+                result["badBottom"] = [i]
+            else:
+                result["badTop"] = [order[i - 4]]
+    return result
 
 
 def solve_eight_point(body):
@@ -328,28 +360,25 @@ def solve_eight_point(body):
     largest = max(errs)
     rms_limit = max(2.5, math.hypot(width, height) * .003)
     max_limit = max(5., math.hypot(width, height) * .006)
-    if rms > rms_limit or largest > max_limit:
-        if auto_solve:
-            top_errors = {order[j]: errs[4 + j] for j in range(4)}
-            peak = max(top_errors.values())
-            cut = max(rms_limit, peak * .6)
-            bad_top = sorted(i for i, error in top_errors.items() if error >= cut)
-            if not bad_top:
-                bad_top = [max(top_errors, key=top_errors.get)]
-            raise CalibrationError(
-                "顶部点没对准，标红的点请重新点一下。",
-                {"rmsPx": round(rms, 2), "maxPx": round(largest, 2),
-                 "rmsLimitPx": round(rms_limit, 2), "maxLimitPx": round(max_limit, 2),
-                 "badTop": bad_top})
-        raise ValueError(f"八点不匹配（重投影均方根 {rms:.1f}px，最大 {largest:.1f}px）。"
-                         "请检查高度、视场角和上下点配对。")
+    warning = rms > rms_limit or largest > max_limit
+    diagnostics = None
+    if warning and auto_solve:
+        diagnostics = _diagnose_fit([*pose, hfov, height_m], floor, bottom + top, order,
+                                    errs, width, height, rms, rms_limit, max_limit)
+        diagnostics.update(rmsPx=round(rms, 2), maxPx=round(largest, 2),
+                           rmsLimitPx=round(rms_limit, 2), maxLimitPx=round(max_limit, 2))
     if not all(abs(v) <= 60 for v in pose[:3]) or not .08 <= pose[1] <= 25 or abs(pose[3]) >= 88:
         raise ValueError("相机位置或朝向不符合场边机位，请检查实测坐标和点位顺序。")
     camera = (*pose, vfov)
     unity = dict(zip(("posX", "posY", "posZ", "pitch", "yaw", "roll", "fov"), camera))
     measurement = {"version": 1, "floorXZ": floor, "bottomUV": bottom, "topUV": top,
                    "heightM": height_m, "horizontalFovDeg": hfov}
-    return {"ok": True, "method": METHOD, "width": int(width), "height": int(height),
-            "matrix": build_dashboard_matrix(pose[:3], *camera[3:], aspect), "unity": unity,
-            "rms": rms, "rmsPx": rms, "maxPx": largest, "quality": "GOOD",
-            "measurement": measurement, "projected": [p[:2] for p in projection]}
+    result = {"ok": True, "method": METHOD, "width": int(width), "height": int(height),
+              "matrix": build_dashboard_matrix(pose[:3], *camera[3:], aspect), "unity": unity,
+              "rms": rms, "rmsPx": rms, "maxPx": largest,
+              "quality": "WARN" if warning else "GOOD",
+              "warning": "像素误差超过提示值，请在预监核对叠加" if warning else "",
+              "measurement": measurement, "projected": [p[:2] for p in projection]}
+    if diagnostics is not None:
+        result["diagnostics"] = diagnostics
+    return result

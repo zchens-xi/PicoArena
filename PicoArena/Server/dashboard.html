@@ -783,7 +783,8 @@
             <span class="sideline-floor-help">顺序：<strong>1 蓝左 → 2 蓝右 → 3 红右 → 4 红左</strong>；拖框内可整体移动。</span>
           </div>
           <div class="sideline-eight-actions" id="sidelineEightActions" hidden>
-            <span class="sideline-eight-help"><strong>青色 1–4：拖到地面四角</strong>；<strong>黄色 1↑–4↑：整体拖动对齐顶部高度</strong>；点「记录顶部实测点」后依次点四个顶部点（顺序不限）。</span>
+            <span class="sideline-eight-help" style="color:#FFDB83;font-size:14px"><strong>没有等高标杆时，不需要逐个点顶部。</strong>拖好青色 1–4 后，点下面的「使用黄点直接保存」即可。</span>
+            <span class="sideline-eight-help"><strong>青色 1–4 对齐地贴中心。</strong>黄色点是顶部高度的预测位置。需要高精度八点标定时，再点击各地贴正上方的实际等高标记。</span>
             <div class="sideline-actions">
               <label title="整个矩形场地的宽度：蓝左到蓝右">场地宽 <input id="sidelineEightWidth" type="number" min=".5" max="20" step="any" value="4" required> 米</label>
               <label title="整个矩形场地的长度：蓝边到红边">场地长 <input id="sidelineEightLength" type="number" min=".5" max="20" step="any" value="5.5" required> 米</label>
@@ -792,6 +793,8 @@
               <label hidden><input id="sidelineEightMeasured" type="checkbox"> 已实测四个顶部等高</label>
             </div>
             <p class="sideline-eight-help">固定摄像头、不要变焦。宽长是整块场地（默认取头显校准，可改）。</p>
+            <span class="sideline-eight-help" style="color:#ffdb83" id="sidelineEightSizeNote" hidden></span>
+            <div id="sidelineFitDetail" class="sideline-eight-help" style="white-space:pre-line;font-variant-numeric:tabular-nums" hidden></div>
             <span id="sidelineEightCorners" class="sideline-eight-help"></span>
             <details class="sideline-eight-world" id="sidelineEightWorld" hidden>
               <summary>非矩形场地／编辑实测地面点</summary>
@@ -821,6 +824,7 @@
               <button class="btn btn-xs" id="sidelineEightMeasure" type="button">记录顶部实测点</button>
               <button class="btn btn-xs" id="sidelineEightUndo" type="button" hidden>撤销最后一项实测</button>
               <button class="btn btn-xs btn-primary" id="sidelineEightSave" type="button" disabled>解算并保存</button>
+              <button class="btn btn-xs" id="sidelineEightFloorOnly" type="button" title="直接使用黄点引导保存，不需要逐个点击顶部">使用黄点直接保存</button>
               <button class="btn btn-xs" id="sidelineEightCancel" type="button">取消八点</button>
             </div>
           </div>
@@ -857,7 +861,7 @@
             <span class="yolo-meta" id="sidelineYoloMeta" aria-live="polite"></span>
           </div>
           </details>
-          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点，自动算好相机。</small>
+          <small id="sidelineStatus" role="status">开启摄像头后，点「八点标定」：先对齐四个地贴，有等高标杆再点四个真实杆顶，自动算好相机。</small>
         </section>
 
         <div class="fpv-layer" id="fpvLayer">
@@ -1435,6 +1439,12 @@
       [width / 2, 0, near + length], [-width / 2, 0, near + length],
     ];
   }
+  function savedSidelineFloorWorld(cal) {
+    const points = cal?.measurement?.floorXZ || cal?.floorXZ;
+    return Array.isArray(points) && points.length === 4 &&
+      points.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))
+      ? points.map(([x, z]) => [x, 0, z]) : null;
+  }
   const sidelineVideo = $("sidelineVideo");
   const sidelineViewport = canvas.closest(".viewport-wrap");
   let sidelineStream = null;
@@ -1447,6 +1457,7 @@
   let sidelineKey = "";
   let sidelineScanBusy = false;
   let sidelineCalibration = null;
+  let sidelineCalibrationRecord = null;
   let sidelineArucoDraft = null;
   let sidelineArucoBusy = false;
   let sidelineEightDraft = null;
@@ -1922,6 +1933,7 @@
     sidelineKey = "";
     sidelineServerPullTriedKey = "";
     sidelineCalibration = null;
+    sidelineCalibrationRecord = null;
     sidelineSnapshots.length = 0;
     $("sidelineControls").hidden = false;
     $("sidelineCalibrate").disabled = true;
@@ -2531,6 +2543,7 @@
         return;
       }
       sidelineCalibration = res.matrix;
+      sidelineCalibrationRecord = null;
       if (Number.isFinite(res.delayMs)) {
         $("sidelineDelay").value = String(clamp(Math.round(res.delayMs), 0, 500));
       }
@@ -2605,9 +2618,9 @@
 
   function isSidelineCalibrationCompatible(cal) {
     if (cal?.method === "aruco-origin" && cal?.verification?.status !== "verified") return false;
-    if (cal?.method === "8-point-shared-height" && sidelineKey && (cal.width !== sidelineVideo.videoWidth
+    if (["8-point-shared-height", "4-point-floor"].includes(cal?.method) && sidelineKey && (cal.width !== sidelineVideo.videoWidth
         || cal.height !== sidelineVideo.videoHeight)) return false;
-    if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin", "8-point-shared-height"].includes(cal?.method)) {
+    if (["pico-room-scan", "pico-scan-synchronized-yolo", "aruco-origin", "8-point-shared-height", "4-point-floor"].includes(cal?.method)) {
       return cal.roomCode === roomState?.code && (cal.anchorId || "") === (roomState?.anchorId || "")
         && (!sidelineKey || cal.cameraKey === sidelineKey);
     }
@@ -2628,6 +2641,7 @@
       if (cal?.matrix?.length === 3 && isSidelineCalibrationCompatible(cal)
           && cal.matrix.every((row) => row.length === 4 && row.every(Number.isFinite))) {
         sidelineCalibration = cal.matrix;
+        sidelineCalibrationRecord = cal;
         if (cal.method === "8-point-shared-height") sidelineEightSaved = cal;
         if (cal.width > 0 && cal.height > 0) sidelineCalibDims = [cal.width, cal.height];
         if (Number.isFinite(cal.delayMs) && Number($("sidelineDelay").value || 0) === 0) {
@@ -2665,19 +2679,21 @@
     if (key === sidelineKey) return;
     sidelineKey = key;
     sidelineSnapshots.length = 0;
-    if (key) sidelineCalibration = null;
+    if (key) { sidelineCalibration = null; sidelineCalibrationRecord = null; sidelineEightSaved = null; }
     let savedError = 0;
     let savedMethod = "";
     resetSidelineMarks();
     $("sidelineControls").hidden = false;
     if (key && sidelinePhotoMatrix) {
       sidelineCalibration = sidelinePhotoMatrix;
+      sidelineCalibrationRecord = null;
       sidelineCalibDims = [sidelineVideo.videoWidth, sidelineVideo.videoHeight];
       savedMethod = "demo-photo";
     } else if (key && roomState) {
       const fit = readFieldCalibration();
       if (fit?.cameraGeometry === key) {
         sidelineCalibration = fit.matrix;
+        sidelineCalibrationRecord = fit;
         sidelineCalibDims = [sidelineVideo.videoWidth, sidelineVideo.videoHeight];
         savedMethod = fit.method;
         savedError = fit.rmsPx;
@@ -2687,6 +2703,7 @@
         if ((!sidelineCalibration || saved?.method === "8-point-shared-height") && saved?.matrix?.length === 3 && isSidelineCalibrationCompatible(saved)
             && saved.matrix.every((row) => row.length === 4 && row.every(Number.isFinite))) {
           sidelineCalibration = saved.matrix;
+          sidelineCalibrationRecord = saved;
           if (saved.method === "8-point-shared-height") sidelineEightSaved = saved;
           if (saved.width > 0 && saved.height > 0) sidelineCalibDims = [saved.width, saved.height];
           savedMethod = saved.method;
@@ -2709,7 +2726,7 @@
         : `已载入标定（误差 ${savedError.toFixed(1)} 像素）。相机或场地移动后请重新标定。`);
       maybeAutoHideSidelineOutput();
     } else if (key) {
-      sidelineMessage(roomState ? "摄像头已连接。点「八点标定」：拖四个地面点，拖黄点对高度，再点四个顶部点。" : "摄像头已连接，等待比赛房间。");
+      sidelineMessage(roomState ? "摄像头已连接。点「八点标定」：先对齐四个地贴，有等高标杆再点四个真实杆顶。" : "摄像头已连接，等待比赛房间。");
       if (roomState) pullServerSidelineCalibrationIfEmpty(key);
     }
     updateYoloMetaBadge();
@@ -2810,7 +2827,7 @@
     draft.customWorld = true;
     draft.heightConfirmed = false;
     draft.observed = [];
-    draft.badTop = [];
+    draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
     $("sidelineEightMeasured").checked = false;
   }
 
@@ -2863,7 +2880,7 @@
     draft.customWorld = false;
     $("sidelineEightMeasured").checked = false;
     draft.observed = [];
-    draft.badTop = [];
+    draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
     updateSidelineEightDimensions();
   }
 
@@ -2884,6 +2901,17 @@
       ? "地面点顺序：1 蓝左 → 2 蓝右 → 3 红右 → 4 红左"
       : "地面四点必须按环绕顺序排列，不能交叉或重合。";
     const valid = floorValid;
+    const report = $("sidelineFitDetail");
+    report.hidden = !draft.fitReport;
+    report.textContent = draft.fitReport || "";
+    $("sidelineEightFloorOnly").disabled = !valid || !draft.guideMatrix || draft.saving || !!draft.drag || !!draft.worldDrag;
+    const sizeNote = $("sidelineEightSizeNote");
+    const room = roomState;
+    sizeNote.hidden = !room?.courtWidth || !room?.courtLength || draft.customWorld || !floorValid ||
+      (Math.abs(draft.world[1][0] - draft.world[0][0] - room.courtWidth) < .01 &&
+       Math.abs(draft.world[2][2] - draft.world[1][2] - room.courtLength) < .01);
+    sizeNote.textContent = sizeNote.hidden ? "" : "头显场地为 " + room.courtWidth.toFixed(3) + " × " +
+      room.courtLength.toFixed(3) + " 米。请核对 1 到 2 的宽和 2 到 3 的长，避免叠加错位。";
     for (const id of ["sidelineEightHeight", "sidelineEightFov", "sidelineEightWidth", "sidelineEightLength", "sidelineEightMeasured"])
       $(id).disabled = draft.saving || draft.measuring;
     $("sidelineEightWidth").disabled ||= draft.customWorld;
@@ -2892,7 +2920,8 @@
     document.querySelectorAll("[data-eight-world-axis]").forEach(input => { input.disabled = draft.saving || draft.measuring; });
     $("sidelineEightMeasure").disabled = !valid || draft.saving || !!draft.drag || !!draft.worldDrag;
     if ($("sidelineEightWorld").open) drawEightWorld(draft);
-    $("sidelineEightMeasure").textContent = draft.measuring ? "返回调整" : "记录顶部实测点";
+    $("sidelineEightMeasure").textContent = draft.measuring ? "返回调整（保留顶点）"
+      : draft.observed.length ? "继续顶部实测（已保留 " + draft.observed.length + " 点）" : "记录顶部实测点";
     $("sidelineEightUndo").hidden = !draft.measuring;
     $("sidelineEightUndo").disabled = !draft.observed.length || draft.saving;
     $("sidelineEightSave").disabled = !valid || draft.observed.length !== 4 || draft.saving || !draft.measuring;
@@ -2901,12 +2930,12 @@
     sidelineEditorCanvas().toggleAttribute("data-eight-observing", draft.measuring);
     if (draft.saving) sidelineMessage("正在解算八点并保存…");
     else if (draft.measuring && draft.observed.length < 4) {
-      sidelineMessage("点第 " + (draft.observed.length + 1) + " 个顶部点（共 4 个，顺序不限）。");
+      sidelineMessage("请点第 " + (draft.observed.length + 1) + " 个实际等高点，共 4 个，顺序不限。");
     } else if (draft.measuring) {
-      sidelineMessage("四个顶部点已记录，点「解算并保存」。");
+      sidelineMessage("已记录四个顶部点。点十字可重选，或点「解算并保存」。");
     } else if (!floorValid) sidelineMessage("地面四点没摆好：不要交叉或重叠，按 1→2→3→4 绕场一圈。");
     else if (!draft.guideMatrix) sidelineMessage("地面四点没摆好，请重新拖一下青色点。");
-    else sidelineMessage("先拖青色 1–4 对地面四角；拖黄点对齐顶部高度；再点「记录顶部实测点」。");
+    else sidelineMessage("先对齐青色四角。有等高标杆可继续八点标定，没有标杆可直接使用黄点保存。");
   }
 
   function clearSidelineEight() {
@@ -2944,9 +2973,8 @@
     const savedBottom = m.bottomUV;
     const bottom = savedBottom?.length === 4 ? savedBottom.map(p => [...p])
       : [[.83, .86], [.67, .52], [.33, .52], [.17, .86]];
-    const world = m.floorXZ?.length === 4 && m.floorXZ.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))
-      ? m.floorXZ.map(([x, z]) => [x, 0, z])
-      : hasRoomCourt ? roomCourtWorld(roomWidth, roomLength) : sidelineFloorCorners.map(p => [...p]);
+    const world = savedSidelineFloorWorld(priorEight) || savedSidelineFloorWorld(sidelineCalibrationRecord)
+      || (hasRoomCourt ? roomCourtWorld(roomWidth, roomLength) : sidelineFloorCorners.map(p => [...p]));
     const customWorld = !isRectangularEightLayout(world);
     const span = customWorld ? [4, 5.5] : [world[1][0] - world[0][0], world[2][2] - world[1][2]];
     const fov = Number(m.horizontalFovDeg) || 65;
@@ -2991,8 +3019,8 @@
       const next = width >= .5 && width <= 20 && length >= .5 && length <= 20
         ? rectangularEightLayout(width, length) : Array.from({length: 4}, () => [NaN, 0, NaN]);
       if (!next.every((p, i) => p.every((v, j) => v === draft.world[i]?.[j]))) {
-        draft.observed = [];
-        draft.badTop = [];
+        // Metric dimensions do not change observed image coordinates.
+        draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
       }
       draft.world = next;
       renderEightWorldFields(draft);
@@ -3026,6 +3054,8 @@
     if (!isCurrentSidelineEight(draft) || drag?.id !== event.pointerId || draft.saving) return;
     const { rect, point } = sidelineFloorPointer(event);
     if (!(rect.w > 0 && rect.h > 0)) return;
+    draft.fitReport = null;
+    draft.badBottom = draft.badTop = [];
     const target = drag.origin.map((v, i) => v + point[i] - drag.pointer[i]);
     if (drag.index < 4) {
       draft.bottom[drag.index] = target.map(v => clamp(v, .001, .999));
@@ -3060,7 +3090,8 @@
     if (!(rect.w > 0 && rect.h > 0) || point.some(v => !Number.isFinite(v) || v < 0 || v > 1)) return;
     if (draft.observed.length >= 4) {
       let hit = -1, gap = event.pointerType === "touch" ? 28 : 22;
-      (draft.badTop || []).forEach(index => {
+      const candidates = draft.observed.map((_, i) => i);
+      candidates.forEach(index => {
         const p = draft.observed[index];
         if (!p) return;
         const d = Math.hypot((p[0] - point[0]) * rect.w, (p[1] - point[1]) * rect.h);
@@ -3068,13 +3099,54 @@
       });
       if (hit < 0) return;
       draft.observed.splice(hit, 1);
-      draft.badTop = [];
+      draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
       refreshSidelineEight();
       return;
     }
     draft.observed.push(point);
-    draft.badTop = [];
+    draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
     refreshSidelineEight();
+  }
+
+  async function saveEightFloorOnly() {
+    const draft = sidelineEightDraft;
+    if (!isCurrentSidelineEight(draft) || !draft.guideMatrix || $("sidelineEightFloorOnly").disabled ||
+        draft.saving || !validEightFloorWorld(draft.world)) return;
+    const note = $("sidelineEightSizeNote").textContent;
+    if (!window.confirm((note ? note + "\n" : "") +
+        "直接使用黄点引导保存，不再逐个点击顶部。人物和特效的离地高度可能有偏差，保存会替换当前机位标定。继续吗？")) return;
+    if (!isCurrentSidelineEight(draft)) return;
+    draft.saving = true;
+    refreshSidelineEight();
+    sidelineMessage("正在保存地面四点…");
+    try {
+      const result = await api("POST", "/api/sideline/calibration", {
+        method: "4-point-floor", quality: "APPROXIMATE", matrix: draft.guideMatrix,
+        width: draft.width, height: draft.height, cameraKey: draft.cameraKey,
+        roomCode: draft.roomCode, anchorId: draft.anchorId,
+        floorXZ: draft.world.map(([x, , z]) => [x, z]),
+        delayMs: clamp(Number($("sidelineDelay").value || 0), 0, 500)
+      });
+      if (!isCurrentSidelineEight(draft)) return;
+      const cal = result.calibration;
+      if (result.ok !== true || cal?.method !== "4-point-floor" || !isSidelineCalibrationCompatible(cal)
+          || cal.matrix?.length !== 3 || !cal.matrix.every(row => row.length === 4 && row.every(Number.isFinite)))
+        throw new Error("服务器未确认地面四点");
+      sidelineEightSaved = null;
+      sidelineCalibrationRecord = cal;
+      sidelineCalibration = cal.matrix;
+      sidelineCalibDims = [draft.width, draft.height];
+      try { localStorage.setItem("pico-sideline-v1:" + draft.cameraKey, JSON.stringify(cal)); } catch (_) {}
+      clearSidelineEight();
+      $("sidelineLive").disabled = false;
+      applySidelineOverlayClass();
+      sidelineMessage("已使用黄点保存近似标定，没有逐个点击顶部。请在预监核对地贴和离地特效的高度。");
+    } catch (error) {
+      if (!isCurrentSidelineEight(draft)) return;
+      draft.saving = false;
+      refreshSidelineEight();
+      sidelineMessage("地面四点未确认保存。" + error.message);
+    }
   }
 
   async function saveSidelineEight() {
@@ -3097,6 +3169,7 @@
         throw new Error("服务器未确认有效的八点标定");
       }
       sidelineEightSaved = cal;
+      sidelineCalibrationRecord = cal;
       sidelineCalibration = cal.matrix;
       sidelineCalibDims = [draft.width, draft.height];
       try { localStorage.setItem("pico-sideline-v1:" + draft.cameraKey, JSON.stringify(cal)); } catch (_) {}
@@ -3104,20 +3177,42 @@
       $("sidelineLive").disabled = false;
       applySidelineOverlayClass();
       const solved = cal.measurement || {};
-      sidelineMessage("八点标定已保存：误差 " + cal.rmsPx.toFixed(1) + " 像素，顶部高 "
+      const warning = cal.quality === "WARN"
+        ? "提示：像素误差超过提示值，仍已保存，请在预监核对叠加。"
+        : "误差在提示值内。";
+      sidelineMessage("八点标定已保存：误差 " + cal.rmsPx.toFixed(1) + " 像素，最大 "
+        + Number(cal.maxPx || 0).toFixed(1) + " 像素。" + warning + " 顶部高 "
         + Number(solved.heightM || 0).toFixed(2) + " 米，镜头视角 "
         + Number(solved.horizontalFovDeg || 0).toFixed(1) + "°。请在预监确认对齐。");
     } catch (error) {
       if (!isCurrentSidelineEight(draft)) return;
       draft.saving = false;
-      const detail = error && error.detail;
-      draft.badTop = Array.isArray(detail?.badTop)
-        ? detail.badTop.filter(i => Number.isInteger(i) && i >= 0 && i < 4) : [];
+      const detail = error?.detail;
+      const indices = a => Array.isArray(a) ? a.filter(i => Number.isInteger(i) && i >= 0 && i < 4) : [];
+      const complete = a => Array.isArray(a) && a.length === 4 && a.every(Number.isFinite);
+      draft.badTop = [];
+      draft.badBottom = [];
+      draft.fitReport = null;
+      let hint = error.message;
+      if (complete(detail?.topPx) && complete(detail?.bottomPx)) {
+        draft.badTop = indices(detail.badTop);
+        draft.badBottom = indices(detail.badBottom);
+        const row = a => a.map((v, i) => (i+1) + "号 " + v.toFixed(1)).join("　");
+        const dims = draft.customWorld ? "自定义地面坐标" :
+          (draft.world[1][0]-draft.world[0][0]).toFixed(3) + " × " +
+          (draft.world[2][2]-draft.world[1][2]).toFixed(3) + " 米";
+        draft.fitReport = "本次解算使用 " + dims + "　整体误差 " + detail.rmsPx + " / " +
+          detail.rmsLimitPx + " 像素　最大误差 " + detail.maxPx + " / " + detail.maxLimitPx +
+          " 像素（实测 / 上限）\n地面偏差（按地贴编号，像素）　" + row(detail.bottomPx) +
+          "\n顶部偏差（按点击顺序，像素）　" + row(detail.topPx);
+        if (draft.badTop.length === 1)
+          hint = "优先复核第 " + (draft.badTop[0]+1) + " 次点击的顶部点，点红圈可重选。";
+        else if (draft.badBottom.length === 1)
+          hint = "优先复核地面 " + (draft.badBottom[0]+1) + " 号。点「返回调整」可保留顶部点。";
+        else hint = "整体误差超限，无法归因于某个点。请核对地贴中心、实测宽长和竖直等高参照。可返回调整并保留顶部点。";
+      }
       refreshSidelineEight();
-      const labels = draft.badTop.map(i => i + 1).join("、");
-      sidelineMessage(labels
-        ? "没保存：红圈的顶部点（" + labels + " 号）没点准，点一下红圈可以重新点。上次标定还在。"
-        : "没保存：" + error.message + " 上次标定还在。");
+      sidelineMessage("没保存。" + hint + (sidelineCalibration ? "原标定已保留。" : ""));
     }
   }
 
@@ -3141,10 +3236,12 @@
     c.save();
     c.font = "700 12px system-ui"; c.textAlign = "center"; c.textBaseline = "middle";
     stroke(bottom, "#39F5D3", true);
-    stroke(top, "#FFDB83", true);
-    top.forEach((p, i) => stroke([p, bottom[i]], "#FFDB83"));
-    bottom.forEach((p, i) => knob(p, String(i + 1), "#39F5D3"));
-    top.forEach((p, i) => { if (p) knob(p, String(i + 1) + "↑", "#FFDB83"); });
+    if (!draft.measuring) {
+      stroke(top, "#FFDB83", true);
+      top.forEach((p, i) => stroke([p, bottom[i]], "#FFDB83"));
+    }
+    bottom.forEach((p, i) => knob(p, String(i + 1), draft.badBottom?.includes(i) ? "#FF5C7A" : "#39F5D3"));
+    if (!draft.measuring) top.forEach((p, i) => { if (p) knob(p, String(i + 1) + "↑", "#FFDB83"); });
     draft.observed.map(pixel).forEach(([x, y], i) => {
       const bad = draft.badTop?.includes(i);
       const color = bad ? "#FF5C7A" : "#F5A6E2", size = bad ? 13 : 9;
@@ -3345,7 +3442,9 @@
   }
 
   function initialSidelineFloorCorners() {
-    const projected = sidelineCalibration && sidelineFloorCorners.map((point) => {
+    const savedWorld = savedSidelineFloorWorld(sidelineEightSaved || sidelineCalibrationRecord);
+    const world = savedWorld || sidelineFloorCorners;
+    const projected = sidelineCalibration && world.map((point) => {
       const [u, v, depth] = cameraCoordinates(sidelineCalibration, point);
       return depth > .08 ? [u / depth + .5, v / depth + .5] : [NaN, NaN];
     });
@@ -3398,6 +3497,7 @@
       await api("POST", "/api/sideline/calibration", payload);
       if (draft !== sidelineFloorDraft || key !== sidelineKey) return;
       sidelineCalibration = draft.matrix;
+      sidelineCalibrationRecord = null;
       try { localStorage.setItem(`pico-sideline-v1:${key}`, JSON.stringify(payload)); } catch (_) {}
       clearSidelineFloorDraft();
       $("sidelineLive").disabled = false;
@@ -3448,6 +3548,7 @@
       await api("POST", "/api/sideline/calibration", payload);
       if (sidelineKey !== key || sidelineGeometry() !== key) return;
       sidelineCalibration = result.matrix;
+      sidelineCalibrationRecord = null;
       sidelineCalibDims = [width, height];
       try { localStorage.setItem(`pico-sideline-v1:${key}`, JSON.stringify(payload)); } catch (_) {}
       $("sidelineDelay").value = String(delayMs);
@@ -3561,6 +3662,7 @@
       sidelineArucoDraft = null;
       if (!isCurrentSidelineArucoDraft(draft)) return;
       sidelineCalibration = payload.matrix;
+      sidelineCalibrationRecord = null;
       sidelineCalibDims = [payload.width, payload.height];
       try { localStorage.setItem(`pico-sideline-v1:${payload.cameraKey}`, JSON.stringify(payload)); } catch (_) {}
       $("sidelineLive").disabled = false;
@@ -3666,9 +3768,11 @@
         ? [rect.x + (u / depth + .5) * rect.w, rect.y + (v / depth + .5) * rect.h]
         : null;
     };
-    const corners = sidelineFloorCorners.map(project);
+    const world = savedSidelineFloorWorld(sidelineCalibrationRecord || sidelineEightSaved) || sidelineFloorCorners;
+    const corners = world.map(project);
     if (corners.some((point) => !point)) return;
-    const center = [[-2, 0, 1.25], [2, 0, 1.25]].map(project);
+    const midpoint = (a, b) => [(a[0] + b[0]) / 2, 0, (a[2] + b[2]) / 2];
+    const center = [midpoint(world[0], world[1]), midpoint(world[3], world[2])].map(project);
     c.save();
     c.beginPath();
     corners.forEach(([x, y], i) => i ? c.lineTo(x, y) : c.moveTo(x, y));
@@ -3828,18 +3932,17 @@
       const draft = sidelineEightDraft;
       if (!isCurrentSidelineEight(draft) || draft.saving) return;
       draft.measuring = !draft.measuring;
-      draft.observed = [];
-      draft.badTop = [];
       refreshSidelineEight();
     });
     $("sidelineEightUndo").addEventListener("click", () => {
       const draft = sidelineEightDraft;
       if (!isCurrentSidelineEight(draft) || !draft.measuring || draft.saving) return;
       draft.observed.pop();
-      draft.badTop = [];
+      draft.badTop = []; draft.badBottom = []; draft.fitReport = null;
       refreshSidelineEight();
     });
     $("sidelineEightSave").addEventListener("click", saveSidelineEight);
+    $("sidelineEightFloorOnly").addEventListener("click", saveEightFloorOnly);
     $("sidelineEightCancel").addEventListener("click", cancelSidelineEight);
     $("sidelineLive").addEventListener("click", () => {
       $("sidelineControls").hidden = true;
