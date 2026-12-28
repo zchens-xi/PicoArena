@@ -230,7 +230,7 @@ namespace PicoArena
 #if UNITY_ANDROID && !UNITY_EDITOR
         private void BeginBindEnterpriseForCast()
         {
-            if (destroyed)
+            if (destroyed || PicoEnterpriseBridge.Retail)
                 return;
             try
             {

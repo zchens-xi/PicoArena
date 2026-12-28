@@ -607,7 +607,7 @@ namespace PicoArena
             lanSync.SendTracking(now, located, publish ? publishedAnchor : roomAnchor, publish,
                 probe ? probe.MeasuredCourtSize : Vector2.zero, onlineCourtOffsetRevision, sample, headsetWorn,
                 sample != null && probe.ExpectedManualCourtSize == probe.ReplacingCourtSize
-                    ? probe.ReplacingCourtSize : Vector2.zero);
+                    ? probe.ReplacingCourtSize : Vector2.zero, probe ? probe.BoxRevision : 0);
         }
 
         private void FlushLanOutbound(bool allowPose = true)
@@ -730,7 +730,10 @@ namespace PicoArena
 
             if (!isDesktop && probe)
             {
+                probe.TouchRecoveryAllowed = room.touchCourt && room.state == "PAUSED";
+                probe.TouchSize = room.touchCourt ? OnlineCourtSize : Vector2.zero;
                 probe.SetRoomAnchor(room.anchorId);
+                probe.SyncBox(room.box);
                 RoomPlayerDto local = System.Array.Find(room.players ?? System.Array.Empty<RoomPlayerDto>(),
                     player => player != null && player.id == lanSync.LocalId);
                 onlineCourtOffsetRevision = local?.offsetRevision ?? 0;

@@ -55,7 +55,18 @@ namespace PicoArena
             if (!worn) SuspendManualTracking();
         }
 
-        private void ManualOriginChanged(XRInputSubsystem _) => SuspendManualTracking();
+        private void ManualOriginChanged(XRInputSubsystem _) => OriginReset();
+
+        private void OriginReset()
+        {
+            SuspendManualTracking();
+            if (!TouchMode) return;
+            savedManualAnchor = null;
+            boxAnchor = null;
+            SharedAnchorLocated = false;
+            ResetManualCapture();
+            SharedAnchorStatus = "追踪原点改变 · " + TouchHint;
+        }
 
         private static Vector3[] CustomBoundary()
         {
@@ -137,7 +148,7 @@ namespace PicoArena
             }
             // Once confirmed, even an unavailable or moved SDK anchor must not
             // replace the live court. Pending saves still run for future launches.
-            if (HasSessionCourt && !manualSaveNeeded) return;
+            if (TouchMode || (HasSessionCourt && !manualSaveNeeded)) return;
             if (HasManualDraft) return;
             if (!manualRecordRead) ReadManualRecord();
             // Avoid a JNI permission call on every render frame.

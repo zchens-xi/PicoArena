@@ -112,7 +112,7 @@
   .output-actions #sidelineOutput:hover { background: #282B32; }
   .output-external { color: inherit; }
   .hud-controls { padding: 6px; border-top: 1px solid var(--hairline); background: #10131A; container-type: inline-size; }
-  .camera-bank { display: grid; width: 100%; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+  .camera-bank { display: grid; width: 100%; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; }
   .cam-toggle-group { flex-wrap: wrap; gap: 4px; }
   .cam-btn {
     min-height: 37px; min-width: 78px; padding: 4px 11px;
@@ -514,6 +514,13 @@
     box-shadow: 0 7px 24px #10131Acc;
   }
   .hud-scoreboard { z-index: 7; }
+  [data-camera-mode="mobile"] .hud-scoreboard {display:none}
+  #calibAnchorId { white-space: normal; line-height:1.45 }
+  #cameraInfo {white-space:pre-line; margin:.4em 0}
+  .boxGrid { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin:8px 0; font-size:12px; }
+  .boxGrid input,.boxGrid select {display:block;margin-top:4px;width:100%;min-height:32px;border-radius:4px;box-sizing:border-box}
+  #boxSummary {font-size:12px;line-height:1.6;color:var(--cyan);margin:6px 0}
+  .boxGrid input,.boxGrid select,#touchW,#touchL {color:var(--text); background:var(--surface-2);border:1px solid var(--hairline-hi);padding:4px}
   .sb-side, .broadcast-team {
     --team: var(--blue); --team-from: #00E8C6; --team-to: #132E2B;
     display: flex; align-items: center; justify-content: space-between; gap: 5px;
@@ -919,6 +926,7 @@
         <div class="camera-bank" role="group" aria-label="机位预监">
           <button class="cam-btn" id="btnModeBroadcast" data-shot="broadcast" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">全场<small></small></span></button>
           <button class="cam-btn" id="btnModeSideline" data-shot="sideline" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">实景第三视角<small></small></span></button>
+          <button class="cam-btn" id="btnModeMobile" data-shot="mobile" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">手机跟拍<small></small></span></button>
           <button class="cam-btn" id="btnModeFirst" data-shot="first" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">第一视角<small></small></span></button>
           <button class="cam-btn" id="btnModeTactical" data-shot="tactical" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">自由战术<small></small></span></button>
           <button class="cam-btn" id="btnModeWall" data-shot="wall" type="button" aria-pressed="false"><canvas width="192" height="108" aria-hidden="true"></canvas><span class="cam-label">多机位<small></small></span></button>
@@ -1142,13 +1150,49 @@
             <div class="calib-grid">
               <div class="calib-cell">
                 <span class="k">同场锚点 / 标定码</span>
-                <span class="v" id="calibAnchorId">待扫码或指定 (免外网)</span>
+                <span class="v" id="calibAnchorId">等待场地设置</span>
               </div>
               <div class="calib-cell">
                 <span class="k">头显定位</span>
                 <span class="v" id="calibLocatedSummary">0 / 0 PICO · —</span>
               </div>
             </div>
+            <div class="demo-bar">
+              <a class="btn btn-xs" id="boxPrint" hidden href="/box-print" target="_blank" rel="noopener">打印盒码 17 · A4</a>
+              <a class="btn btn-xs" id="cameraView" href="/mobile" target="_blank" rel="noopener">移动机位输出 ↗</a>
+            </div>
+            <div id="boxSummary" role="status"></div>
+            <div class="boxGrid">
+              <label>初始宽度 · 米<input id="boxW" type="number" min="2" max="20" step="0.01" value="3"></label>
+              <label>初始长度 · 米<input id="boxL" type="number" min="3" max="20" step="0.01" value="4"></label>
+              <label style="grid-column:1/-1">手机定位方式<select id="boxFace"><option value="plain">白盒无标记 · 三面轮廓</option><option value="back">17 号码 · 盒背竖贴</option><option value="top">17 号码 · 盒盖平贴</option></select></label>
+              <label data-plain>盒宽 · 左右（cm）<input id="boxWidth" type="number" step=".1" min="8" max="150" placeholder="实测"></label>
+              <label data-plain>盒深 · 前后（cm）<input id="boxDepth" type="number" step=".1" min="8" max="150" placeholder="实测"></label>
+              <label><span id="heightCaption">盒高 · 上下（cm）</span><input id="boxH" type="number" min="5" max="250" step=".1" placeholder="实测"></label>
+              <label>右偏移 · cm<input id="boxR" type="number" min="-60" max="60" step=".1" value="0"></label>
+              <label>前偏移 · cm<input id="boxF" type="number" min="-60" max="60" step=".1" value="0"></label>
+            </div>
+            <div id="measureHint" style="font-size:12px;line-height:1.6;margin:6px 0"></div>
+            <details style="font-size:12px;line-height:1.6">
+              <summary>如何测量偏移与地面</summary>
+              <p>从蓝方朝红方看，双柄追踪中心的中点为原点。填盒子几何中心（贴码时为码中心）的水平偏移。向左、向蓝为负，居中填 0。</p>
+              <p>在头显中，右柄外壳同一硬点接触真实地面，按 A 依次记录直立、左倾、右倾、前倾。再把左右手柄同时入槽，按住任一握键 0.8 秒。</p>
+            </details>
+            <div class="demo-bar"><button class="btn btn-primary btn-xs" id="boxSet">启用盒子标定</button></div>
+            <details style="margin-top:8px;font-size:12px"><summary>备用 · 四张地贴</summary>
+            <a class="btn btn-xs" href="/court-print" target="_blank" rel="noopener">打印 A–D 四张地贴</a>
+            <div class="demo-bar" style="align-items:center;font-size:12px">
+              <label>宽 AB <input id="touchW" type="number" min="2" max="20" step="0.001" placeholder="米" style="width:74px"></label>
+              <label>长 BC <input id="touchL" type="number" min="3" max="20" step="0.001" placeholder="米" style="width:74px"></label>
+              <button class="btn btn-xs btn-primary" id="touchSet" type="button">启用双用途地贴</button>
+            </div></details>
+            <div class="demo-bar">
+              <button class="btn btn-xs" id="cameraPair">生成跟拍配对码</button>
+              <button class="btn btn-xs" id="cameraStop">撤销配对</button>
+              <span class="tag" id="cameraLive"></span>
+            </div>
+            <p id="cameraInfo" style="font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:var(--cyan)"></p>
+            <details style="margin-top:8px;font-size:12px"><summary>企业版扫码与大空间设置</summary>
             <div class="demo-bar" aria-label="离线 ArUco 标定码控制">
               <select id="calibMarkerIdSelect" aria-label="离线标定码编号" style="min-height:26px;padding:2px 6px;font-size:11px;">
                 <option value="0">标定码 #0</option>
@@ -1162,10 +1206,12 @@
                 <option value="8">标定码 #8</option>
                 <option value="9">标定码 #9</option>
               </select>
-              <button class="btn btn-xs btn-primary" id="btnSetMarkerAnchor" type="button" title="无需 PICO App ID 与外网，将当前房间绑定到实体 ArUco 标定码">锁定离线标定码</button>
+              <button class="btn btn-xs btn-primary" id="btnSetMarkerAnchor" type="button" title="无需 PICO App ID 与外网，将当前房间绑定到实体 ArUco 标定码">企业版锁定单码</button>
               <button class="btn btn-xs" id="btnClearAnchor" type="button" title="清除房间锚点绑定">清除</button>
-              <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印标定板</a>
+              <a class="btn btn-xs" id="btnPrintMarkerBoard" href="/marker-print?id=0" target="_blank" rel="noopener" title="打开可 100% 比例打印的 A4 ArUco 标定板">🖨 打印企业版单码</a>
               <button class="btn btn-xs" id="btnSetLbeOrigin" type="button" title="仅用于已在所有头显启用同一份场馆地图的比赛">大空间直连 (LBE)</button>
+            </div></details>
+            <div class="demo-bar">
               <button class="btn btn-xs" id="btnSetManualAlignment" type="button" disabled>启用手柄场地校准</button>
               <button class="btn btn-xs" id="btnRestartManual" type="button" hidden>全员重新校准…</button>
             </div>
@@ -4037,10 +4083,12 @@
             : "请先设置场地校准方式，等待设备就绪";
     }
     const manual = snap?.anchorId?.startsWith("manual:");
+    syncMobile(snap);
     const enable = $("btnSetManualAlignment");
     enable.disabled = snap?.state !== "WAITING" || manual || enable.dataset.busy === "true";
     enable.textContent = manual ? "手柄场地校准已启用" : "启用手柄场地校准";
     const restart = $("btnRestartManual");
+    restart.textContent = snap?.touchCourt ? "切回四角校准…" : "全员重新校准…";
     restart.hidden = !manual || snap.state !== "WAITING";
     restart.disabled = restart.hidden || restart.dataset.busy === "true";
   }
@@ -5674,14 +5722,14 @@
       tag.textContent = "锚点已发布";
     } else {
       tag.className = "tag";
-      tag.textContent = "等待扫标定纸";
+      tag.textContent = "等待校准";
     }
 
     if (isLbeOrigin) {
       anchorEl.textContent = "企业版大空间原点 (0,0,0) · 免码/跳过长按A";
       anchorEl.title = "PICO 4 Ultra Enterprise 大空间共享地图直连模式 (lbe:origin)";
     } else if (isManual) {
-      anchorEl.textContent = "先将右手柄轻放真实地面，短按 A 记录高度。依次指向蓝左、蓝右、红右、红左，每角短按一次 A。核对实测尺寸后按 A 确认。点错按 B 撤回上一步。";
+      anchorEl.textContent = roomState.box ? "先测地面，双柄入槽后按住握键" : roomState.touchCourt ? "地贴 · A 蓝左校准手柄，B 蓝右定向，C 红右复核，D 红左核对" : "先将右手柄轻放真实地面，短按 A 记录高度。依次指向蓝左、蓝右、红右、红左，每角短按一次 A。核对实测尺寸后按 A 确认。点错按 B 撤回上一步。";
       anchorEl.title = "手柄场地校准";
     } else if (markerMatch) {
       anchorEl.textContent = `离线标定码 #${markerMatch[1]} (免外网)`;
@@ -5690,7 +5738,7 @@
       anchorEl.textContent = `云端锚点 · ${anchorId.slice(0, 8)}`;
       anchorEl.title = anchorId;
     } else {
-      anchorEl.textContent = "让每台 PICO 扫同一张 ArUco 纸";
+      anchorEl.textContent = "普通版请启用手柄校准或双用途地贴";
       anchorEl.title = "";
     }
     summaryEl.textContent = `${locatedCount}/${headsets.length} 已定位 · ${ownerName}`;
@@ -5752,7 +5800,7 @@
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   let pendingShot = "broadcast";
   const shotButtons = [...document.querySelectorAll("[data-shot]")];
-  const shotLabels = { broadcast: "全场", sideline: "实景第三视角", first: "第一视角", tactical: "自由战术", wall: "多机位" };
+  const shotLabels = { broadcast: "全场", sideline: "实景第三视角", first: "第一视角", tactical: "自由战术", wall: "多机位", mobile: "手机跟拍" };
   const scorePulseAt = {};
   const scoreAnimations = new Map();
   let lastScoreSnapshot = null;
@@ -6187,6 +6235,81 @@
       if (link) link.href = `/marker-print?id=${encodeURIComponent(String(mid))}`;
     });
   }
+  function updateBoxInputs() {
+    const plain = $("boxFace").value==="plain";
+    for (const item of document.querySelectorAll("[data-plain]")) item.hidden=!plain;
+    $("boxPrint").hidden=plain;
+    $("heightCaption").textContent=plain?"盒高 · 上下（cm）":"码中心离地 · cm";
+    $("measureHint").textContent=plain
+      ? "头显先测地面，再将双柄入槽。合盖后从蓝方斜拍三面，缓慢横移约 5 厘米，锁定后移盒。"
+      : "头显先实测地面。盒背码朝蓝方、箭头朝上，盒盖码朝天、箭头朝红。";
+  }
+  $("boxFace").onchange=()=>{ $("boxH").value="";updateBoxInputs(); };
+  updateBoxInputs();
+  function syncMobile(snap) {
+    const info = $("cameraInfo");
+    if (!info) return;
+    const identity = snap ? snap.code + "/" + snap.anchorId : "";
+    if (info.dataset.room !== identity) {
+      info.dataset.room = identity;
+      info.textContent = snap?.touchCourt ? "点击生成配对码，在手机填写地址和房间号。" : "填写合盖外尺寸，启用后用手机调场。";
+      if (snap?.box) {
+        $("boxFace").value=snap.box.face;
+        updateBoxInputs();
+        if (snap.box.face==="plain") {
+          $("boxWidth").value=Number((snap.box.width*100).toFixed(2));
+          $("boxDepth").value=Number((snap.box.depth*100).toFixed(2));
+        }
+        for(const [id,key] of [["boxH","height"],["boxR","right"],["boxF","forward"]])
+          $(id).value=Number((snap.box[key]*100).toFixed(2));
+        $("boxW").value=snap.courtWidth;
+        $("boxL").value=snap.courtLength;
+      }
+      $("touchW").value = snap?.courtWidth || "";
+      $("touchL").value = snap?.courtLength || "";
+    }
+    const b=snap?.box;
+    $("boxSet").textContent=b?"重新标定盒子…":"启用盒子标定";
+    $("boxSummary").textContent=b
+      ? "布局 v"+b.rev+" · "+snap.courtWidth.toFixed(2)+" × "+snap.courtLength.toFixed(2)+" 米 · 中心 X "+b.x.toFixed(2)+" / Z "+b.z.toFixed(2)+" 米"
+      : "实测地面 → 双柄入槽 → 合盖后手机定位";
+    $("boxSet").disabled = $("touchSet").disabled = snap?.state !== "WAITING" || !directorJoinEnabled;
+    $("cameraPair").disabled = $("cameraStop").disabled = !snap?.touchCourt || !directorJoinEnabled;
+    $("cameraView").href = "/mobile?code=" + encodeURIComponent(snap?.code || "");
+    $("cameraLive").textContent = snap?.mobileLive ? "正在转播" : "未转播";
+  }
+  $("boxSet").onclick = () => {
+    const width=$("boxW").valueAsNumber,length=$("boxL").valueAsNumber;
+    const box={face:$("boxFace").value,height:$("boxH").valueAsNumber/100,right:$("boxR").valueAsNumber/100,
+      forward:$("boxF").valueAsNumber/100,gripHeight:0,measureFloor:true};
+    if(box.face==="plain"){
+      box.width=$("boxWidth").valueAsNumber/100;
+      box.depth=$("boxDepth").valueAsNumber/100;
+      if(!(box.width>=.08 && box.depth>=.08 && box.width<=1.5 && box.depth<=1.5 && box.height>=.05 &&
+            box.height<Math.min(box.width,box.depth) && Math.abs(box.width-box.depth)>=.02))
+        return showToast("请填写盒子外尺寸，盒高应最短，宽深至少相差 2 厘米");
+    }
+    if (!(width>=2 && width<=20 && length>=3 && length<=20)) return showToast("宽 2–20 米、长 3–20 米");
+    if (!(box.height>=.05&&box.height<=2.5&&Math.abs(box.right)<=.6&&Math.abs(box.forward)<=.6&&box.gripHeight>=0&&box.gripHeight<=2.5))
+      return showToast("填写有效高度与两项偏移，零偏移填 0");
+    changeRoomCalibration({mode:"box",box,width,length},true,"盒子标定已启用，请依次放入双柄");
+  };
+  $("touchSet").onclick = () => {
+    const width=Number($("touchW").value), length=Number($("touchL").value);
+    if (!(width>=2 && width<=20 && length>=3 && length<=20)) return showToast("填写有效的场地宽长（米）");
+    changeRoomCalibration({mode:"touchCourt",width,length},true,"地贴已启用，请选手重新定位");
+  };
+  async function pairMobile(stop) {
+    const snap = roomState;
+    if (!snap?.touchCourt) return;
+    try {
+      const result=await api("POST","/api/rooms/"+encodeURIComponent(snap.code)+"/camera-pin",{expectedAnchorId:snap.anchorId,stop});
+      if (roomState?.anchorId!==snap.anchorId) return;
+      $("cameraInfo").textContent=stop?"配对已撤销":"房间 "+snap.code+" · 配对码 "+result.pin+"\n"+result.lanIps.map(ip=>ip+":"+result.port).join("  /  ");
+    } catch(err) {showToast(err.message);}
+  }
+  $("cameraPair").onclick=()=>pairMobile(false);
+  $("cameraStop").onclick=()=>pairMobile(true);
   async function changeRoomCalibration(body, changesAnchor, success) {
     const snap = roomState;
     if (!snap || snap.code !== activeCode || snap.state !== "WAITING") return;
@@ -6194,7 +6317,7 @@
     if (restarting && !snap.anchorId.startsWith("manual:")) return;
     if (restarting || (snap.anchorId && changesAnchor)) {
       const ready = snap.players.filter(p => p.device === "PICO" && !p.isBot && p.located).length;
-      const effect = restarting ? "每位选手都要重新确认蓝左、蓝右、红右、红左四个角点" : "当前校准将被替换，选手需要重新对齐";
+      const effect = body.mode === "box" ? "将清除原定位和手机配对，所有玩家需重新放入双柄" : body.mode === "touchCourt" ? "将重置所有头显校准及跟拍配对，按实测尺寸启用新地贴" : restarting ? "每位选手都要重新确认蓝左、蓝右、红右、红左四个角点" : "当前校准将被替换，选手需要重新对齐";
       if (!window.confirm(`房间 #${snap.code} 有 ${ready} 台头显已就绪。${effect}。确定继续？`)) return;
     }
     try {
@@ -6219,7 +6342,7 @@
     return changeRoomCalibration({ markerId: mid }, roomState?.anchorId !== `marker:${mid}`, `已锁定离线标定码 #${mid}`);
   }));
   $("btnClearAnchor").addEventListener("click", () => withBusy($("btnClearAnchor"), () =>
-    changeRoomCalibration({ anchorId: "" }, true, "已清除绑定，请让每台 PICO 扫同一张 ArUco 纸")));
+    changeRoomCalibration({ anchorId: "" }, true, "已清除绑定，请普通版请启用手柄校准或双用途地贴")));
 
   $("btnDeleteRoom").addEventListener("click", () => withBusy($("btnDeleteRoom"), async () => {
     if (!activeCode) return;
@@ -9097,11 +9220,39 @@ void main() {
     }
   }
 
+  let mobileImage=null, mobileSource="", mobileRead=false, mobileAt=-Infinity;
+  function mobileKey() {
+    return roomState?.mobileLive && roomState.code===activeCode && directorJoinEnabled
+      ? activeCode + "/" + roomState.anchorId : "";
+  }
+  async function refreshMobile() {
+    const key=mobileKey();
+    if (!key || key!==mobileSource) {
+      mobileImage?.close(); mobileImage=null; mobileSource=key;
+    }
+    if (!key || mobileRead || performance.now()-mobileAt < 45) return;
+    mobileRead=true;
+    try {
+      const r=await fetch("/api/mobile.jpg?code="+encodeURIComponent(activeCode),{cache:"no-store",signal:AbortSignal.timeout(1500)});
+      if(!r.ok) return;
+      const image=await createImageBitmap(await r.blob());
+      if(key!==mobileKey()) {image.close(); return;}
+      mobileImage?.close(); mobileImage=image; mobileAt=performance.now();
+    } catch (_) { /* Timeouts expire the last picture below. */ }
+    finally { mobileRead=false; }
+  }
+  function drawMobile(c,w,h) {
+    c.fillStyle="#080f19"; c.fillRect(0,0,w,h);
+    if(mobileImage && mobileSource===mobileKey() && performance.now()-mobileAt<800)
+      drawContained(c,mobileImage,0,0,w,h);
+    else drawSlate(c,w,h,"等待手机跟拍");
+  }
   function drawStudioShot(c, mode, nowSec, useWebGL = false, program = false, frame = null) {
     const { width: W, height: H } = c.canvas;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.fillStyle = "#10131A";
     c.fillRect(0, 0, W, H);
+    if (mode === "mobile") return drawMobile(c,W,H);
     if (mode === "sideline") {
       if (!sidelineKey || (program && yoloCalib.active)) {
         drawSlate(c, W, H, yoloCalib.active ? "场边机位标定中" : "场边摄像头未连接");
@@ -9214,7 +9365,7 @@ void main() {
     if ((programStream || activeRecording) && ts - lastProgramAt >= 31) {
       lastProgramAt = ts;
       drawStudioShot(programContext, camMode, nowSec, useWebGL, true, frame);
-      drawProgramHud(programContext, ts, frame.snap);
+      if (camMode !== "mobile") drawProgramHud(programContext, ts, frame.snap);
     }
   }
 
@@ -9557,7 +9708,8 @@ void main() {
 
     const showingHeadset = camMode === "first" && mainFpvState.live && !offsetPreviewActive();
     const firstSlate = camMode === "first" && firstPersonSlate();
-    const useWebGLNow = Boolean(glArena && !cameraOutput && camMode !== "sideline" && camMode !== "wall" && !showingHeadset && !firstSlate);
+    if (!broadcastOnly) refreshMobile();
+    const useWebGLNow = Boolean(glArena && camMode !== "mobile" && !cameraOutput && camMode !== "sideline" && camMode !== "wall" && !showingHeadset && !firstSlate);
     if (webglCanvas) {
       webglCanvas.style.display = useWebGLNow ? "block" : "none";
     }
@@ -9600,6 +9752,8 @@ void main() {
       const H = rect.height;
       if (cameraOutput || camMode === "sideline") {
         renderSideline(ctx, W, H, players, orbs, impacts, visualTime);
+      } else if (camMode === "mobile") {
+        drawMobile(ctx,W,H);
       } else if (firstSlate) {
         drawSlate(ctx, W, H, firstSlate);
       } else {

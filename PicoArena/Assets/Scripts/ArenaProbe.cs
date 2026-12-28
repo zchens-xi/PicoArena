@@ -214,6 +214,9 @@ namespace PicoArena
 
         private void ResetManualCapture()
         {
+            ResetBoxGesture();
+            boxFloor.Reset();
+            touchStep = 0;
             manualCornerCount = 0;
             manualAwaitingConfirmation = false;
             manualFloorHeight = null;
@@ -236,7 +239,12 @@ namespace PicoArena
             manualStability.Reset();
             PauseManualInteraction();
 #endif
-            if (HasManualDraft)
+            if (TouchMode && !SharedAnchorLocated)
+            {
+                touchStep = 0;
+                SharedAnchorStatus = TouchHint;
+            }
+            else if (HasManualDraft)
                 RefreshDraftPrompt();
         }
 
@@ -251,7 +259,9 @@ namespace PicoArena
             manualFloorHeight = savedManualPose.position.y;
             System.Array.Copy(savedManualPoints, manualCorners, 4);
             SharedAnchorLocated = true;
-            SharedAnchorStatus = $"四角已采集 · {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 右手握键拖角，短按 A 重测";
+            SharedAnchorStatus = box != null && boxAnchor == currentRoomAnchor
+                ? $"盒基准锁定 · 场地 {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 长按 B 重标"
+                : $"四角已采集 · {savedManualSize.x:F2} × {savedManualSize.y:F2} 米 · 右手握键拖角，短按 A 重测";
         }
 
         internal void SetManualCourtOffsets(float[] offsets)
@@ -274,7 +284,7 @@ namespace PicoArena
             savedManualSampleId = Guid.NewGuid().ToString("N");
             RestoreManualCourt();
 #if UNITY_ANDROID && !UNITY_EDITOR
-            if (!SelfTestActive)
+            if (!SelfTestActive && !TouchMode)
                 StoreSurvey();
 #endif
         }
@@ -322,13 +332,13 @@ namespace PicoArena
                         // A previous survey on disk must not replace an unfinished re-survey.
                         manualRecordRead = true;
 #endif
-                        RefreshDraftPrompt();
+                        if (TouchMode) SharedAnchorStatus = TouchHint; else RefreshDraftPrompt();
                     }
                     else
                         savedManualAnchor = null;
                 }
                 if (string.IsNullOrEmpty(SharedAnchorStatus))
-                    SharedAnchorStatus = ManualFloorPrompt;
+                    SharedAnchorStatus = TouchMode ? TouchHint : ManualFloorPrompt;
                 return;
             }
 
@@ -386,7 +396,7 @@ namespace PicoArena
                 else
                 {
                     SharedAnchorLocated = false;
-                    SharedAnchorStatus = $"请看向实体标定码 #{targetMarkerId}（免外网）";
+                    SharedAnchorStatus = PicoEnterpriseBridge.Retail ? "普通版请导播启用手柄校准或双用途地贴" : $"请看向实体标定码 #{targetMarkerId}（免外网）";
                 }
 #else
                 SharedAnchorStatus = $"离线标定码 #{targetMarkerId}";
@@ -431,6 +441,9 @@ namespace PicoArena
 
         internal void ClearRoomAnchor()
         {
+            box = null;
+            TouchRecoveryAllowed = false;
+            TouchSize = Vector2.zero;
             SetDirectorAdjustment(0f, 0f, 0f);
             if (markerFilter.IsLocked || offlineMarkerMode)
             {
@@ -709,7 +722,7 @@ namespace PicoArena
                     build.GetStatic<string>("MODEL"), PXR_Plugin.System.ProductName);
             lifetime = new CancellationTokenSource();
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
-            PXR_Plugin.System.RecenterSuccess += SuspendManualTracking;
+            PXR_Plugin.System.RecenterSuccess += OriginReset;
             PXR_Plugin.System.UserPresenceChangedAction += ManualPresenceChanged;
             SubsystemManager.GetSubsystems(manualInputs);
             foreach (var input in manualInputs) input.trackingOriginUpdated += ManualOriginChanged;
@@ -1116,7 +1129,7 @@ namespace PicoArena
                 return;
             }
 
-            if (!manualTracking || IsCombatActive || (SharedAnchorLocated && ManualCourtEditAllowed?.Invoke() != true) ||
+            if (!manualTracking || (IsCombatActive && !RecoveringTouch) || (SharedAnchorLocated && ManualCourtEditAllowed?.Invoke() != true) ||
                 (!SelfTestActive && !Application.isFocused) || !mainCam || !mainCam.transform.parent)
             {
                 PauseManualInteraction();
@@ -1132,6 +1145,16 @@ namespace PicoArena
             }
             bool undoPressed = undoHeld && !manualUndoHeld;
             manualUndoHeld = undoHeld;
+            if (TouchMode && box != null)
+            {
+                PollBox(space,controllerPosition,space.rotation*rotation,grip,undoHeld,undoPressed,pressed);
+                return;
+            }
+            if (TouchMode)
+            {
+                PollTouch(new UnityEngine.Pose(controllerPosition, space.rotation * rotation), pressed, undoPressed);
+                return;
+            }
             if (UpdateManualInteraction(controllerPosition, ray, grip))
             {
                 manualButtonHeld = pressed;
@@ -2007,7 +2030,7 @@ namespace PicoArena
         {
             DisposeManualVisuals();
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
-            PXR_Plugin.System.RecenterSuccess -= SuspendManualTracking;
+            PXR_Plugin.System.RecenterSuccess -= OriginReset;
             PXR_Plugin.System.UserPresenceChangedAction -= ManualPresenceChanged;
             foreach (var input in manualInputs) input.trackingOriginUpdated -= ManualOriginChanged;
             manualInputs.Clear();

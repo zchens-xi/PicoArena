@@ -95,6 +95,8 @@ namespace PicoArena
         public string mvpId;
         public TacticalEventDto[] tactics = Array.Empty<TacticalEventDto>();
         public string anchorId = "";
+        public bool touchCourt;
+        public BoxLayout box;
         public float courtWidth;
         public float courtLength;
         public string error = "";
@@ -928,7 +930,7 @@ namespace PicoArena
 
         internal static string BuildTrackingJson(string id, bool located, string anchorId, bool publish,
             Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = null, bool? headsetWorn = null,
-            Vector2 replaceCourt = default)
+            Vector2 replaceCourt = default, int boxRev = 0)
         {
             return
                 $"{{\"id\":\"{EscapeJson(id)}\"," +
@@ -936,6 +938,7 @@ namespace PicoArena
                 $"\"anchorId\":\"{EscapeJson(anchorId ?? "")}\"," +
                 $"\"publish\":{(publish ? "true" : "false")}" +
                 (courtSize.x > 0f ? FormattableString.Invariant($",\"courtWidth\":{courtSize.x:F3},\"courtLength\":{courtSize.y:F3},\"offsetRevision\":{offsetRevision}") : "") +
+                (boxRev>0 ? $",\"boxRev\":{boxRev}" : "") +
                 (located && replaceCourt.x > 0f ? FormattableString.Invariant($",\"replaceCourt\":[{replaceCourt.x:F3},{replaceCourt.y:F3}]") : "") +
                 (courtSampleId != null ? $",\"courtSampleId\":\"{EscapeJson(courtSampleId)}\"" : "") +
                 (headsetWorn.HasValue ? $",\"headsetWorn\":{(headsetWorn.Value ? "true" : "false")}" : "") + "}";
@@ -943,11 +946,11 @@ namespace PicoArena
 
         internal void SendTracking(float now, bool located, string anchorId, bool publish,
             Vector2 courtSize = default, uint offsetRevision = 0, string courtSampleId = null, bool? headsetWorn = null,
-            Vector2 replaceCourt = default)
+            Vector2 replaceCourt = default, int boxRev = 0)
         {
             if (disposed || !InRoom || serverEndPoint == null)
                 return;
-            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize, offsetRevision, courtSampleId, headsetWorn, replaceCourt);
+            string json = BuildTrackingJson(localId, located, anchorId, publish, courtSize, offsetRevision, courtSampleId, headsetWorn, replaceCourt, boxRev);
             if (json != lastTrackingJson || now - lastTrackingSent >= 0.8f)
             {
                 lastTrackingSent = now;

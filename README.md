@@ -16,6 +16,10 @@
 - `unity/2022.3.62f1/`：Unity 2022.3.62f1 Linux Editor + Android Build Support（OpenJDK 11 + NDK r23b + SDK API 34）
 - `tools/`：命令行构建、双端代码同步、真机烧录与 Fedora 兼容脚本
 
+## ARCore 手机端（跟拍）
+
+ARCore 手机端 0.6 FollowCam 的跟拍客户端 Java 源码位于 `PicoArena/Camera/`，配套头显 Unity 源码位于 `PicoArena/Assets/`，裁判服务端位于 `PicoArena/Server/`。
+
 ## 常用命令
 
 ```bash

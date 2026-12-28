@@ -224,6 +224,8 @@ namespace PicoArena
 
         private void PauseManualInteraction()
         {
+            ResetBoxGesture();
+            steadySince = -1;
             if (surveyRoot) surveyRoot.SetActive(false);
             dragCorner = -1;
             dragPreviewValid = false;
