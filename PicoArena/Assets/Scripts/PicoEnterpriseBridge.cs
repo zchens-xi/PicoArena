@@ -17,6 +17,19 @@ namespace PicoArena
 #if UNITY_ANDROID && !UNITY_EDITOR
         private static readonly List<Action<bool>> Listeners = new List<Action<bool>>();
         private static bool initialized;
+        private static bool? retail;
+        internal static bool Retail
+        {
+            get
+            {
+                if (!retail.HasValue)
+                {
+                    using var build = new AndroidJavaClass("android.os.Build");
+                    retail = string.Equals(build.GetStatic<string>("MODEL"), "A8110", StringComparison.OrdinalIgnoreCase);
+                }
+                return retail.Value;
+            }
+        }
         private static bool binding;
         private static bool isBound;
         private static int refCount;
@@ -37,6 +50,7 @@ namespace PicoArena
         internal static void Acquire(Action<bool> onBoundChanged)
         {
 #if UNITY_ANDROID && !UNITY_EDITOR
+            if (Retail) { onBoundChanged?.Invoke(false); return; }
             refCount++;
             if (onBoundChanged != null && !Listeners.Contains(onBoundChanged))
                 Listeners.Add(onBoundChanged);

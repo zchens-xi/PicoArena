@@ -1416,7 +1416,7 @@ namespace PicoArena
             }
             else
             {
-                anchorStatus = "离线同场校准：请直接看向地面 ArUco 标定码（免外网），扫一眼即自动对齐";
+                anchorStatus = "普通版请导播启用手柄校准或双用途地贴 · 企业版可扫码";
                 rulesColor = PracticeStage.Gold;
             }
 

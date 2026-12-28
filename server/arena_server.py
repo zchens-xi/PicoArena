@@ -58,6 +58,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import secrets
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1886,6 +1887,37 @@ def default_spawn_pose(team: int, slot: int, court: Optional[Tuple[float, float]
     return [x, 1.62, z], quat_from_yaw_pitch(yaw, 0.0)
 
 
+def box_profile(raw):
+    """Distances in metres relative to the midpoint of the two tracked grips."""
+    if not isinstance(raw, dict) or raw.get("face") not in ("plain","back", "top"):
+        raise ValueError("请选择白盒、盒背竖贴或盒盖平贴")
+    result = {"face":raw["face"]}
+    if raw["face"]=="plain":
+        for key in ("width","depth"):
+            v=raw.get(key)
+            if type(v) not in (float,int) or not .08<=v<=1.5:
+                raise ValueError("请填写合盖后盒子的实测宽度和深度")
+            result[key]=round(v,4)
+        result["measureFloor"]=True
+    elif raw.get("measureFloor") is True:
+        result["measureFloor"]=True
+    for key,lo,hi in (("height",.05,2.5), ("right",-.6,.6), ("forward",-.6,.6),
+                      ("gripHeight",0,2.5), ("x",-10,10), ("z",-10,10)):
+        value=raw.get(key,0)
+        if type(value) not in (float,int) or not lo <= value <= hi:
+            raise ValueError("盒子高度、偏移或中心位置超出范围")
+        result[key]=round(value,4)
+    if raw["face"]=="plain":
+        if result["height"]>=min(result["depth"],result["width"]) or abs(result["width"]-result["depth"])<.02:
+            raise ValueError("白盒应平放，高度最短，宽和深至少相差 2 厘米")
+        if abs(result["right"])>result["width"]/2 or abs(result["forward"])>result["depth"]/2:
+            raise ValueError("双柄中点须位于盒子内")
+    rev=raw.get("rev",1)
+    if type(rev) is not int or not 1<=rev<2147483647:
+        raise ValueError("无效场地版本")
+    return {**result,"rev":rev}
+
+
 class ArenaRoom:
     def __init__(self, code: str, rules: Optional[RoomRules] = None) -> None:
         self.code = code
@@ -1896,6 +1928,10 @@ class ArenaRoom:
         self.anchor_id = ""
         self.court_size: Optional[Tuple[float, float]] = None
         self.court_source = ""
+        self.touch_court = False
+        self.box = None
+        self.camera_pin = ""
+        self.mobile_frame = None
         self.manual_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
         # A client ID lasts one process. Only a recovered survey can identify its corrections after restart.
         self.sample_offsets: Dict[str, Tuple[Tuple[float, float, float], int, Tuple[float, ...]]] = {}
@@ -1967,6 +2003,14 @@ class ArenaRoom:
         if not (2.0 <= width <= 20.0 and 3.0 <= length <= 20.0):
             return False
         size = (width, length)
+        if self.touch_court:
+            if not self.court_size or any(abs(v-ref) > .001 for v,ref in zip(size,self.court_size)):
+                return False
+            if player is not None:
+                if not re.fullmatch(r"[0-9a-f]{32}", str(body.get("courtSampleId", ""))):
+                    return False
+                player.measured_court = self.court_size
+            return True
         if self.state != STATE_WAITING:
             # Freeze the playing area during a match, including pauses.
             return self.court_size is not None and all(
@@ -2538,6 +2582,8 @@ class ArenaRoom:
             "mvpId": self.mvp_id(),
             "anchorId": self.anchor_id,
             "anchorOwnerId": self.anchor_owner_id(),
+            "touchCourt": self.touch_court,
+            **({"box": dict(self.box)} if self.box else {}),
             "courtWidth": self.court_size[0] if self.court_size else 0,
             "courtLength": self.court_size[1] if self.court_size else 0,
             "canStart": self.ready_to_play(now),
@@ -2591,10 +2637,15 @@ class ArenaRoom:
             "mvpId": self.mvp_id(),
             "anchorId": self.anchor_id,
             "anchorOwnerId": self.anchor_owner_id(),
+            "touchCourt": self.touch_court,
+            **({"box": dict(self.box)} if self.box else {}),
             "courtWidth": self.court_size[0] if self.court_size else 0,
             "courtLength": self.court_size[1] if self.court_size else 0,
             "canStart": self.ready_to_play(now),
             "courtConflict": self.live_court_conflict(now),
+            "mobileLive": bool(self.mobile_frame and now - self.mobile_frame[0] < 2),
+            "shieldRadius": SHIELD_BLOCK_RADIUS_M,
+            "midZ": COURT_MID_Z,
             "serverTime": round(time.time(), 3),
             "players": players_out,
             "orbs": [o.to_dict() for o in self.orbs],
@@ -3709,6 +3760,10 @@ class ArenaServer:
             if size is not None and (not isinstance(size, list) or len(size) != 2 or not
                     room.accept_court_measurement({"courtWidth": size[0], "courtLength": size[1]})):
                 raise ValueError("invalid court size")
+            if data.get("box") is not None and (data.get("touchCourt") is not True or size is None):
+                raise ValueError("missing box geometry")
+            room.box = box_profile(data["box"]) if data.get("box") is not None else None
+            room.touch_court = data.get("touchCourt") is True and size is not None
             room.anchor_id = anchor
             room.sample_offsets = offsets
         except FileNotFoundError:
@@ -3727,7 +3782,7 @@ class ArenaServer:
             self.court_directory.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"anchor": room.anchor_id, "size": room.court_size,
-                                       "offsets": room.sample_offsets}), encoding="utf-8")
+                                       "offsets": room.sample_offsets, "touchCourt": room.touch_court, "box": room.box}), encoding="utf-8")
             os.replace(tmp, path)
         except OSError as exc:
             self.log(f"Cannot save court {room.code}: {exc}")
@@ -4430,6 +4485,9 @@ class ArenaServer:
             room, player = self._resolve_tracking_sender(body.get("id"), addr)
             if room is None or player is None:
                 return
+            if room.box and player.device == "PICO" and (anchor_id != room.anchor_id
+                    or type(body.get("boxRev")) is not int or body["boxRev"] != room.box["rev"]):
+                return
             sample = body.get("courtSampleId")
             if isinstance(sample, str) and sample in player.retired_samples:
                 return  # A late UDP report cannot restore a superseded survey.
@@ -4682,6 +4740,9 @@ class ArenaServer:
             if not room.mark_fire_seen(player.client_id, seq):
                 return
             denied = room.state == STATE_PAUSED or not player.alive
+            if room.touch_court:
+                denied |= (room.state != STATE_PLAYING or not player.is_located(room.anchor_id, now)
+                           or not room.court_contains(player.head_pos))
             if room.combat_v4:
                 denied |= (room.state != STATE_PLAYING or not player.can_fire(now, bool(charged))
                            or not room.court_contains(player.head_pos))
@@ -5241,6 +5302,8 @@ class ArenaServer:
             outbox: List[Tuple[bytes, Tuple[str, int]]] = []
             with self.lock:
                 for room in list(self.rooms.values()):
+                    if room.mobile_frame and now - room.mobile_frame[0] >= 2:
+                        room.mobile_frame = None
                     self._tick_room(room, dt, now, outbox)
 
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL_SEC:
@@ -5541,6 +5604,31 @@ class ArenaServer:
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
                 parts = [p for p in path.strip("/").split("/") if p]
+
+                if path in ("/mobile", "/court-print","/box-print"):
+                    name = {"/mobile":"mobile.html","/court-print":"court-print.html","/box-print":"box-print.html"}[path]
+                    raw = (server_ref.dashboard_path.parent / name).read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if path == "/api/mobile.jpg":
+                    code = query.get("code", [""])[0]
+                    with server_ref.lock:
+                        room = server_ref.rooms.get(code)
+                        frame = room.mobile_frame if room and room.touch_court else None
+                    if not self._is_local_console() or not frame or time.monotonic()-frame[0] >= 2:
+                        self._send_json({"error":"等待本机移动机位"}, 404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(frame[1])))
+                    self.end_headers()
+                    self.wfile.write(frame[1])
+                    return
 
                 if path in ("/cast-preview", "/api/cast-preview", "/api/cast-preview.mjpg"):
                     if not self._is_local_console() or self.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -5862,6 +5950,39 @@ class ArenaServer:
                 parsed = urllib.parse.urlparse(self.path)
                 query = urllib.parse.parse_qs(parsed.query)
                 parts = [p for p in parsed.path.strip("/").split("/") if p]
+
+                if parsed.path == "/api/mobile":
+                    code = query.get("code", [""])[0]
+                    pin = self.headers.get("X-Camera-Pin", "")
+                    with server_ref.lock:
+                        room = server_ref.rooms.get(code)
+                        allowed = (room and room.touch_court and room.camera_pin and
+                                   room.camera_pin == pin and room.anchor_id == self.headers.get("X-Court"))
+                        stale = allowed and room.box and str(room.box["rev"]) != self.headers.get("X-Layout")
+                    try:
+                        if not allowed:
+                            raise _HttpBodyError(403, "请重新配对", close_conn=True)
+                        if stale:
+                            raise _HttpBodyError(409, "布局已更新，丢弃旧画面", close_conn=True)
+                        lengths = self.headers.get_all("Content-Length") or []
+                        if (self.headers.get("Transfer-Encoding") or len(lengths)!=1 or not re.fullmatch(r"[0-9]{1,6}", lengths[0])
+                                or not 4 <= int(lengths[0]) <= 800000 or self.headers.get("Content-Type") != "image/jpeg"):
+                            raise _HttpBodyError(400, "无效画面长度或类型", close_conn=True)
+                        raw = self._read_fixed_body(int(lengths[0]), "Incomplete camera frame")
+                    except _HttpBodyError as exc:
+                        self.close_connection = True
+                        self._send_json({"error":exc.message}, exc.status)
+                        return
+                    if not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
+                        self._send_json({"error":"JPEG required"},400)
+                        return
+                    with server_ref.lock:
+                        accepted = (server_ref.rooms.get(code) is room and pin == room.camera_pin and room.touch_court
+                                    and (not room.box or str(room.box["rev"]) == self.headers.get("X-Layout")))
+                        if accepted:
+                            room.mobile_frame = (time.monotonic(), raw)
+                    self._send_json({"ok":accepted},200 if accepted else 409)
+                    return
 
                 # POST /api/whep/<stream_id> (Same-origin WebRTC WHEP proxy to embedded MediaMTX)
                 if len(parts) == 3 and parts[:2] == ["api", "whep"]:
@@ -6418,6 +6539,42 @@ class ArenaServer:
                                 room.start_match(countdown=cd_val)
                                 outbox.extend(server_ref._collect_room_state_packets(room))
                                 snap = room.to_spectator_state(now, fpv_meta_fn=None)
+                        elif action == "box-layout":
+                            pin = self.headers.get("X-Camera-Pin", "")
+                            if not room.box or not room.camera_pin or pin != room.camera_pin:
+                                err_resp = ({"error":"请重新配对手机"}, HTTPStatus.FORBIDDEN)
+                            elif room.state != STATE_WAITING:
+                                err_resp = ({"error":"比赛已锁定，回候场后可调整"},HTTPStatus.CONFLICT)
+                            elif (room.anchor_id != body.get("anchorId") or type(body.get("rev")) is not int
+                                  or body["rev"] != room.box["rev"]):
+                                err_resp = ({"error":"场地版本变化，请同步后再调"},HTTPStatus.CONFLICT)
+                            elif any(type(body.get(k)) not in (int,float) or not lo<=body[k]<=hi
+                                     for k,lo,hi in (("width",2,20),("length",3,20),("x",-10,10),("z",-10,10))):
+                                err_resp = ({"error":"宽长或中心位置超出范围"},HTTPStatus.BAD_REQUEST)
+                            else:
+                                w,l,x,z = [round(body[k],3) for k in ("width","length","x","z")]
+                                if (w,l,x,z) != (*room.court_size,room.box["x"],room.box["z"]):
+                                    room.court_size = (w,l)
+                                    room.box.update(x=x,z=z,rev=room.box["rev"]+1)
+                                    room.mobile_frame = None
+                                    room.manual_confirmations.clear()
+                                    for player in room.players.values():
+                                        player.pose_history.clear()
+                                        if player.is_bot:
+                                            player.head_pos,player.head_rot=default_spawn_pose(player.team,player.slot,room.court_size)
+                                            player.bot_home_x,player.bot_home_z=player.head_pos[0],player.head_pos[2]
+                                        elif player.device=="PICO":
+                                            player.tracking=False
+                                    server_ref._save_court(room)
+                                    outbox.extend(server_ref._collect_room_state_packets(room))
+                                snap = room.to_spectator_state(now)
+                        elif action == "camera-pin":
+                            if not self._is_local_console() or not room.touch_court or room.anchor_id != body.get("expectedAnchorId"):
+                                err_resp = ({"error":"请在本机启用盒子标定或双用途地贴"}, 403)
+                            else:
+                                room.camera_pin = "" if body.get("stop") else str(10000000+secrets.randbelow(90000000))
+                                room.mobile_frame = None
+                                snap = {"pin":room.camera_pin, "lanIps":server_ref.lan_ips, "port":server_ref.http_port}
                         elif action == "reset":
                             room.reset_match()
                             outbox.extend(server_ref._collect_room_state_packets(room))
@@ -6499,7 +6656,24 @@ class ArenaServer:
                                 err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
                             else:
                                 raw_anchor: Any = body.get("anchorId")
-                                if body.get("mode") == "restartManual":
+                                box_mode = body.get("mode") == "box"
+                                profile = None
+                                if box_mode:
+                                    try:
+                                        profile = box_profile(body.get("box"))
+                                        profile.update(rev=1, x=0, z=0)
+                                    except ValueError as exc:
+                                        err_resp = ({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                                touch = box_mode or body.get("mode") == "touchCourt"
+                                if touch:
+                                    w, h = body.get("width"), body.get("length")
+                                    if (not self._is_local_console() or body.get("expectedAnchorId") != room.anchor_id
+                                            or type(w) not in (int, float) or type(h) not in (int, float)
+                                            or not 2 <= w <= 20 or not 3 <= h <= 20):
+                                        err_resp = ({"error": "请在本机导播台填写实测宽 2–20 米、长 3–20 米"}, HTTPStatus.BAD_REQUEST)
+                                    else:
+                                        raw_anchor = f"manual:{uuid.uuid4().hex}"
+                                elif body.get("mode") == "restartManual":
                                     if not room.anchor_id.startswith("manual:") or body.get("expectedAnchorId") != room.anchor_id:
                                         err_resp = ({"error": "校准状态已变化，请核对当前房间后重试"}, HTTPStatus.CONFLICT)
                                     else:
@@ -6522,7 +6696,11 @@ class ArenaServer:
                                         snap = room.to_spectator_state(now, fpv_meta_fn=None)
                                     else:
                                         if room.anchor_id != norm_anchor:
-                                            room.court_size = None
+                                            room.box = profile
+                                            room.touch_court = touch
+                                            room.court_size = (round(w,3), round(h,3)) if touch else None
+                                            room.camera_pin = ""
+                                            room.mobile_frame = None
                                             room.court_source = ""
                                             room.manual_offsets.clear()
                                             room.sample_offsets.clear()
@@ -6531,6 +6709,7 @@ class ArenaServer:
                                                               or norm_anchor.startswith("manual:"))
                                             for participant in room.players.values():
                                                 participant.tracking = False
+                                                participant.pose_history.clear()
                                                 if manual_changed:
                                                     participant.calibration = (0.0, 0.0, 0.0)
                                                     participant.calibration_revision = 0
@@ -6541,7 +6720,11 @@ class ArenaServer:
                                                     participant.retired_samples.clear()
                                         room.anchor_id = norm_anchor
                                         server_ref._save_court(room)
-                                        if norm_anchor == LBE_ORIGIN_ANCHOR_ID:
+                                        if box_mode:
+                                            room.push_event("盒子标定 · 按头显提示确认地面，再放稳双手柄", "info")
+                                        elif touch:
+                                            room.push_event("双用途地贴启用 · 右手柄触碰 A、B，C 点复核，手机扫黑白码", "info")
+                                        elif norm_anchor == LBE_ORIGIN_ANCHOR_ID:
                                             room.push_event("裁判启用企业版大空间直连 (lbe:origin) · 跳过长按 A 与扫码", "info")
                                         elif norm_anchor.startswith("manual:"):
                                             room.push_event("裁判启用手柄场地校准 · 请依次确认蓝左、蓝右、红右、红左四角", "info")
@@ -6645,7 +6828,7 @@ class ArenaServer:
                         return
                     if snap is not None:
                         server_ref._dispatch_udp(outbox)
-                        for p in snap["players"]:
+                        for p in snap.get("players", []):
                             has_fpv, fpv_ms = server_ref._get_fpv_meta(p["id"], now)
                             p["hasFpv"] = bool(has_fpv)
                             p["fpvUpdatedMs"] = fpv_ms

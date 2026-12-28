@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>移动机位 · PicoArena</title>
+<style>
+body{background:#080f19;color:#d9f5ff;margin:0;display:grid;place-items:center;height:100dvh;font:16px system-ui}
+img,main{grid-area:1/1}img{width:100vw;height:100dvh;object-fit:contain}main{text-align:center;line-height:2}
+small{display:block;color:#77cdda;letter-spacing:.12em}strong{font-size:24px}
+</style>
+<main><small id="tag"></small><strong>等待移动机位</strong><div>在导播电脑本机打开本页，手机点「连接并预览」<br>白盒放在地面，从蓝方斜拍，缓慢横移约 5 厘米<br>看到「已锁定」后移走盒子，点「开始转播」</div></main>
+<img hidden alt="手机合成画面">
+<script>
+const code=new URLSearchParams(location.search).get("code")||"";
+const img=document.querySelector("img"), hint=document.querySelector("main");
+document.querySelector("#tag").textContent="PICOARENA  /  "+code;
+let last=0;
+async function loop(){
+  let wait=250;
+  try {
+    const r=await fetch("/api/mobile.jpg?code="+encodeURIComponent(code),{cache:"no-store",signal:AbortSignal.timeout(1500)});
+    if(r.ok){
+      const url=URL.createObjectURL(await r.blob());
+      try{const test=new Image();test.src=url;await test.decode();
+        const old=img.src;img.src=url;if(old)URL.revokeObjectURL(old);
+        last=Date.now();img.hidden=false;hint.hidden=true;wait=30;
+      }catch(e){URL.revokeObjectURL(url);}
+    }
+  }catch(e){}
+  if(Date.now()-last>650){img.hidden=true;hint.hidden=false;}
+  setTimeout(loop,wait);
+}
+loop();
+</script></html>

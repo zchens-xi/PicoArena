@@ -480,7 +480,7 @@ namespace PicoArena.Tests.EditMode
                 probe.ResetManualSurveyStateForTests();
                 probe.SetRoomAnchor("manual:four-real");
                 probe.ExpectedManualCourtSize = new Vector2(2.181f, 3.03f);
-                probe.SetManualFloorHeightForTests(0f);
+                probe.RecordManualFloor(0f);
                 void Hit(float x, float z) => probe.PlaceManualCorner(
                     MakeRay(new Vector3(0f, 1.2f, 0f), new Vector3(x, 0f, z)));
                 Hit(-2, 0);
