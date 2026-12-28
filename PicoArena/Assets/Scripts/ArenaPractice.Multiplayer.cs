@@ -568,11 +568,23 @@ namespace PicoArena
 
         private bool? ReadHeadsetWorn(InputDevice headset)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            bool? sensorWorn = probe ? probe.HeadsetPresence : null;
+            if (sensorWorn.HasValue)
+                return sensorWorn;
+#endif
             return picoHeadsetWorn ?? (headset.TryGetFeatureValue(CommonUsages.userPresence, out bool worn)
                 ? worn : (bool?)null);
         }
 
 #if UNITY_ANDROID && !UNITY_EDITOR
+        private void SyncHeadsetPresence()
+        {
+            bool? worn = probe ? probe.HeadsetPresence : null;
+            if (worn.HasValue && picoHeadsetWorn != worn)
+                OnHeadsetPresenceChanged(worn.Value);
+        }
+
         private void OnHeadsetPresenceChanged(bool worn)
         {
             if (selfTestActive)

@@ -93,6 +93,7 @@ namespace PicoArena.Editor
             PXR_ProjectSetting project = PXR_ProjectSetting.GetProjectConfig();
             project.videoSeeThrough = true;
             project.spatialAnchor = true;
+            project.sharedAnchor = true;
             project.spatialMesh = true;
             project.mrSafeguard = true;
             project.openMRC = false;

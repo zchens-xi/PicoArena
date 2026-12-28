@@ -29,8 +29,8 @@ namespace PicoArena.Editor
             XmlNode applicationNode = manifest.SelectSingleNode("application");
             bool modified = false;
 
-            // Integration SDK 3.4 declares SPATIAL_DATA for scene/mesh and PICO 4 Ultra Enterprise
-            // camera streaming (OpenCameraAsyncfor4U) requires android.permission.CAMERA.
+            // SDK 3.1 uses SPATIAL_DATA for spatial anchors. PICO 4 Ultra Enterprise camera
+            // streaming (OpenCameraAsyncfor4U) still requires android.permission.CAMERA.
             foreach (string requiredPermission in RequiredPermissions)
             {
                 bool exists = false;

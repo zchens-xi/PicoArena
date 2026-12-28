@@ -354,19 +354,11 @@ namespace PicoArena
             try
             {
                 Volatile.Write(ref opened, 0);
-                // The SDK defaults to tracking-local poses. Its global-pose setter also changes passthrough state.
-                PXR_Enterprise.Configurefor4U(new Dictionary<string, string>
-                {
-                    {PXRCapture.KEY_OUTPUT_CAMERA_RAW_DATA, PXRCapture.VALUE_FALSE},
-                });
+                // SDK 3.1 exposes the default 4U camera configuration without the newer
+                // PXRCapture option dictionary used by later SDK releases.
+                PXR_Enterprise.Configurefor4U();
                 cameraRequested = true;
-                PXR_Enterprise.OpenCameraAsyncfor4U(ok => Volatile.Write(ref opened, ok ? 1 : -1),
-                    new Dictionary<string, string>
-                    {
-                        {PXRCapture.KEY_EIS, PXRCapture.VALUE_FALSE},
-                        {PXRCapture.KEY_MCTF, PXRCapture.VALUE_FALSE},
-                        {PXRCapture.KEY_MFNR, PXRCapture.VALUE_FALSE},
-                    });
+                PXR_Enterprise.OpenCameraAsyncfor4U(ok => Volatile.Write(ref opened, ok ? 1 : -1));
                 return true;
             }
             catch (Exception ex)
