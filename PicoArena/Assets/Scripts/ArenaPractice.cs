@@ -117,9 +117,6 @@ namespace PicoArena
             probe.OnDomainAligned += HandleDomainAligned;
 
             isDesktop = Application.isEditor || Application.platform != RuntimePlatform.Android;
-#if UNITY_ANDROID && !UNITY_EDITOR
-            Unity.XR.PXR.PXR_Plugin.System.UserPresenceChangedAction += OnHeadsetPresenceChanged;
-#endif
             stage = new PracticeStage(probe.ArenaRoot, practiceSurface, practiceGlow, cube, sphere, cylinder, isDesktop);
             audioFx = new ArenaAudio(view.transform);
             shieldVisual = stage.CreateShieldVisual(stage.Root, local: true);
@@ -167,6 +164,10 @@ namespace PicoArena
             PicoKeepAwake.Tick();
             if (stage == null)
                 return;
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+            SyncHeadsetPresence();
+#endif
 
             if (selfTestActive)
                 ApplySelfTestPose();
@@ -1636,9 +1637,6 @@ namespace PicoArena
         private void OnDestroy()
         {
             PicoKeepAwake.Disable();
-#if UNITY_ANDROID && !UNITY_EDITOR
-            Unity.XR.PXR.PXR_Plugin.System.UserPresenceChangedAction -= OnHeadsetPresenceChanged;
-#endif
             if (probe)
                 probe.OnDomainAligned -= HandleDomainAligned;
             if (isDesktop)

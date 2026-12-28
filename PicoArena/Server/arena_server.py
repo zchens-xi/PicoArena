@@ -1964,7 +1964,7 @@ class ArenaRoom:
         width, length = body.get("courtWidth"), body.get("courtLength")
         if type(width) not in (float, int) or type(length) not in (float, int):
             return False
-        if not (2.0 <= width <= 20.0 and 3.0 <= length <= 20.0):
+        if not (0.1 <= width <= 20.0 and 0.1 <= length <= 20.0):
             return False
         size = (width, length)
         if self.state != STATE_WAITING:
@@ -4934,10 +4934,11 @@ class ArenaServer:
         lo, hi = (-1.36, 1.15) if bot.team == TEAM_BLUE else (1.95, 4.46)
         half_width = 2.55
         if room.court_size:
-            half_width = room.court_size[0] / 2 - .25
+            half_width = max(0.0, room.court_size[0] / 2 - .25)
             half_length = room.court_size[1] / 2
-            lo, hi = ((COURT_MID_Z - half_length + .25, COURT_MID_Z - .25)
-                      if bot.team == TEAM_BLUE else (COURT_MID_Z + .25, COURT_MID_Z + half_length - .25))
+            team_margin = min(.25, half_length * .5)
+            lo, hi = ((COURT_MID_Z - half_length + team_margin, COURT_MID_Z - team_margin)
+                      if bot.team == TEAM_BLUE else (COURT_MID_Z + team_margin, COURT_MID_Z + half_length - team_margin))
         x, z = clamp(x, -half_width, half_width), clamp(z, lo, hi)
         blend = 1.0 - math.exp(-3.5 * dt)
         crouch = .22 * max(0.0, math.sin(t * 1.9 + .7)) if active else 0.0

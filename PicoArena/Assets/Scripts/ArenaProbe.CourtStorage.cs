@@ -19,7 +19,13 @@ namespace PicoArena
         private bool manualBusy, manualRecordRead, manualSaveNeeded, manualPermissionAsked;
         private bool manualPaused, manualRemoved, manualTracking, usingBoundary;
         private float manualRetryAt, manualStarted, manualCheckAt, manualBusySince, manualHandleSince;
+        private const float HeadsetPresencePollInterval = .25f;
+        private float nextHeadsetPresencePoll;
+        private bool? headsetPresence;
+        private bool psensorInitialized;
         private string CourtRecordKey => "PicoArena.Court.v1." + currentRoomAnchor;
+
+        internal bool? HeadsetPresence => headsetPresence;
 
         private void ReleaseManualHandle()
         {
@@ -53,6 +59,29 @@ namespace PicoArena
             if (manualRemoved == !worn) return;
             manualRemoved = !worn;
             if (!worn) SuspendManualTracking();
+        }
+
+        private void PollHeadsetPresence()
+        {
+            float now = Time.unscaledTime;
+            if (now < nextHeadsetPresencePoll)
+                return;
+            nextHeadsetPresencePoll = now + HeadsetPresencePollInterval;
+
+            // SDK 3.1.2 reports 1=wearing, 0=removed and -1=unavailable on the
+            // current PICO path. Keep CommonUsages as the compatibility fallback.
+            int state = PXR_Plugin.Sensor.UPxr_GetPSensorState();
+            bool? worn = state == 1 ? true : state == 0 ? false : (bool?)null;
+            if (!worn.HasValue)
+            {
+                var head = InputDevices.GetDeviceAtXRNode(XRNode.Head);
+                if (head.TryGetFeatureValue(CommonUsages.userPresence, out bool fallback))
+                    worn = fallback;
+            }
+            if (!worn.HasValue || headsetPresence == worn)
+                return;
+            headsetPresence = worn;
+            ManualPresenceChanged(worn.Value);
         }
 
         private void ManualOriginChanged(XRInputSubsystem _) => SuspendManualTracking();
@@ -118,7 +147,7 @@ namespace PicoArena
                 return false;
             var head = InputDevices.GetDeviceAtXRNode(XRNode.Head);
             return head.TryGetFeatureValue(CommonUsages.isTracked, out bool tracked) && tracked &&
-                (!head.TryGetFeatureValue(CommonUsages.userPresence, out bool worn) || worn);
+                (headsetPresence ?? (!head.TryGetFeatureValue(CommonUsages.userPresence, out bool worn) || worn));
         }
 
         private void UpdateManualStorage()

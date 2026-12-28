@@ -87,24 +87,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache PICO Unity Integration SDK 3.4.0
+      - name: Cache PICO Unity Integration SDK 3.1.0
         id: cache-pico-sdk
         uses: actions/cache@v4
         with:
           path: PicoArena/Packages/com.unity.xr.picoxr
-          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+          key: pico-sdk-3.1.0-b8477bb17f2a8258b6eb90a5398bf8b0d1e296d2
 
-      - name: Download & verify PICO SDK 3.4.0
+      - name: Install official PICO SDK 3.1.0
         if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
-          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
-          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
-          rm -f "$RUNNER_TEMP/pico-sdk.zip"
-          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
-          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+          bash tools/install_pico_unity_sdk_3_1_0.sh PicoArena/Packages/com.unity.xr.picoxr
 
       - name: Cache Unity Library (EditMode)
         uses: actions/cache@v4
@@ -166,24 +159,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache PICO Unity Integration SDK 3.4.0
+      - name: Cache PICO Unity Integration SDK 3.1.0
         id: cache-pico-sdk
         uses: actions/cache@v4
         with:
           path: PicoArena/Packages/com.unity.xr.picoxr
-          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+          key: pico-sdk-3.1.0-b8477bb17f2a8258b6eb90a5398bf8b0d1e296d2
 
-      - name: Download & verify PICO SDK 3.4.0
+      - name: Install official PICO SDK 3.1.0
         if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
-          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
-          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
-          rm -f "$RUNNER_TEMP/pico-sdk.zip"
-          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
-          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+          bash tools/install_pico_unity_sdk_3_1_0.sh PicoArena/Packages/com.unity.xr.picoxr
 
       - name: Cache Unity Library (StandaloneLinux64)
         uses: actions/cache@v4
@@ -369,24 +355,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache PICO Unity Integration SDK 3.4.0
+      - name: Cache PICO Unity Integration SDK 3.1.0
         id: cache-pico-sdk
         uses: actions/cache@v4
         with:
           path: PicoArena/Packages/com.unity.xr.picoxr
-          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+          key: pico-sdk-3.1.0-b8477bb17f2a8258b6eb90a5398bf8b0d1e296d2
 
-      - name: Download & verify PICO SDK 3.4.0
+      - name: Install official PICO SDK 3.1.0
         if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
-          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
-          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
-          rm -f "$RUNNER_TEMP/pico-sdk.zip"
-          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
-          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+          bash tools/install_pico_unity_sdk_3_1_0.sh PicoArena/Packages/com.unity.xr.picoxr
 
       - name: Cache Unity Library (StandaloneWindows64)
         uses: actions/cache@v4
@@ -428,31 +407,24 @@ jobs:
           path: PicoArena/Builds/Windows/
 
   android-pico-build:
-    name: Android ARM64 PICO SDK 3.4.0 Build
+    name: Android ARM64 PICO SDK 3.1.0 Build
     runs-on: ubuntu-latest
     needs: [python-tests, windows-build]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache PICO Unity Integration SDK 3.4.0
+      - name: Cache PICO Unity Integration SDK 3.1.0
         id: cache-pico-sdk
         uses: actions/cache@v4
         with:
           path: PicoArena/Packages/com.unity.xr.picoxr
-          key: pico-sdk-3.4.0-e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1
+          key: pico-sdk-3.1.0-b8477bb17f2a8258b6eb90a5398bf8b0d1e296d2
 
-      - name: Download & verify PICO SDK 3.4.0
+      - name: Install official PICO SDK 3.1.0
         if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p PicoArena/Packages/com.unity.xr.picoxr
-          curl -fsSL "https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip" -o "$RUNNER_TEMP/pico-sdk.zip"
-          echo "e31a8c97c9993dfb98fa6a6abe2e3187d26b03a74d6246b41671f95021cab4a1  $RUNNER_TEMP/pico-sdk.zip" | sha256sum -c -
-          unzip -q "$RUNNER_TEMP/pico-sdk.zip" -d PicoArena/Packages/com.unity.xr.picoxr
-          rm -f "$RUNNER_TEMP/pico-sdk.zip"
-          test -f PicoArena/Packages/com.unity.xr.picoxr/package.json
-          test -f PicoArena/Packages/com.unity.xr.picoxr/Runtime/Scripts/PXR_Manager.cs
+          bash tools/install_pico_unity_sdk_3_1_0.sh PicoArena/Packages/com.unity.xr.picoxr
 
       - name: Cache Unity Library (Android)
         uses: actions/cache@v4
@@ -820,7 +792,7 @@ jobs:
               f"## PicoArena 测试版 `{ver}` (`{tag}`)\n\n"
               f"- **提交**：`{sha}`（分支 `{branch}`）\n"
               f"- **版本策略**：自动递增小版本号（`0.0.1` -> `0.0.2` -> `0.0.3` ...，不区分大版本）\n"
-              f"- **CI 验证**：Python 服务端测试、Unity EditMode 测试、Linux Xvfb 多端 E2E、Windows x64 构建、Android ARM64 PICO SDK 3.4.0 构建全部通过。\n\n"
+              f"- **CI 验证**：Python 服务端测试、Unity EditMode 测试、Linux Xvfb 多端 E2E、Windows x64 构建、Android ARM64 PICO SDK 3.1.0 构建全部通过。\n\n"
               f"### 发布产物\n"
               f"- **PICO 4 Ultra (Android ARM64)**：`PicoArena-MR-{tag}.apk`\n"
               f"- **Windows x64 安装包 (.exe)**：`PicoArena-Windows-x64-Setup-{tag}.exe`\n"

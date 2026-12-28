@@ -708,9 +708,12 @@ namespace PicoArena
                 PXR_Plugin.System.ProductName = CourtRecovery.AnchorProduct(
                     build.GetStatic<string>("MODEL"), PXR_Plugin.System.ProductName);
             lifetime = new CancellationTokenSource();
+            PXR_Plugin.Sensor.UPxr_InitPsensor();
+            psensorInitialized = true;
+            nextHeadsetPresencePoll = 0f;
+            headsetPresence = null;
             PXR_Manager.VstDisplayStatusChanged += ReportPassthrough;
             PXR_Plugin.System.RecenterSuccess += SuspendManualTracking;
-            PXR_Plugin.System.UserPresenceChangedAction += ManualPresenceChanged;
             SubsystemManager.GetSubsystems(manualInputs);
             foreach (var input in manualInputs) input.trackingOriginUpdated += ManualOriginChanged;
             AcquireEnterpriseMarkerService();
@@ -896,6 +899,7 @@ namespace PicoArena
 
         private void Update()
         {
+            PollHeadsetPresence();
             if (reapplyPassthroughAt >= 0f && Time.unscaledTime >= reapplyPassthroughAt)
             {
                 reapplyPassthroughAt = -1f;
@@ -2006,9 +2010,14 @@ namespace PicoArena
         private void OnDisable()
         {
             DisposeManualVisuals();
+            if (psensorInitialized)
+            {
+                PXR_Plugin.Sensor.UPxr_UnregisterPsensor();
+                psensorInitialized = false;
+            }
+            headsetPresence = null;
             PXR_Manager.VstDisplayStatusChanged -= ReportPassthrough;
             PXR_Plugin.System.RecenterSuccess -= SuspendManualTracking;
-            PXR_Plugin.System.UserPresenceChangedAction -= ManualPresenceChanged;
             foreach (var input in manualInputs) input.trackingOriginUpdated -= ManualOriginChanged;
             manualInputs.Clear();
             PassthroughActive = false;

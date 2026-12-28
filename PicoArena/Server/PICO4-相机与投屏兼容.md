@@ -1,19 +1,19 @@
 # PICO 4 第一视角：相机与投屏兼容结论
 
-本文回答两个问题，并记录实测依据。适用基线：`codex/dev2-ui-four-point` @ `47d9d9d`，游戏工程使用 PICO Unity Integration SDK 3.4.0。
+本文回答两个问题，并记录实测依据。当前普通 PICO 4 工程固定 PICO Unity Integration SDK 3.1.0 分支（包版本 3.1.2）；企业相机结论单独标注。
 
 ## 一、结论速查
 
 | 问题 | 结论 |
 | --- | --- |
-| 普通 PICO 4 能否用 SDK 直接读 RGB 相机？ | **不能**。Integration SDK 3.4.0 原相机接口（`PXR_CameraImage`）官方支持机型只列 PICO 4 Ultra / Project Swan，没有普通 PICO 4；透视由系统合成器处理，Unity 读不到。 |
-| PICO 4 企业版（非 Ultra）能否 SDK 调相机？ | **可以，但需要企业相机授权**。SDK 3.4.0 给 4E 单独提供 `OpenVSTCamera` / `AcquireVSTCameraFrame(AntiDistortion)` / `GetCameraParameters` / `CloseVSTCamera`，去畸变最大 2328×1748。 |
+| 普通 PICO 4 能否用 SDK 直接读 RGB 相机？ | **不能**。SDK 3.1.0 的相机接口也没有把普通 PICO 4 列为 RGB 采集支持机型；透视由系统合成器处理，Unity 读不到原始 RGB 帧。 |
+| PICO 4 企业版（非 Ultra）能否 SDK 调相机？ | **可以，但需要企业相机授权**。SDK 3.1.0 给 4E 提供 `OpenCameraAsyncfor4U`、图像缓冲和参数接口，具体分辨率与固件授权需现场确认。 |
 | 企业版能否自动投屏？ | 可以。`PICOCastInit` 等接口在 PICO 4 Enterprise 上最低 PICO OS 5.2.8 起支持。 |
 | 企业版授权能否沿用到普通 PICO 4？ | **不能**。授权绑定「包名 + 设备 SN」，SDK 内部依赖 `BAuthLib.featureAuthByToken("getCameraInfo")` 取令牌，普通版取不到，且企业 API 在消费版上不返回数据。 |
 | 拿到 Alpha/Beta 测试版号能否解除？ | 不能。测试渠道（安装下载权限）与企业相机授权是两套独立权限。 |
 | 一个 APK 能否兼容三种设备？ | 可以，按设备能力分流：4 Ultra E → PICOCast + 4U 相机；4E → PICOCast + VST 相机；普通 PICO 4 → 系统投屏。 |
 
-**选型建议**。只需要把佩戴者看到的实景和游戏画面一起送到导播台时，普通 PICO 4 已在下述固件上通过单机测试。需要在 Unity 内对相机像素做算法处理时，优先用有相机授权的 PICO 4E 非 Ultra 做真机验证。表中的企业版结论来自 SDK 和文档，本次未在 4E 真机验证。
+**选型建议**。只需要把佩戴者看到的实景和游戏画面一起送到导播台时，普通 PICO 4 已在下述固件上通过单机测试。需要在 Unity 内对相机像素做算法处理时，优先用有相机授权的 PICO 4E 非 Ultra 做真机验证。表中的企业版结论来自 SDK 和文档，本次未在 4E 真机验证。共享空间锚点代码路径已接入，但多人流程**待两台 PICO 4 真机验证**；完成验证前，现场定位继续使用已验证的离线 ArUco 标定码方案。
 
 ## 二、普通 PICO 4 的系统投屏链路
 
@@ -62,8 +62,8 @@
 
 ## 四、参考资料
 
-- SDK 3.4.0 相机接口源码：<https://github.com/Pico-Developer/PICO-Unity-Integration-SDK/blob/release_3.4.0/Enterprise/Scripts/PXR_Enterprise.cs>
-- SDK 3.4.0 授权校验：<https://github.com/Pico-Developer/PICO-Unity-Integration-SDK/blob/release_3.4.0/Enterprise/Scripts/Plugin/PXR_EnterprisePlugin.cs>
+- SDK 3.1.0 相机接口源码：<https://github.com/Pico-Developer/PICO-Unity-Integration-SDK/blob/3.1.0/Enterprise/Scripts/PXR_Enterprise.cs>
+- SDK 3.1.0 授权校验：<https://github.com/Pico-Developer/PICO-Unity-Integration-SDK/blob/3.1.0/Enterprise/Scripts/Plugin/PXR_EnterprisePlugin.cs>
 - 相机取帧授权示例：<https://github.com/picoxr/GetCameraFrame>
 - 原相机接口支持机型：<https://developer.picoxr.com/document/unity/camera-image-data-management/>
 - 视频透视说明：<https://developer-cn.picoxr.com/document/unity/seethrough/>

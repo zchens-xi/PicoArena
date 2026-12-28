@@ -32,7 +32,7 @@ namespace PicoArena
 
     internal static class CourtRecovery
     {
-        // SDK 3.4 dispatches all anchor operations by the exact Build.PRODUCT name.
+        // PICO SDK dispatches anchor operations by the exact Build.PRODUCT name.
         // The A8110 reports its firmware codename instead of the retail name.
         internal static string AnchorProduct(string model, string product) =>
             model == "A8110" && product == "Phoenix" ? "PICO 4" : product;

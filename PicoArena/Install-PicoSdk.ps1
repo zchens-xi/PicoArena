@@ -4,54 +4,51 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $packageName = 'com.unity.xr.picoxr'
-$expectedVersion = '3.4.0'
-$expectedHash = 'E31A8C97C9993DFB98FA6A6ABE2E3187D26B03A74D6246B41671F95021CAB4A1'
-$downloadUrl = 'https://sdk.picovr.com/developer-platform/sdk/PICO%20Unity%20Integration%20SDK-3.4.0-20260226.zip'
+$sdkBranch = '3.1.0'
+$expectedVersion = '3.1.2'
+$repositoryUrl = 'https://github.com/Pico-Developer/PICO-Unity-Integration-SDK.git'
 $packagesPath = Join-Path $PSScriptRoot 'Packages'
 $destination = Join-Path $packagesPath $packageName
 
 function Confirm-PicoPackage([string]$PackagePath) {
     $manifest = Get-Content -Raw -LiteralPath (Join-Path $PackagePath 'package.json') | ConvertFrom-Json
     $manager = Join-Path $PackagePath 'Runtime\Scripts\PXR_Manager.cs'
+    $mixedReality = Join-Path $PackagePath 'Runtime\Scripts\Features\PXR_MixedReality.cs'
     if ($manifest.name -ne $packageName -or $manifest.version -ne $expectedVersion -or
-        !(Test-Path -LiteralPath $manager -PathType Leaf)) {
-        throw "Expected a complete PICO Unity Integration SDK $expectedVersion at $PackagePath."
+        !(Test-Path -LiteralPath $manager -PathType Leaf) -or
+        !(Test-Path -LiteralPath $mixedReality -PathType Leaf)) {
+        throw "Expected the PICO Unity Integration SDK $sdkBranch (package $expectedVersion) at $PackagePath."
     }
 }
 
 if (Test-Path -LiteralPath $destination) {
     Confirm-PicoPackage $destination
-    Write-Output "PICO SDK $expectedVersion is already installed at $destination"
+    Write-Output "PICO SDK $sdkBranch (package $expectedVersion) is already installed at $destination"
     return
 }
 
 $tempRoot = Join-Path $PSScriptRoot 'Temp'
 $null = New-Item -ItemType Directory -Path $tempRoot -Force
 $staging = Join-Path $tempRoot ('PicoSdk-' + [guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $staging
 
 try {
-    if (!$Archive) {
-        $Archive = Join-Path $staging 'PicoSdk.zip'
-        curl.exe --fail --location --retry 2 --connect-timeout 15 --silent --show-error --output $Archive $downloadUrl
-        if ($LASTEXITCODE -ne 0) { throw "PICO SDK download failed with curl exit code $LASTEXITCODE." }
+    if ($Archive) {
+        throw "SDK $sdkBranch is installed from the official Git branch; -Archive is not supported."
     }
 
-    $source = (Resolve-Path -LiteralPath $Archive).ProviderPath
-    if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $expectedHash) {
-        throw "The ZIP does not match the official PICO SDK $expectedVersion archive."
-    }
+    git clone --depth 1 --filter=blob:none --sparse --branch $sdkBranch $repositoryUrl $staging
+    if ($LASTEXITCODE -ne 0) { throw "PICO SDK $sdkBranch clone failed with git exit code $LASTEXITCODE." }
+    git -C $staging sparse-checkout set Assets Editor Enterprise Platform Runtime SpatialAudio
+    if ($LASTEXITCODE -ne 0) { throw "PICO SDK $sdkBranch sparse checkout failed with git exit code $LASTEXITCODE." }
 
-    $payload = Join-Path $staging 'Package'
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::ExtractToDirectory($source, $payload)
-    Confirm-PicoPackage $payload
-    [IO.Directory]::Move($payload, $destination)
-    Write-Output "Installed PICO SDK $expectedVersion at $destination"
+    $null = New-Item -ItemType Directory -Path $packagesPath -Force
+    [IO.Directory]::Move($staging, $destination)
+    Confirm-PicoPackage $destination
+    Remove-Item -LiteralPath (Join-Path $destination '.git') -Recurse -Force
+    Write-Output "Installed PICO SDK $sdkBranch (package $expectedVersion) at $destination"
 }
 finally {
-    $resolved = (Resolve-Path -LiteralPath $staging).ProviderPath
-    if ($resolved -eq $staging -and (Split-Path -Parent $resolved) -eq $tempRoot) {
-        Remove-Item -LiteralPath $resolved -Recurse
+    if (Test-Path -LiteralPath $staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force
     }
 }
